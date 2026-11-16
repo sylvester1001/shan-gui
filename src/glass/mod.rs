@@ -106,6 +106,18 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         lens_sign: p_init.lens_sign,
         ca: p_init.ca,
         sharp_mix: p_init.sharp_mix,
+        saturation: p_init.saturation,
+        brightness: p_init.brightness,
+        tint: p_init.tint,
+        light_dir: p_init.light_dir,
+        rim_width: p_init.rim_width * geom.scale_factor,
+        spec_power: p_init.spec_power,
+        rim_intensity: p_init.rim_intensity,
+        inner_glow: p_init.inner_glow,
+        shadow_sigma: p_init.shadow_sigma * geom.scale_factor,
+        shadow_alpha: p_init.shadow_alpha,
+        shadow_offset_y: p_init.shadow_offset_y * geom.scale_factor,
+        dpi_scale: geom.scale_factor,
         _pad: [0.0; 2],
     };
 
@@ -176,6 +188,18 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             cb.lens_sign = cur_params.lens_sign;
             cb.ca = cur_params.ca;
             cb.sharp_mix = cur_params.sharp_mix;
+            cb.saturation = cur_params.saturation;
+            cb.brightness = cur_params.brightness;
+            cb.tint = cur_params.tint;
+            cb.light_dir = cur_params.light_dir;
+            cb.rim_width = cur_params.rim_width * geom.scale_factor;
+            cb.spec_power = cur_params.spec_power;
+            cb.rim_intensity = cur_params.rim_intensity;
+            cb.inner_glow = cur_params.inner_glow;
+            cb.shadow_sigma = cur_params.shadow_sigma * geom.scale_factor;
+            cb.shadow_alpha = cur_params.shadow_alpha;
+            cb.shadow_offset_y = cur_params.shadow_offset_y * geom.scale_factor;
+            cb.dpi_scale = geom.scale_factor;
             let sharp_srv = cap.has_frame.then(|| capture.srv());
             let blur_srv = cap.has_frame.then(|| blur.output_srv());
 

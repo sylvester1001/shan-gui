@@ -54,6 +54,18 @@ pub struct GlassParamsCb {
     pub lens_sign: f32,
     pub ca: f32,
     pub sharp_mix: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub tint: [f32; 4],
+    pub light_dir: [f32; 2],
+    pub rim_width: f32,
+    pub spec_power: f32,
+    pub rim_intensity: f32,
+    pub inner_glow: f32,
+    pub shadow_sigma: f32,
+    pub shadow_alpha: f32,
+    pub shadow_offset_y: f32,
+    pub dpi_scale: f32,
     pub _pad: [f32; 2],
 }
 

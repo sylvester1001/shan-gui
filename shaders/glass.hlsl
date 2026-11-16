@@ -17,6 +17,18 @@ cbuffer GlassParamsCB : register(b0) {
     float lens_sign;
     float ca;
     float sharp_mix;
+    float saturation;
+    float brightness;
+    float4 tint;
+    float2 light_dir;
+    float rim_width;
+    float spec_power;
+    float rim_intensity;
+    float inner_glow;
+    float shadow_sigma;
+    float shadow_alpha;
+    float shadow_offset_y;
+    float dpi_scale;
     float2 _pad;
 };
 
@@ -72,8 +84,24 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     // Anti-aliased coverage (1 inside, 0 outside)
     float cov = saturate(0.5 - d);
+
+    // Outer drop shadow (d > 0 or under anti-aliased edge), shifted down by shadow_offset_y
+    float d_shadow = sdRoundBox(rel - float2(0.0, shadow_offset_y), half_size, corner_radius);
+    float s_dist = max(d_shadow, 0.0);
+    float sigma_safe = max(shadow_sigma, 0.1);
+    float ratio = s_dist / sigma_safe;
+    float shadow_a = exp(-(ratio * ratio)) * saturate(shadow_alpha);
+
+    // Smoothly fade shadow near outer window rect boundary to avoid hard box clipping
+    float edge_dist = min(min(p.x, win_size.x - p.x), min(p.y, win_size.y - p.y));
+    shadow_a *= smoothstep(0.0, 4.0, edge_dist);
+
     if (cov <= 0.0) {
-        return float4(0.0, 0.0, 0.0, 0.0);
+        // Pure shadow outside the bar (debug_view 1-5 omit shadow for inspection)
+        if (debug_view != 0u || has_capture < 0.5) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return float4(0.0, 0.0, 0.0, shadow_a);
     }
 
     // 1. Depth inside boundary & normalized bezel parameter t in [0, 1]
@@ -101,7 +129,7 @@ float4 ps_main(VSOut inp) : SV_Target {
     float rz = max(abs(R.z), 0.15);
     float2 offset = (R.xy / rz) * thickness * lens_sign;
 
-    // Debug View 3: Normal map (even without capture)
+    // Debug View 3: Normal map
     if (debug_view == 3u) {
         float3 vis_n = n * 0.5 + 0.5;
         return float4(vis_n * cov, cov);
@@ -117,6 +145,20 @@ float4 ps_main(VSOut inp) : SV_Target {
             saturate(length(offset) / scale)
         );
         return float4(vis_off * cov, cov);
+    }
+
+    // 5. Diagonal Fresnel specular rim + subtle inner glow + top soft sheen
+    float l_len = length(light_dir);
+    float2 L = (l_len > 1e-5) ? (light_dir / l_len) : float2(-0.7071, -0.7071);
+    float rim_band = 1.0 - smoothstep(0.0, max(rim_width, 0.1), depth);
+    float glow_band = 1.0 - smoothstep(0.0, max(6.0 * dpi_scale, 1.0), depth);
+    float spec = pow(abs(dot(-inward, L)), max(spec_power, 0.1));
+    float spec_val = rim_band * spec * rim_intensity + glow_band * (0.35 + 0.65 * spec) * inner_glow;
+    float3 spec_rgb = float3(1.0, 1.0, 1.0) * spec_val;
+
+    // Debug View 5: Specular highlight only
+    if (debug_view == 5u) {
+        return float4(saturate(spec_rgb) * cov, cov);
     }
 
     if (has_capture < 0.5) {
@@ -137,18 +179,35 @@ float4 ps_main(VSOut inp) : SV_Target {
         return float4(blur_col * cov, cov);
     }
 
-    // 5. Stage 4 Final (debug_view == 0): Edge refraction + chromatic dispersion
+    // 6. Stage 5 Final (debug_view == 0):
+    // Refraction + chromatic dispersion + blur mix
     float ca_scale = ca * (1.0 - t);
     float2 off_r = offset * (1.0 + ca_scale);
     float2 off_g = offset;
     float2 off_b = offset * (1.0 - ca_scale);
 
-    // Keep center blurred and bezel sharp so edge refraction reads crisply
     float sharp_w = saturate(sharp_mix * (1.0 - t));
     float r = sampleBackdropAt(p + off_r, sharp_w).r;
     float g = sampleBackdropAt(p + off_g, sharp_w).g;
     float b = sampleBackdropAt(p + off_b, sharp_w).b;
     float3 col = float3(r, g, b);
 
-    return float4(col * cov, cov);
+    // Saturation & subtle brightness lift
+    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    col = saturate(lerp(float3(luma, luma, luma), col, saturation) + brightness);
+
+    // Subtle glass tint (keep tint.a <= 0.1 to stay translucent, never milky)
+    col = lerp(col, tint.rgb, saturate(tint.a));
+
+    // Top soft sheen (0.05 -> 0.0 top-to-bottom gradient)
+    float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));
+    float sheen_alpha = 0.05 * (1.0 - smoothstep(0.0, 0.75, y_frac));
+    col = lerp(col, float3(1.0, 1.0, 1.0), sheen_alpha);
+
+    // Specular rim & inner glow
+    col = saturate(col + spec_rgb);
+
+    // Composite premultiplied glass over outer shadow cleanly at the anti-aliased edge
+    float out_a = cov + shadow_a * (1.0 - cov);
+    return float4(col * cov, out_a);
 }

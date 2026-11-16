@@ -1,11 +1,11 @@
 # Liquid Glass Island Bar parameters (hot-reloaded every 500ms)
 # debug_view:
-#   0 = current stage output (Stage 3: backdrop_blur)
+#   0 = final Liquid Glass (refraction + dispersion + blur mix + tint + rim specular + shadow)
 #   1 = raw backdrop_sharp
 #   2 = backdrop_blur (Dual Kawase)
-#   3 = normal visualization (Stage 4+)
-#   4 = refraction offset visualization (Stage 4+)
-#   5 = specular highlight only (Stage 5+)
+#   3 = normal visualization
+#   4 = refraction offset visualization
+#   5 = specular highlight only
 debug_view = 0
 
 # Blur radius: 0 = sharp, 0.5-2.5 = ultra-light crystal haze, 2.5-6.0 = light glass mist, 8-14 = heavier blur
@@ -30,5 +30,5 @@ spec_power = 3.0
 rim_intensity = 0.45
 inner_glow = 0.12
 shadow_sigma = 10.0
-shadow_alpha = 0.28
+shadow_alpha = 0.1
 shadow_offset_y = 4.0
