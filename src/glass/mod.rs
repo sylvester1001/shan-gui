@@ -1,5 +1,7 @@
+mod blur;
 mod capture;
 mod d3d;
+mod params;
 mod window;
 
 use std::time::{Duration, Instant};
@@ -15,8 +17,10 @@ use windows::Win32::{
 
 use crate::{
     glass::{
+        blur::DualKawaseBlur,
         capture::DesktopCapture,
         d3d::{D3DGlassRenderer, GlassParamsCb},
+        params::ParamsWatcher,
         window::create_glass_window,
     },
     layout::{BarLayout, ResolvedGeometry},
@@ -69,6 +73,16 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     )?;
     let cap_rect = capture.capture_phys();
 
+    let mut blur = DualKawaseBlur::new(
+        renderer.device.clone(),
+        renderer.context.clone(),
+        cap_rect.width() as u32,
+        cap_rect.height() as u32,
+        capture.tex_format(),
+    )?;
+
+    let mut params_watcher = ParamsWatcher::new("glass_params.toml");
+
     let mut cb = GlassParamsCb {
         win_size: [glass_rect.width() as f32, glass_rect.height() as f32],
         half_size: [
@@ -83,7 +97,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         corner_radius: (layout.corner_radius * geom.scale_factor)
             .min(bar_rect.height() as f32 * 0.5),
         has_capture: 0.0,
-        _pad: [0.0; 2],
+        debug_view: params_watcher.params().debug_view,
+        _pad: 0.0,
     };
 
     let mut last_z_check = Instant::now();
@@ -123,14 +138,32 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             }
         }
 
+        let params_changed = params_watcher.poll();
         let cap = capture.update(16);
-        let should_render = cap.updated || !rendered_initial;
+
+        if cap.has_frame && (cap.updated || params_changed) {
+            let blur_radius_phys = params_watcher.params().blur_radius * geom.scale_factor;
+            if let Err(err) = blur.run(
+                capture.tex(),
+                capture.srv(),
+                capture.tex_format(),
+                &renderer.sampler_clamp,
+                &renderer.blend_state,
+                blur_radius_phys,
+            ) {
+                log::warn!("Dual Kawase blur failed: {err:?}");
+            }
+        }
+
+        let should_render = cap.updated || params_changed || !rendered_initial;
 
         if should_render && renderer.wait_for_frame(32) {
             cb.has_capture = if cap.has_frame { 1.0 } else { 0.0 };
-            let srv = cap.has_frame.then(|| capture.srv());
+            cb.debug_view = params_watcher.params().debug_view;
+            let sharp_srv = cap.has_frame.then(|| capture.srv());
+            let blur_srv = cap.has_frame.then(|| blur.output_srv());
 
-            match renderer.render_frame(&cb, srv) {
+            match renderer.render_frame(&cb, sharp_srv, blur_srv) {
                 Ok(()) => rendered_initial = true,
                 Err(err) => {
                     log::warn!("render_frame failed: {err:?}");

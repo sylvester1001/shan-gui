@@ -46,7 +46,8 @@ pub struct GlassParamsCb {
     pub cap_size: [f32; 2],
     pub corner_radius: f32,
     pub has_capture: f32,
-    pub _pad: [f32; 2],
+    pub debug_view: u32,
+    pub _pad: f32,
 }
 
 pub struct D3DGlassRenderer {
@@ -244,7 +245,8 @@ impl D3DGlassRenderer {
     pub fn render_frame(
         &self,
         params: &GlassParamsCb,
-        backdrop_srv: Option<&ID3D11ShaderResourceView>,
+        sharp_srv: Option<&ID3D11ShaderResourceView>,
+        blur_srv: Option<&ID3D11ShaderResourceView>,
     ) -> Result<()> {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -271,7 +273,7 @@ impl D3DGlassRenderer {
             self.context.PSSetShader(&self.ps, None);
             self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             self.context
-                .PSSetShaderResources(0, Some(&[backdrop_srv.cloned()]));
+                .PSSetShaderResources(0, Some(&[sharp_srv.cloned(), blur_srv.cloned()]));
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.sampler_clamp.clone())]));
 

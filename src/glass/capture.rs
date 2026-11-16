@@ -119,6 +119,14 @@ impl DesktopCapture {
         &self.backdrop_srv
     }
 
+    pub fn tex(&self) -> &ID3D11Texture2D {
+        &self.backdrop_sharp
+    }
+
+    pub fn tex_format(&self) -> DXGI_FORMAT {
+        self.tex_format
+    }
+
     /// Waits up to `timeout_ms` for the next DWM frame update and copies the backdrop region on change.
     pub fn update(&mut self, timeout_ms: u32) -> CaptureUpdate {
         if self.duplication.is_none() {
