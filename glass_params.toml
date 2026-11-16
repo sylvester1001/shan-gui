@@ -9,7 +9,7 @@
 debug_view = 0
 
 # Blur radius: 0 = sharp, 0.5-2.5 = ultra-light crystal haze, 2.5-6.0 = light glass mist, 8-14 = heavier blur
-blur_radius = 4.5
+blur_radius = 3
 
 # Refraction & bezel geometry (Stage 4+)
 bezel = 16.0

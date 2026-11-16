@@ -63,7 +63,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         glass_rect.height() as u32,
     )?;
 
-    let capture_pad_phys = (64.0 * geom.scale_factor).round().max(64.0) as i32;
+    let capture_pad_phys = (96.0 * geom.scale_factor).round().max(96.0) as i32;
     let mut capture = DesktopCapture::new(
         renderer.device.clone(),
         renderer.context.clone(),
@@ -83,6 +83,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
     let mut params_watcher = ParamsWatcher::new("glass_params.toml");
 
+    let p_init = params_watcher.params();
     let mut cb = GlassParamsCb {
         win_size: [glass_rect.width() as f32, glass_rect.height() as f32],
         half_size: [
@@ -97,8 +98,15 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         corner_radius: (layout.corner_radius * geom.scale_factor)
             .min(bar_rect.height() as f32 * 0.5),
         has_capture: 0.0,
-        debug_view: params_watcher.params().debug_view,
-        _pad: 0.0,
+        debug_view: p_init.debug_view,
+        bezel: p_init.bezel * geom.scale_factor,
+        bezel_height: p_init.bezel_height * geom.scale_factor,
+        ior: p_init.ior,
+        thickness: p_init.thickness * geom.scale_factor,
+        lens_sign: p_init.lens_sign,
+        ca: p_init.ca,
+        sharp_mix: p_init.sharp_mix,
+        _pad: [0.0; 2],
     };
 
     let mut last_z_check = Instant::now();
@@ -158,8 +166,16 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let should_render = cap.updated || params_changed || !rendered_initial;
 
         if should_render && renderer.wait_for_frame(32) {
+            let cur_params = params_watcher.params();
             cb.has_capture = if cap.has_frame { 1.0 } else { 0.0 };
-            cb.debug_view = params_watcher.params().debug_view;
+            cb.debug_view = cur_params.debug_view;
+            cb.bezel = cur_params.bezel * geom.scale_factor;
+            cb.bezel_height = cur_params.bezel_height * geom.scale_factor;
+            cb.ior = cur_params.ior;
+            cb.thickness = cur_params.thickness * geom.scale_factor;
+            cb.lens_sign = cur_params.lens_sign;
+            cb.ca = cur_params.ca;
+            cb.sharp_mix = cur_params.sharp_mix;
             let sharp_srv = cap.has_frame.then(|| capture.srv());
             let blur_srv = cap.has_frame.then(|| blur.output_srv());
 

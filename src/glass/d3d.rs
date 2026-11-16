@@ -47,7 +47,14 @@ pub struct GlassParamsCb {
     pub corner_radius: f32,
     pub has_capture: f32,
     pub debug_view: u32,
-    pub _pad: f32,
+    pub bezel: f32,
+    pub bezel_height: f32,
+    pub ior: f32,
+    pub thickness: f32,
+    pub lens_sign: f32,
+    pub ca: f32,
+    pub sharp_mix: f32,
+    pub _pad: [f32; 2],
 }
 
 pub struct D3DGlassRenderer {
