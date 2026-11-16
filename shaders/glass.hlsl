@@ -29,7 +29,8 @@ cbuffer GlassParamsCB : register(b0) {
     float shadow_alpha;
     float shadow_offset_y;
     float dpi_scale;
-    float2 _pad;
+    float sheen_alpha;
+    float _pad;
 };
 
 struct VSOut {
@@ -199,10 +200,10 @@ float4 ps_main(VSOut inp) : SV_Target {
     // Subtle glass tint (keep tint.a <= 0.1 to stay translucent, never milky)
     col = lerp(col, tint.rgb, saturate(tint.a));
 
-    // Top soft sheen (0.05 -> 0.0 top-to-bottom gradient)
+    // Top soft sheen (sheen_alpha -> 0.0 top-to-bottom gradient)
     float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));
-    float sheen_alpha = 0.05 * (1.0 - smoothstep(0.0, 0.75, y_frac));
-    col = lerp(col, float3(1.0, 1.0, 1.0), sheen_alpha);
+    float cur_sheen = saturate(sheen_alpha) * (1.0 - smoothstep(0.0, 0.75, y_frac));
+    col = lerp(col, float3(1.0, 1.0, 1.0), cur_sheen);
 
     // Specular rim & inner glow
     col = saturate(col + spec_rgb);

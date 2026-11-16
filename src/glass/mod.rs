@@ -57,7 +57,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let bar_rect = geom.bar_phys;
     let glass_hwnd = create_glass_window(glass_rect, ui_hwnd)?;
 
-    let renderer = D3DGlassRenderer::new(
+    let mut renderer = D3DGlassRenderer::new(
         glass_hwnd,
         glass_rect.width() as u32,
         glass_rect.height() as u32,
@@ -118,7 +118,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         shadow_alpha: p_init.shadow_alpha,
         shadow_offset_y: p_init.shadow_offset_y * geom.scale_factor,
         dpi_scale: geom.scale_factor,
-        _pad: [0.0; 2],
+        sheen_alpha: p_init.sheen_alpha,
+        _pad: 0.0,
     };
 
     let mut last_z_check = Instant::now();
@@ -159,9 +160,11 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
 
         let params_changed = params_watcher.poll();
+        let glass_shader_changed = renderer.poll_hot_reload();
+        let blur_shader_changed = blur.poll_hot_reload();
         let cap = capture.update(16);
 
-        if cap.has_frame && (cap.updated || params_changed) {
+        if cap.has_frame && (cap.updated || params_changed || blur_shader_changed) {
             let blur_radius_phys = params_watcher.params().blur_radius * geom.scale_factor;
             if let Err(err) = blur.run(
                 capture.tex(),
@@ -175,7 +178,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             }
         }
 
-        let should_render = cap.updated || params_changed || !rendered_initial;
+        let should_render =
+            cap.updated || params_changed || glass_shader_changed || blur_shader_changed || !rendered_initial;
 
         if should_render && renderer.wait_for_frame(32) {
             let cur_params = params_watcher.params();
@@ -200,6 +204,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             cb.shadow_alpha = cur_params.shadow_alpha;
             cb.shadow_offset_y = cur_params.shadow_offset_y * geom.scale_factor;
             cb.dpi_scale = geom.scale_factor;
+            cb.sheen_alpha = cur_params.sheen_alpha;
             let sharp_srv = cap.has_frame.then(|| capture.srv());
             let blur_srv = cap.has_frame.then(|| blur.output_srv());
 

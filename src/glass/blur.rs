@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow};
+use crate::glass::params::FileMtimeWatcher;
 use windows::{
     Win32::Graphics::{
         Direct3D::{
@@ -115,6 +116,7 @@ pub struct DualKawaseBlur {
     ps_down: ID3D11PixelShader,
     ps_up: ID3D11PixelShader,
     ps_mix: ID3D11PixelShader,
+    shader_watcher: FileMtimeWatcher,
     cb: ID3D11Buffer,
     width: u32,
     height: u32,
@@ -133,7 +135,9 @@ impl DualKawaseBlur {
         height: u32,
         format: DXGI_FORMAT,
     ) -> Result<Self> {
-        let (vs, ps_down, ps_up, ps_mix) = compile_blur_shaders(&device)?;
+        let src =
+            std::fs::read_to_string("shaders/blur.hlsl").unwrap_or_else(|_| BLUR_HLSL.to_string());
+        let (vs, ps_down, ps_up, ps_mix) = compile_blur_shaders(&device, &src)?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<BlurCb>() as u32,
@@ -159,6 +163,7 @@ impl DualKawaseBlur {
             ps_down,
             ps_up,
             ps_mix,
+            shader_watcher: FileMtimeWatcher::new("shaders/blur.hlsl", true),
             cb,
             width: width.max(1),
             height: height.max(1),
@@ -172,6 +177,27 @@ impl DualKawaseBlur {
 
     pub fn output_srv(&self) -> &ID3D11ShaderResourceView {
         &self.output.srv
+    }
+
+    /// Checks `shaders/blur.hlsl` mtime every 500ms; keeps previous shaders on compile error.
+    pub fn poll_hot_reload(&mut self) -> bool {
+        let Some(src) = self.shader_watcher.poll_changed() else {
+            return false;
+        };
+        match compile_blur_shaders(&self.device, &src) {
+            Ok((vs, ps_down, ps_up, ps_mix)) => {
+                self.vs = vs;
+                self.ps_down = ps_down;
+                self.ps_up = ps_up;
+                self.ps_mix = ps_mix;
+                log::info!("Hot-reloaded shaders/blur.hlsl");
+                true
+            }
+            Err(err) => {
+                log::warn!("Hot-reload shaders/blur.hlsl failed (keeping previous shader): {err}");
+                false
+            }
+        }
     }
 
     /// Runs 2-level Dual Kawase blur (1/1 -> 1/2 -> 1/4 -> 1/2 -> 1/1) on `src_tex` / `src_srv`.
@@ -409,18 +435,18 @@ fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
 
 fn compile_blur_shaders(
     device: &ID3D11Device,
+    src: &str,
 ) -> Result<(
     ID3D11VertexShader,
     ID3D11PixelShader,
     ID3D11PixelShader,
     ID3D11PixelShader,
 )> {
-    let src = std::fs::read_to_string("shaders/blur.hlsl").unwrap_or_else(|_| BLUR_HLSL.to_string());
     unsafe {
-        let vs_blob = compile_blob(&src, s!("vs_main"), s!("vs_5_0"))?;
-        let down_blob = compile_blob(&src, s!("ps_downsample"), s!("ps_5_0"))?;
-        let up_blob = compile_blob(&src, s!("ps_upsample"), s!("ps_5_0"))?;
-        let mix_blob = compile_blob(&src, s!("ps_mix"), s!("ps_5_0"))?;
+        let vs_blob = compile_blob(src, s!("vs_main"), s!("vs_5_0"))?;
+        let down_blob = compile_blob(src, s!("ps_downsample"), s!("ps_5_0"))?;
+        let up_blob = compile_blob(src, s!("ps_upsample"), s!("ps_5_0"))?;
+        let mix_blob = compile_blob(src, s!("ps_mix"), s!("ps_5_0"))?;
 
         let mut vs = None;
         device

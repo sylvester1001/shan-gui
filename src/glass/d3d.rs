@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow};
+use crate::glass::params::FileMtimeWatcher;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
@@ -66,7 +67,8 @@ pub struct GlassParamsCb {
     pub shadow_alpha: f32,
     pub shadow_offset_y: f32,
     pub dpi_scale: f32,
-    pub _pad: [f32; 2],
+    pub sheen_alpha: f32,
+    pub _pad: f32,
 }
 
 pub struct D3DGlassRenderer {
@@ -81,6 +83,7 @@ pub struct D3DGlassRenderer {
     pub _comp_visual: IDCompositionVisual,
     pub vs: ID3D11VertexShader,
     pub ps: ID3D11PixelShader,
+    pub shader_watcher: FileMtimeWatcher,
     pub cb: ID3D11Buffer,
     pub blend_state: ID3D11BlendState,
     pub sampler_clamp: ID3D11SamplerState,
@@ -246,11 +249,31 @@ impl D3DGlassRenderer {
                 _comp_visual: comp_visual,
                 vs,
                 ps,
+                shader_watcher: FileMtimeWatcher::new("shaders/glass.hlsl", true),
                 cb,
                 blend_state,
                 sampler_clamp,
                 viewport,
             })
+        }
+    }
+
+    /// Checks `shaders/glass.hlsl` mtime every 500ms; keeps previous shaders on compile error.
+    pub fn poll_hot_reload(&mut self) -> bool {
+        let Some(src) = self.shader_watcher.poll_changed() else {
+            return false;
+        };
+        match compile_shaders(&self.device, &src) {
+            Ok((vs, ps)) => {
+                self.vs = vs;
+                self.ps = ps;
+                log::info!("Hot-reloaded shaders/glass.hlsl");
+                true
+            }
+            Err(err) => {
+                log::warn!("Hot-reload shaders/glass.hlsl failed (keeping previous shader): {err}");
+                false
+            }
         }
     }
 
