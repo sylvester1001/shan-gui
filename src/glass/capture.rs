@@ -1,0 +1,311 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use windows::{
+    Win32::{
+        Graphics::{
+            Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+            Direct3D11::{
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SHADER_RESOURCE_VIEW_DESC,
+                D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+                ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+            },
+            Dxgi::{
+                Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
+                DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
+                IDXGIResource,
+            },
+        },
+    },
+    core::Interface,
+};
+
+use crate::layout::PhysRect;
+
+struct FrameReleaseGuard<'a> {
+    dupl: &'a IDXGIOutputDuplication,
+}
+
+impl Drop for FrameReleaseGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.dupl.ReleaseFrame();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureUpdate {
+    pub has_frame: bool,
+    pub updated: bool,
+    pub available: bool,
+}
+
+pub struct DesktopCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    output1: IDXGIOutput1,
+    duplication: Option<IDXGIOutputDuplication>,
+    mon_rect: PhysRect,
+    capture_phys: PhysRect,
+    backdrop_sharp: ID3D11Texture2D,
+    backdrop_srv: ID3D11ShaderResourceView,
+    tex_format: DXGI_FORMAT,
+    last_reinit_attempt: Option<Instant>,
+    has_frame: bool,
+}
+
+impl DesktopCapture {
+    pub fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        output: IDXGIOutput,
+        glass_phys: PhysRect,
+        capture_pad_phys: i32,
+    ) -> Result<Self> {
+        let out_desc = unsafe { output.GetDesc().context("IDXGIOutput::GetDesc failed")? };
+        let mon_rect = PhysRect {
+            left: out_desc.DesktopCoordinates.left,
+            top: out_desc.DesktopCoordinates.top,
+            right: out_desc.DesktopCoordinates.right,
+            bottom: out_desc.DesktopCoordinates.bottom,
+        };
+
+        let capture_phys = PhysRect {
+            left: (glass_phys.left - capture_pad_phys).max(mon_rect.left),
+            top: (glass_phys.top - capture_pad_phys).max(mon_rect.top),
+            right: (glass_phys.right + capture_pad_phys).min(mon_rect.right),
+            bottom: (glass_phys.bottom + capture_pad_phys).min(mon_rect.bottom),
+        };
+
+        let output1: IDXGIOutput1 = output.cast().context("Cast IDXGIOutput to IDXGIOutput1")?;
+        let tex_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let (backdrop_sharp, backdrop_srv) = create_backdrop_texture(
+            &device,
+            capture_phys.width() as u32,
+            capture_phys.height() as u32,
+            tex_format,
+        )?;
+
+        let duplication = match unsafe { output1.DuplicateOutput(&device) } {
+            Ok(dupl) => Some(dupl),
+            Err(err) => {
+                log::warn!("Initial DuplicateOutput failed (will retry): {err:?}");
+                None
+            }
+        };
+
+        Ok(Self {
+            device,
+            context,
+            output1,
+            duplication,
+            mon_rect,
+            capture_phys,
+            backdrop_sharp,
+            backdrop_srv,
+            tex_format,
+            last_reinit_attempt: Some(Instant::now()),
+            has_frame: false,
+        })
+    }
+
+    pub fn capture_phys(&self) -> PhysRect {
+        self.capture_phys
+    }
+
+    pub fn srv(&self) -> &ID3D11ShaderResourceView {
+        &self.backdrop_srv
+    }
+
+    /// Waits up to `timeout_ms` for the next DWM frame update and copies the backdrop region on change.
+    pub fn update(&mut self, timeout_ms: u32) -> CaptureUpdate {
+        if self.duplication.is_none() {
+            let should_retry = self
+                .last_reinit_attempt
+                .map(|t| t.elapsed() >= Duration::from_millis(500))
+                .unwrap_or(true);
+            if should_retry {
+                self.last_reinit_attempt = Some(Instant::now());
+                match unsafe { self.output1.DuplicateOutput(&self.device) } {
+                    Ok(dupl) => {
+                        log::info!("DXGI Desktop Duplication initialized");
+                        self.duplication = Some(dupl);
+                    }
+                    Err(err) => {
+                        log::debug!("DuplicateOutput retry failed: {err:?}");
+                    }
+                }
+            }
+            if self.duplication.is_none() {
+                return CaptureUpdate {
+                    has_frame: self.has_frame,
+                    updated: false,
+                    available: false,
+                };
+            }
+        }
+
+        let Some(dupl) = self.duplication.as_ref() else {
+            return CaptureUpdate {
+                has_frame: self.has_frame,
+                updated: false,
+                available: false,
+            };
+        };
+
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_res: Option<IDXGIResource> = None;
+        let res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) };
+
+        let mut updated = false;
+
+        match res {
+            Ok(()) => {
+                let _release = FrameReleaseGuard { dupl };
+                // Skip pointer-only updates once an initial desktop image has been captured.
+                if !self.has_frame || frame_info.LastPresentTime != 0 {
+                    if let Some(res_iface) = desktop_res {
+                        match res_iface.cast::<ID3D11Texture2D>() {
+                            Ok(src_tex) => {
+                                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                                unsafe { src_tex.GetDesc(&mut src_desc) };
+
+                                if src_desc.Format != self.tex_format {
+                                    match create_backdrop_texture(
+                                        &self.device,
+                                        self.capture_phys.width() as u32,
+                                        self.capture_phys.height() as u32,
+                                        src_desc.Format,
+                                    ) {
+                                        Ok((tex, srv)) => {
+                                            self.backdrop_sharp = tex;
+                                            self.backdrop_srv = srv;
+                                            self.tex_format = src_desc.Format;
+                                        }
+                                        Err(err) => {
+                                            log::warn!("Failed to recreate backdrop texture: {err:?}");
+                                            return CaptureUpdate {
+                                                has_frame: self.has_frame,
+                                                updated: false,
+                                                available: true,
+                                            };
+                                        }
+                                    }
+                                }
+
+                                let src_x =
+                                    (self.capture_phys.left - self.mon_rect.left).max(0) as u32;
+                                let src_y =
+                                    (self.capture_phys.top - self.mon_rect.top).max(0) as u32;
+                                let copy_w = (self.capture_phys.width() as u32)
+                                    .min(src_desc.Width.saturating_sub(src_x));
+                                let copy_h = (self.capture_phys.height() as u32)
+                                    .min(src_desc.Height.saturating_sub(src_y));
+
+                                if copy_w > 0 && copy_h > 0 {
+                                    let src_box = D3D11_BOX {
+                                        left: src_x,
+                                        top: src_y,
+                                        front: 0,
+                                        right: src_x + copy_w,
+                                        bottom: src_y + copy_h,
+                                        back: 1,
+                                    };
+                                    unsafe {
+                                        self.context.CopySubresourceRegion(
+                                            &self.backdrop_sharp,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            &src_tex,
+                                            0,
+                                            Some(&src_box),
+                                        );
+                                    }
+                                    self.has_frame = true;
+                                    updated = true;
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("Cast IDXGIResource to ID3D11Texture2D failed: {err:?}");
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // Desktop image unchanged: keep using previous backdrop_sharp without clearing
+            }
+            Err(err)
+                if err.code() == DXGI_ERROR_ACCESS_LOST || err.code() == DXGI_ERROR_INVALID_CALL =>
+            {
+                log::warn!("Desktop Duplication lost ({:?}); recreating", err.code());
+                self.duplication = None;
+                self.last_reinit_attempt = None;
+            }
+            Err(err) => {
+                log::warn!("AcquireNextFrame error: {err:?}");
+            }
+        }
+
+        CaptureUpdate {
+            has_frame: self.has_frame,
+            updated,
+            available: self.duplication.is_some(),
+        }
+    }
+}
+
+fn create_backdrop_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    let mut tex = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .context("CreateTexture2D for backdrop_sharp failed")?;
+    }
+    let tex = tex.context("backdrop_sharp texture is null")?;
+
+    let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+
+    let mut srv = None;
+    unsafe {
+        device
+            .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
+            .context("CreateShaderResourceView for backdrop_sharp failed")?;
+    }
+    let srv = srv.context("backdrop_sharp SRV is null")?;
+    Ok((tex, srv))
+}

@@ -1,0 +1,146 @@
+mod capture;
+mod d3d;
+mod window;
+
+use std::time::{Duration, Instant};
+
+use windows::Win32::{
+    Foundation::HWND,
+    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
+    UI::WindowsAndMessaging::{
+        DispatchMessageW, GW_HWNDNEXT, GetWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, TranslateMessage, WM_QUIT,
+    },
+};
+
+use crate::{
+    glass::{
+        capture::DesktopCapture,
+        d3d::{D3DGlassRenderer, GlassParamsCb},
+        window::create_glass_window,
+    },
+    layout::{BarLayout, ResolvedGeometry},
+};
+
+pub fn spawn_glass_thread(ui_hwnd_raw: isize, geom: ResolvedGeometry, layout: BarLayout) {
+    std::thread::Builder::new()
+        .name("liquid-glass-render".into())
+        .spawn(move || {
+            let ui_hwnd = HWND(ui_hwnd_raw as *mut core::ffi::c_void);
+            if let Err(err) = run_glass_loop(ui_hwnd, geom, layout) {
+                log::error!("Glass thread error: {err:?}");
+            }
+        })
+        .expect("Failed to spawn glass render thread");
+}
+
+fn is_below_ui(ui_hwnd: HWND, glass_hwnd: HWND) -> bool {
+    let mut cur = unsafe { GetWindow(ui_hwnd, GW_HWNDNEXT) }.unwrap_or_default();
+    while !cur.is_invalid() {
+        if cur == glass_hwnd {
+            return true;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+    false
+}
+
+fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> anyhow::Result<()> {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    let glass_rect = geom.glass_phys;
+    let bar_rect = geom.bar_phys;
+    let glass_hwnd = create_glass_window(glass_rect, ui_hwnd)?;
+
+    let renderer = D3DGlassRenderer::new(
+        glass_hwnd,
+        glass_rect.width() as u32,
+        glass_rect.height() as u32,
+    )?;
+
+    let capture_pad_phys = (64.0 * geom.scale_factor).round().max(64.0) as i32;
+    let mut capture = DesktopCapture::new(
+        renderer.device.clone(),
+        renderer.context.clone(),
+        renderer.primary_output.clone(),
+        glass_rect,
+        capture_pad_phys,
+    )?;
+    let cap_rect = capture.capture_phys();
+
+    let mut cb = GlassParamsCb {
+        win_size: [glass_rect.width() as f32, glass_rect.height() as f32],
+        half_size: [
+            bar_rect.width() as f32 * 0.5,
+            bar_rect.height() as f32 * 0.5,
+        ],
+        cap_origin: [
+            (glass_rect.left - cap_rect.left) as f32,
+            (glass_rect.top - cap_rect.top) as f32,
+        ],
+        cap_size: [cap_rect.width() as f32, cap_rect.height() as f32],
+        corner_radius: (layout.corner_radius * geom.scale_factor)
+            .min(bar_rect.height() as f32 * 0.5),
+        has_capture: 0.0,
+        _pad: [0.0; 2],
+    };
+
+    let mut last_z_check = Instant::now();
+    let mut rendered_initial = false;
+
+    loop {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return Ok(());
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        if !unsafe { IsWindow(Some(ui_hwnd)) }.as_bool() {
+            break;
+        }
+
+        // Re-assert Z-order once per second: glass_hwnd must remain beneath ui_hwnd
+        if last_z_check.elapsed() >= Duration::from_secs(1) {
+            last_z_check = Instant::now();
+            if !is_below_ui(ui_hwnd, glass_hwnd) {
+                let _ = unsafe {
+                    SetWindowPos(
+                        glass_hwnd,
+                        Some(ui_hwnd),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
+
+        let cap = capture.update(16);
+        let should_render = cap.updated || !rendered_initial;
+
+        if should_render && renderer.wait_for_frame(32) {
+            cb.has_capture = if cap.has_frame { 1.0 } else { 0.0 };
+            let srv = cap.has_frame.then(|| capture.srv());
+
+            match renderer.render_frame(&cb, srv) {
+                Ok(()) => rendered_initial = true,
+                Err(err) => {
+                    log::warn!("render_frame failed: {err:?}");
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            }
+        } else if !cap.available {
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+
+    Ok(())
+}
