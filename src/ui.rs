@@ -1,17 +1,31 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gpui::{
-    Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Timer, Window, div, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Timer, Window, div,
+    img, px, rgba,
 };
 
-use crate::layout::{BarLayout, ResolvedGeometry};
+use crate::{
+    layout::{BarLayout, ResolvedGeometry},
+    taskbar::{
+        pinned::{PinnedAction, PinnedItem, default_pinned_items, execute_pinned_action},
+        plugin::{PluginRegistry, PluginSlot},
+        win_list::{
+            IconCache, TaskWindowItem, activate_or_toggle_minimize, enumerate_taskbar_windows,
+            request_window_context_menu,
+        },
+    },
+};
 
 pub struct IslandUiView {
-    click_count: u32,
-    toggle_active: bool,
+    ui_hwnd_raw: isize,
+    pinned: Vec<PinnedItem>,
+    windows: Vec<TaskWindowItem>,
+    icon_cache: IconCache,
+    plugins: PluginRegistry,
     clock_text: String,
-    last_label: String,
+    last_snapshot: Vec<(isize, String, bool, bool)>,
 }
 
 impl IslandUiView {
@@ -21,27 +35,36 @@ impl IslandUiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let entity_handle = cx.entity().downgrade();
         #[cfg(target_os = "windows")]
         {
             let bar_phys = geom.bar_phys;
             let corner_radius_phys = (layout.corner_radius * geom.scale_factor).round() as i32;
-            window.defer(cx, move |window, _cx| {
+            window.defer(cx, move |window, cx| {
                 if let Some(ui_hwnd_raw) =
                     crate::win32::configure_ui_window(window, bar_phys, corner_radius_phys)
                 {
+                    let _ = entity_handle.update(cx, |view, cx| {
+                        view.ui_hwnd_raw = ui_hwnd_raw;
+                        view.refresh_windows();
+                        cx.notify();
+                    });
                     crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
                 }
             });
         }
 
-        // Update clock display every second
+        // Poll window list and local clock cleanly; notify only when state changes.
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_secs(1)).await;
+                Timer::after(Duration::from_millis(200)).await;
                 let ok = this
                     .update(cx, |view, cx| {
-                        view.refresh_clock();
-                        cx.notify();
+                        let clock_changed = view.refresh_clock();
+                        let win_changed = view.refresh_windows();
+                        if clock_changed || win_changed {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !ok {
@@ -52,73 +75,276 @@ impl IslandUiView {
         .detach();
 
         let mut view = Self {
-            click_count: 0,
-            toggle_active: false,
+            ui_hwnd_raw: 0,
+            pinned: default_pinned_items(),
+            windows: Vec::new(),
+            icon_cache: IconCache::default(),
+            plugins: PluginRegistry::new(),
             clock_text: String::new(),
-            last_label: "Ready".to_string(),
+            last_snapshot: Vec::new(),
         };
         view.refresh_clock();
         view
     }
 
-    fn refresh_clock(&mut self) {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let local = secs + 8 * 3600;
-        let h = (local / 3600) % 24;
-        let m = (local / 60) % 60;
-        self.clock_text = format!("{:02}:{:02}", h, m);
+    fn refresh_clock(&mut self) -> bool {
+        let next = current_local_clock();
+        if next != self.clock_text {
+            self.clock_text = next;
+            true
+        } else {
+            false
+        }
     }
 
-    fn bar_button(
+    fn refresh_windows(&mut self) -> bool {
+        let items = enumerate_taskbar_windows(self.ui_hwnd_raw, &mut self.icon_cache);
+        let next_snap: Vec<(isize, String, bool, bool)> = items
+            .iter()
+            .map(|w| (w.hwnd_raw, w.title.clone(), w.is_active, w.is_minimized))
+            .collect();
+
+        let changed = next_snap != self.last_snapshot;
+        if changed {
+            self.last_snapshot = next_snap;
+            self.windows = items;
+        }
+        changed
+    }
+
+    fn shadow_label(&self, text: SharedString, color: u32) -> impl IntoElement {
+        div()
+            .relative()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .left(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgba(0x00000080))
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgba(color))
+                    .child(text),
+            )
+    }
+
+    fn start_logo(&self) -> impl IntoElement {
+        let pane = |color: u32| div().w(px(7.0)).h(px(7.0)).rounded(px(1.5)).bg(rgba(color));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .child(pane(0x60a5faff))
+                    .child(pane(0x38bdf8ff)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .child(pane(0x3b82f6ff))
+                    .child(pane(0x0ea5e9ff)),
+            )
+    }
+
+    fn render_pinned_button(
+        &self,
+        item: &PinnedItem,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover_bg: Hsla = rgba(0xffffff1f).into();
+        let active_bg: Hsla = rgba(0xffffff33).into();
+        let action = item.action.clone();
+        let label = SharedString::from(item.label);
+
+        let icon_el: AnyElement = match (&item.action, &item.icon) {
+            (PinnedAction::StartMenu, _) => self.start_logo().into_any_element(),
+            (_, Some(render_img)) => img(render_img.clone())
+                .w(px(18.0))
+                .h(px(18.0))
+                .into_any_element(),
+            (PinnedAction::Search, None) => div()
+                .text_sm()
+                .text_color(rgba(0xffffffff))
+                .child("🔍")
+                .into_any_element(),
+            _ => div()
+                .text_sm()
+                .text_color(rgba(0xffffffff))
+                .child("📁")
+                .into_any_element(),
+        };
+
+        div()
+            .id(item.id)
+            .px(px(10.0))
+            .h(px(38.0))
+            .rounded(px(12.0))
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(icon_el)
+            .child(self.shadow_label(label, 0xffffffff))
+            .on_click(cx.listener(move |_, _, _, _| {
+                execute_pinned_action(&action);
+            }))
+    }
+
+    fn render_window_button(
+        &self,
+        item: &TaskWindowItem,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover_bg: Hsla = rgba(0xffffff1f).into();
+        let pressed_bg: Hsla = rgba(0xffffff33).into();
+        let active_bg: Hsla = rgba(0xffffff29).into();
+        let idle_bg: Hsla = rgba(0xffffff0d).into();
+
+        let hwnd_raw = item.hwnd_raw;
+        let is_active = item.is_active;
+        let is_min = item.is_minimized;
+
+        let text_color = if is_active {
+            0xffffffff
+        } else if is_min {
+            0xffffff99
+        } else {
+            0xffffffe6
+        };
+
+        let icon_el: AnyElement = if let Some(render_img) = &item.icon {
+            img(render_img.clone())
+                .w(px(18.0))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            let initial = item
+                .title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            div()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(px(4.0))
+                .bg(rgba(0xffffff28))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgba(0xffffffff))
+                .child(initial)
+                .into_any_element()
+        };
+
+        let indicator_w = if is_active { px(16.0) } else { px(6.0) };
+        let indicator_color = if is_active { 0x60a5faff } else { 0xffffff70 };
+
+        div()
+            .id(("win-item", hwnd_raw as usize))
+            .relative()
+            .min_w(px(96.0))
+            .max_w(px(200.0))
+            .flex_1()
+            .h(px(38.0))
+            .px(px(10.0))
+            .rounded(px(12.0))
+            .bg(if is_active { active_bg } else { idle_bg })
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .overflow_hidden()
+            .child(icon_el)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.shadow_label(SharedString::from(item.title.clone()), text_color)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(indicator_w)
+                            .h(px(2.5))
+                            .rounded(px(2.0))
+                            .bg(rgba(indicator_color)),
+                    ),
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                activate_or_toggle_minimize(hwnd_raw);
+                if view.refresh_windows() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |view, _, _, _| {
+                    request_window_context_menu(view.ui_hwnd_raw, hwnd_raw);
+                }),
+            )
+    }
+
+    fn render_utility_button(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
-        selected: bool,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let label_str: SharedString = label.into();
-        let hover_bg: Hsla = rgba(0xffffff1f).into(); // alpha 0.12
-        let active_bg: Hsla = rgba(0xffffff33).into(); // alpha 0.20
-        let selected_bg: Hsla = rgba(0xffffff29).into();
-
+        let hover_bg: Hsla = rgba(0xffffff1f).into();
+        let active_bg: Hsla = rgba(0xffffff33).into();
         div()
             .id(id)
-            .px(px(14.0))
+            .px(px(10.0))
             .h(px(38.0))
             .rounded(px(12.0))
-            .when(selected, |this| this.bg(selected_bg))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
-            .relative()
-            .child(
-                div()
-                    .relative()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    // Crisp white text with subtle shadow layer for contrast on bright wallpapers
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(1.0))
-                            .left(px(0.0))
-                            .text_color(rgba(0x00000075))
-                            .child(label_str.clone()),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .text_color(rgba(0xffffffff))
-                            .child(label_str),
-                    ),
-            )
+            .flex_shrink_0()
+            .child(self.shadow_label(label.into(), 0xffffffff))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
             }))
@@ -126,118 +352,75 @@ impl IslandUiView {
 }
 
 impl Render for IslandUiView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count_label = format!("🔢 Count: {}", self.click_count);
-        let toggle_label = if self.toggle_active {
-            "✦ Active: ON"
-        } else {
-            "✦ Active: OFF"
-        };
-        let clock_label = format!("🕒 {}", self.clock_text);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
+        let mut pinned_els = Vec::with_capacity(self.pinned.len());
+        for item in &self.pinned {
+            pinned_els.push(self.render_pinned_button(item, cx));
+        }
+        let mut window_els = Vec::with_capacity(self.windows.len());
+        for item in &self.windows {
+            window_els.push(self.render_window_button(item, cx));
+        }
 
         div()
             .id("island-ui-root")
             .size_full()
             .bg(gpui::transparent_black())
             .font_family("Segoe UI")
-            .px(px(16.0))
+            .px(px(14.0))
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
+            .gap(px(8.0))
+            // Left fixed zone: Start, Search, Files
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(self.bar_button(
-                        "btn-start",
-                        "❖ Start",
-                        false,
-                        |this, _, cx| {
-                            this.last_label = "Start".to_string();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.bar_button(
-                        "btn-search",
-                        "🔍 Search",
-                        false,
-                        |this, _, cx| {
-                            this.last_label = "Search".to_string();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.bar_button(
-                        "btn-files",
-                        "📁 Files",
-                        false,
-                        |this, _, cx| {
-                            this.last_label = "Files".to_string();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.bar_button(
-                        "btn-counter",
-                        count_label,
-                        false,
-                        |this, _, cx| {
-                            this.click_count += 1;
-                            this.last_label = format!("Count={}", this.click_count);
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.bar_button(
-                        "btn-toggle",
-                        toggle_label,
-                        self.toggle_active,
-                        |this, _, cx| {
-                            this.toggle_active = !this.toggle_active;
-                            this.last_label = if this.toggle_active {
-                                "Active ON".to_string()
-                            } else {
-                                "Active OFF".to_string()
-                            };
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .children(pinned_els),
             )
+            // Subtle vertical divider
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(22.0))
+                    .bg(rgba(0xffffff2c))
+                    .flex_shrink_0(),
+            )
+            // Middle task list: open top-level windows (icon + title)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .children(window_els),
+            )
+            // Right system / plugin slot zone
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(self.bar_button(
-                        "btn-volume",
-                        format!("🔊 {}", self.last_label),
-                        false,
-                        |this, _, cx| {
-                            this.last_label = "Volume".to_string();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.bar_button(
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .children(right_plugins)
+                    .child(self.render_utility_button(
                         "btn-clock",
-                        clock_label,
-                        false,
-                        |this, _, cx| {
-                            this.last_label = "Clock".to_string();
-                            cx.notify();
-                        },
+                        format!("🕒 {}", self.clock_text),
+                        |_, _, _| {},
                         cx,
                     ))
-                    .child(self.bar_button(
+                    .child(self.render_utility_button(
                         "btn-quit",
-                        "✕ Quit",
-                        false,
+                        "✕",
                         |_, _, cx| {
                             cx.quit();
                         },
@@ -245,4 +428,15 @@ impl Render for IslandUiView {
                     )),
             )
     }
+}
+
+#[cfg(target_os = "windows")]
+fn current_local_clock() -> String {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_local_clock() -> String {
+    "00:00".to_string()
 }

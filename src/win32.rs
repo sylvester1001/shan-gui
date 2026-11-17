@@ -25,6 +25,8 @@ use windows::Win32::{
 use crate::layout::PhysRect;
 
 #[cfg(target_os = "windows")]
+const WM_ACTIVATE: u32 = 0x0006;
+#[cfg(target_os = "windows")]
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[cfg(target_os = "windows")]
@@ -46,6 +48,12 @@ unsafe extern "system" fn ui_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     match msg {
+        WM_ACTIVATE => {
+            // Capture the previously active external window before our bar took focus.
+            if (wparam.0 & 0xFFFF) != 0 && lparam.0 != 0 {
+                crate::taskbar::win_list::record_external_foreground(lparam.0);
+            }
+        }
         WM_MOUSELEAVE => {
             // GPUI Windows backend does not move mouse_position offscreen on WM_MOUSELEAVE;
             // send an offscreen WM_MOUSEMOVE so button hover states reset cleanly.

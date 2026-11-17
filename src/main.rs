@@ -1,5 +1,6 @@
 mod glass;
 mod layout;
+mod taskbar;
 mod ui;
 mod win32;
 

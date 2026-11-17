@@ -4650,9 +4650,11 @@ dependencies = [
  "anyhow",
  "env_logger",
  "gpui",
+ "image",
  "log",
  "raw-window-handle",
  "serde",
+ "smallvec",
  "toml 0.8.23",
  "windows",
 ]
