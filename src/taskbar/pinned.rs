@@ -85,26 +85,10 @@ pub fn execute_pinned_action(action: &PinnedAction) {
                 dismiss_active_flyout();
             } else if at_press == FLYOUT_SEARCH {
                 // Already dismissed by the mouse-down.
-            } else if now == FLYOUT_START_MENU || at_press == FLYOUT_START_MENU {
-                // On a WS_EX_NOACTIVATE bar, clicking Search does not dismiss Start on its own,
-                // so explicitly close Start first and send Win+S once Start is cloaked.
-                if now == FLYOUT_START_MENU {
-                    trigger_start_menu();
-                }
-                std::thread::Builder::new()
-                    .name("open-search-after-start".into())
-                    .spawn(|| {
-                        for _ in 0..30 {
-                            if !crate::taskbar::flyout::start_menu_shown() {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(40));
-                        trigger_search();
-                    })
-                    .ok();
             } else {
+                // Send Win+S directly even when Start is open so Windows cross-animates Search
+                // immediately over Start's slide-down exit animation instead of waiting for Start
+                // to finish cloaking first.
                 trigger_search();
             }
         }
