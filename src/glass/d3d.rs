@@ -68,7 +68,7 @@ pub struct GlassParamsCb {
     pub shadow_offset_y: f32,
     pub dpi_scale: f32,
     pub sheen_alpha: f32,
-    pub _pad: f32,
+    pub corner_power: f32,
 }
 
 pub struct D3DGlassRenderer {
@@ -324,6 +324,7 @@ impl D3DGlassRenderer {
                 .Present(0, Default::default())
                 .ok()
                 .context("SwapChain Present")?;
+            self.context.Flush();
         }
         Ok(())
     }

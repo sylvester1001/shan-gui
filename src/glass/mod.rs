@@ -119,7 +119,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         shadow_offset_y: p_init.shadow_offset_y * geom.scale_factor,
         dpi_scale: geom.scale_factor,
         sheen_alpha: p_init.sheen_alpha,
-        _pad: 0.0,
+        corner_power: p_init.corner_power,
     };
 
     let mut last_z_check = Instant::now();
@@ -205,6 +205,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             cb.shadow_offset_y = cur_params.shadow_offset_y * geom.scale_factor;
             cb.dpi_scale = geom.scale_factor;
             cb.sheen_alpha = cur_params.sheen_alpha;
+            cb.corner_power = cur_params.corner_power;
             let sharp_srv = cap.has_frame.then(|| capture.srv());
             let blur_srv = cap.has_frame.then(|| blur.output_srv());
 

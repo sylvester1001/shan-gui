@@ -30,7 +30,7 @@ cbuffer GlassParamsCB : register(b0) {
     float shadow_offset_y;
     float dpi_scale;
     float sheen_alpha;
-    float _pad;
+    float corner_power;
 };
 
 struct VSOut {
@@ -45,16 +45,30 @@ VSOut vs_main(uint vid : SV_VertexID) {
     return o;
 }
 
-float sdRoundBox(float2 p, float2 b, float r) {
+float sdSquircleRaw(float2 p, float2 b, float r, float n) {
     float2 q = abs(p) - b + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float2 qp = max(q, 0.0);
+    float p_exp = clamp(n, 2.0, 6.0);
+    float sum = pow(qp.x, p_exp) + pow(qp.y, p_exp);
+    float corner = (sum > 0.0) ? pow(sum, 1.0 / p_exp) : 0.0;
+    return min(max(q.x, q.y), 0.0) + corner - r;
+}
+
+// Gradient-normalized continuous-curvature squircle SDF (Apple Dock style corners)
+float sdSquircleBox(float2 p, float2 b, float r, float n) {
+    float d = sdSquircleRaw(p, b, r, n);
+    const float eps = 0.5;
+    float gx = sdSquircleRaw(p + float2(eps, 0.0), b, r, n) - sdSquircleRaw(p - float2(eps, 0.0), b, r, n);
+    float gy = sdSquircleRaw(p + float2(0.0, eps), b, r, n) - sdSquircleRaw(p - float2(0.0, eps), b, r, n);
+    float g_len = length(float2(gx, gy));
+    return (g_len > 1e-4) ? (d / max(g_len, 0.5)) : d;
 }
 
 // Numerical gradient of SDF (points outward from the shape)
-float2 gradSDF(float2 rel, float2 b, float r) {
+float2 gradSDF(float2 rel, float2 b, float r, float n) {
     const float eps = 0.5;
-    float dx = sdRoundBox(rel + float2(eps, 0.0), b, r) - sdRoundBox(rel - float2(eps, 0.0), b, r);
-    float dy = sdRoundBox(rel + float2(0.0, eps), b, r) - sdRoundBox(rel - float2(0.0, eps), b, r);
+    float dx = sdSquircleRaw(rel + float2(eps, 0.0), b, r, n) - sdSquircleRaw(rel - float2(eps, 0.0), b, r, n);
+    float dy = sdSquircleRaw(rel + float2(0.0, eps), b, r, n) - sdSquircleRaw(rel - float2(0.0, eps), b, r, n);
     float2 g = float2(dx, dy);
     float len = length(g);
     return (len > 1e-5) ? (g / len) : float2(0.0, 0.0);
@@ -81,13 +95,14 @@ float4 ps_main(VSOut inp) : SV_Target {
     float2 p = inp.pos.xy;
     float2 center = win_size * 0.5;
     float2 rel = p - center;
-    float d = sdRoundBox(rel, half_size, corner_radius);
+    float cp = max(corner_power, 2.0);
+    float d = sdSquircleBox(rel, half_size, corner_radius, cp);
 
     // Anti-aliased coverage (1 inside, 0 outside)
     float cov = saturate(0.5 - d);
 
     // Outer drop shadow (d > 0 or under anti-aliased edge), shifted down by shadow_offset_y
-    float d_shadow = sdRoundBox(rel - float2(0.0, shadow_offset_y), half_size, corner_radius);
+    float d_shadow = sdSquircleBox(rel - float2(0.0, shadow_offset_y), half_size, corner_radius, cp);
     float s_dist = max(d_shadow, 0.0);
     float sigma_safe = max(shadow_sigma, 0.1);
     float ratio = s_dist / sigma_safe;
@@ -110,18 +125,19 @@ float4 ps_main(VSOut inp) : SV_Target {
     float bezel_safe = max(bezel, 1e-3);
     float t = saturate(depth / bezel_safe);
 
-    // 2. Convex squircle height & derivative dz/d(depth), clamped to [0, 8]
+    // 2. Convex squircle height & derivative dz/d(depth), clamped to [0, 4.0]
+    // Clamping to 4.0 keeps edge refraction physically confined to the curved bezel rim.
     float dzdd = 0.0;
     if (depth < bezel_safe) {
         const float eps_d = 0.25;
         float d0 = max(depth - eps_d, 0.0);
         float d1 = min(depth + eps_d, bezel_safe);
         float dz = bezel_height * (squircleProf(d1 / bezel_safe) - squircleProf(d0 / bezel_safe));
-        dzdd = clamp(dz / max(d1 - d0, 1e-4), 0.0, 8.0);
+        dzdd = clamp(dz / max(d1 - d0, 1e-4), 0.0, 4.0);
     }
 
     // 3. Inward gradient & 3D surface normal
-    float2 inward = -gradSDF(rel, half_size, corner_radius);
+    float2 inward = -gradSDF(rel, half_size, corner_radius, cp);
     float3 n = normalize(float3(-inward * dzdd, 1.0));
 
     // 4. Snell refraction through surface normal
@@ -180,7 +196,7 @@ float4 ps_main(VSOut inp) : SV_Target {
         return float4(blur_col * cov, cov);
     }
 
-    // 6. Stage 5 Final (debug_view == 0):
+    // 6. Final Liquid Glass:
     // Refraction + chromatic dispersion + blur mix
     float ca_scale = ca * (1.0 - t);
     float2 off_r = offset * (1.0 + ca_scale);

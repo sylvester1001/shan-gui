@@ -35,7 +35,7 @@ impl Default for BarLayout {
         Self {
             mode: WidthMode::FullWidth { margin_x: 12.0 },
             height: 60.0,
-            corner_radius: 28.0,
+            corner_radius: 18.0,
             gap_above_taskbar: 8.0,
             shadow_margin: 24.0,
         }

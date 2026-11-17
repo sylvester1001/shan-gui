@@ -28,6 +28,7 @@ pub struct GlassParams {
     pub shadow_sigma: f32,
     pub shadow_alpha: f32,
     pub shadow_offset_y: f32,
+    pub corner_power: f32,
 }
 
 impl Default for GlassParams {
@@ -38,7 +39,7 @@ impl Default for GlassParams {
             bezel: 16.0,
             bezel_height: 18.0,
             ior: 1.5,
-            thickness: 60.0,
+            thickness: 20.0,
             lens_sign: 1.0,
             ca: 0.06,
             sharp_mix: 0.5,
@@ -54,6 +55,7 @@ impl Default for GlassParams {
             shadow_sigma: 10.0,
             shadow_alpha: 0.28,
             shadow_offset_y: 4.0,
+            corner_power: 2.8,
         }
     }
 }
