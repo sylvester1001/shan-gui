@@ -223,20 +223,29 @@ float4 ps_main(VSOut inp) : SV_Target {
     float b = sampleBackdropAt(p + off_b, sharp_w).b;
     float3 col = float3(r, g, b);
 
-    // Saturation & subtle brightness lift
+    // Adaptive brightness/tint: keep dark wallpapers crystal deep instead of milky grey
     float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    col = saturate(lerp(float3(luma, luma, luma), col, saturation) + brightness);
+    float bright_bg = smoothstep(0.10, 0.65, luma);
+    float adaptive_bright = brightness * lerp(0.35, 1.0, bright_bg);
+    float adaptive_tint_a = saturate(tint.a) * lerp(0.45, 1.0, bright_bg);
 
-    // Subtle glass tint (keep tint.a <= 0.1 to stay translucent, never milky)
-    col = lerp(col, tint.rgb, saturate(tint.a));
+    col = saturate(lerp(float3(luma, luma, luma), col, saturation) + adaptive_bright);
+    col = lerp(col, tint.rgb, adaptive_tint_a);
 
-    // Top soft sheen (sheen_alpha -> 0.0 top-to-bottom gradient)
+    // Top soft sheen (sheen_alpha -> 0.0 top-to-bottom gradient, moderated on dark bg)
     float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));
-    float cur_sheen = saturate(sheen_alpha) * (1.0 - smoothstep(0.0, 0.75, y_frac));
+    float cur_sheen = saturate(sheen_alpha) * lerp(0.50, 1.0, bright_bg) * (1.0 - smoothstep(0.0, 0.75, y_frac));
     col = lerp(col, float3(1.0, 1.0, 1.0), cur_sheen);
 
-    // Specular rim & inner glow
-    col = saturate(col + spec_rgb);
+    // Adaptive rim contrast: delicate dark glass contour on bright/white backgrounds
+    float outer_contour = 1.0 - smoothstep(0.0, 2.2 * dpi_scale, depth);
+    float white_bg = smoothstep(0.48, 0.92, luma);
+    float inner_depth_band = glow_band * (1.0 - rim_band) * smoothstep(0.30, 0.85, luma);
+    col *= (1.0 - white_bg * outer_contour * 0.11 - inner_depth_band * 0.04);
+
+    // Specular rim & 3D Fresnel glow (avoid flat clipping on near-white)
+    float spec_damp = 1.0 - 0.30 * smoothstep(0.68, 1.0, luma);
+    col = saturate(col + spec_rgb * spec_damp);
 
     // Composite premultiplied glass over outer shadow cleanly at the anti-aliased edge
     float out_a = cov + shadow_a * (1.0 - cov);
