@@ -2,15 +2,19 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Timer, Window, div,
-    img, px, rgba,
+    ParentElement, Render, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
+    Styled, Timer, Window, div, img, px, rgba,
 };
 
 use crate::{
-    layout::{BarLayout, ResolvedGeometry},
+    layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::{
         pinned::{PinnedAction, PinnedItem, default_pinned_items, execute_pinned_action},
         plugin::{PluginRegistry, PluginSlot},
+        sys_controls::{
+            SystemStatus, adjust_volume_steps, current_system_status, start_status_sampler,
+            toggle_ime, toggle_mute, toggle_notification_center, toggle_quick_settings,
+        },
         win_list::{
             IconCache, TaskWindowItem, activate_or_toggle_minimize, enumerate_taskbar_windows,
             request_window_context_menu,
@@ -20,11 +24,12 @@ use crate::{
 
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
+    target_workarea: Option<PhysRect>,
     pinned: Vec<PinnedItem>,
     windows: Vec<TaskWindowItem>,
     icon_cache: IconCache,
     plugins: PluginRegistry,
-    clock_text: String,
+    sys_status: SystemStatus,
     last_snapshot: Vec<(isize, String, bool, bool)>,
 }
 
@@ -59,23 +64,26 @@ impl IslandUiView {
                 if let Some(wa) = geom.target_workarea {
                     crate::taskbar::shell_bar::takeover_bottom_taskbar(wa);
                 }
+                start_status_sampler(ui_hwnd_raw);
+                crate::taskbar::tray_probe::spawn_tray_probe_once();
                 let _ = this.update(cx, |view, cx| {
                     view.refresh_windows();
+                    view.refresh_system_status();
                     cx.notify();
                 });
             })
             .detach();
         }
 
-        // Poll window list and local clock cleanly; notify only when state changes.
+        // Poll window list and system status cleanly; notify only when state changes.
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(200)).await;
                 let ok = this
                     .update(cx, |view, cx| {
-                        let clock_changed = view.refresh_clock();
+                        let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
-                        if clock_changed || win_changed {
+                        if sys_changed || win_changed {
                             cx.notify();
                         }
                     })
@@ -87,23 +95,22 @@ impl IslandUiView {
         })
         .detach();
 
-        let mut view = Self {
+        Self {
             ui_hwnd_raw,
+            target_workarea: geom.target_workarea,
             pinned: default_pinned_items(),
             windows: Vec::new(),
             icon_cache: IconCache::default(),
             plugins: PluginRegistry::new(),
-            clock_text: String::new(),
+            sys_status: current_system_status(),
             last_snapshot: Vec::new(),
-        };
-        view.refresh_clock();
-        view
+        }
     }
 
-    fn refresh_clock(&mut self) -> bool {
-        let next = current_local_clock();
-        if next != self.clock_text {
-            self.clock_text = next;
+    fn refresh_system_status(&mut self) -> bool {
+        let next = current_system_status();
+        if next != self.sys_status {
+            self.sys_status = next;
             true
         } else {
             false
@@ -362,6 +369,95 @@ impl IslandUiView {
                 on_click(this, window, cx);
             }))
     }
+
+    fn render_quick_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_bg: Hsla = rgba(0xffffff1f).into();
+        let active_bg: Hsla = rgba(0xffffff33).into();
+        let vol_part = if self.sys_status.muted || self.sys_status.volume_pct == 0 {
+            "🔇".to_string()
+        } else {
+            format!("🔊 {}%", self.sys_status.volume_pct)
+        };
+        let label = match self.sys_status.battery_pct {
+            Some(pct) => {
+                let icon = if self.sys_status.charging { "⚡" } else { "🔋" };
+                format!("{vol_part} · {icon}{pct}%")
+            }
+            None => vol_part,
+        };
+
+        div()
+            .id("btn-quick-settings")
+            .px(px(10.0))
+            .h(px(38.0))
+            .rounded(px(12.0))
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(self.shadow_label(label.into(), 0xffffffff))
+            .on_click(cx.listener(|_, _, _, _| {
+                toggle_quick_settings();
+            }))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|view, _, _, cx| {
+                    toggle_mute();
+                    if view.refresh_system_status() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, cx| {
+                let dy = match event.delta {
+                    ScrollDelta::Lines(p) => p.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                let steps = if dy > 0.0 {
+                    1
+                } else if dy < 0.0 {
+                    -1
+                } else {
+                    0
+                };
+                if steps != 0 {
+                    adjust_volume_steps(steps);
+                    if view.refresh_system_status() {
+                        cx.notify();
+                    }
+                }
+            }))
+    }
+
+    fn render_clock_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_bg: Hsla = rgba(0xffffff1f).into();
+        let active_bg: Hsla = rgba(0xffffff33).into();
+        let time_text = SharedString::from(self.sys_status.time_text.clone());
+        let date_text = SharedString::from(self.sys_status.date_text.clone());
+
+        div()
+            .id("btn-clock")
+            .px(px(10.0))
+            .h(px(38.0))
+            .rounded(px(12.0))
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .items_end()
+            .justify_center()
+            .gap(px(1.0))
+            .flex_shrink_0()
+            .child(self.shadow_label(time_text, 0xffffffff))
+            .child(self.shadow_label(date_text, 0xffffffc8))
+            .on_click(cx.listener(|_, _, _, _| {
+                toggle_notification_center();
+            }))
+    }
 }
 
 impl Render for IslandUiView {
@@ -422,13 +518,42 @@ impl Render for IslandUiView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .flex_shrink_0()
                     .children(right_plugins)
                     .child(self.render_utility_button(
-                        "btn-clock",
-                        format!("🕒 {}", self.clock_text),
-                        |_, _, _| {},
+                        "btn-tray-overflow",
+                        "⌃",
+                        |view, _, _| {
+                            crate::taskbar::tray_probe::invoke_tray_overflow(
+                                view.target_workarea.map(|w| w.bottom),
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.render_utility_button(
+                        "btn-ime",
+                        self.sys_status.ime_label,
+                        |_, _, _| {
+                            toggle_ime();
+                        },
+                        cx,
+                    ))
+                    .child(self.render_quick_settings_button(cx))
+                    .child(self.render_clock_button(cx))
+                    .child(self.render_utility_button(
+                        "btn-native-toggle",
+                        if self.sys_status.takeover_active {
+                            "原生"
+                        } else {
+                            "接管"
+                        },
+                        |view, _, cx| {
+                            crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
+                            if view.refresh_system_status() {
+                                cx.notify();
+                            }
+                        },
                         cx,
                     ))
                     .child(self.render_utility_button(
@@ -442,15 +567,4 @@ impl Render for IslandUiView {
                     )),
             )
     }
-}
-
-#[cfg(target_os = "windows")]
-fn current_local_clock() -> String {
-    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    format!("{:02}:{:02}", st.wHour, st.wMinute)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn current_local_clock() -> String {
-    "00:00".to_string()
 }

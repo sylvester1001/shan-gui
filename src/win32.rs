@@ -39,6 +39,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const FLYOUT_NONE: u8 = 0;
 pub const FLYOUT_START_MENU: u8 = 1;
 pub const FLYOUT_SEARCH: u8 = 2;
+pub const FLYOUT_SHELL_PANEL: u8 = 3;
 
 static DISMISSED_FLYOUT_KIND: AtomicU8 = AtomicU8::new(FLYOUT_NONE);
 static DISMISSED_FLYOUT_TICK: AtomicU64 = AtomicU64::new(0);
@@ -80,6 +81,9 @@ pub fn foreground_shell_flyout_hwnd() -> Option<(u8, HWND)> {
         let kind = match exe.as_str() {
             "startmenuexperiencehost.exe" => FLYOUT_START_MENU,
             "searchhost.exe" | "searchapp.exe" => FLYOUT_SEARCH,
+            "shellexperiencehost.exe" | "controlcenter.exe" | "shellhost.exe" => {
+                FLYOUT_SHELL_PANEL
+            }
             _ => return None,
         };
         Some((kind, fg))

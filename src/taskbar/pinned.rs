@@ -101,7 +101,7 @@ pub fn execute_pinned_action(action: &PinnedAction) {
 }
 
 #[cfg(target_os = "windows")]
-fn send_key_chord(keys: &[VIRTUAL_KEY]) {
+pub(crate) fn send_key_chord(keys: &[VIRTUAL_KEY]) {
     let mut inputs = Vec::with_capacity(keys.len() * 2);
     for &vk in keys {
         inputs.push(INPUT {

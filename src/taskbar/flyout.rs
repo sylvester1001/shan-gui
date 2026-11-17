@@ -1,11 +1,14 @@
-//! Shell flyout (Start menu / Search) discovery, lifting, and restoration.
+//! Shell flyout (Start menu / Quick Settings / Notification Center) discovery, alignment & restore.
 //!
 //! On Windows 11, `EnumWindows` omits immersive `Windows.UI.Core.CoreWindow` hosts such as
-//! `StartMenuExperienceHost.exe` and `SearchHost.exe`. Walking the desktop with `FindWindowExW`
-//! finds `StartMenuExperienceHost`'s persistent `CoreWindow`, lets us query its cloaked/shown
-//! state in O(1) via a cached HWND, and shifts it above our custom bar with `SetWindowPos`.
+//! `StartMenuExperienceHost.exe`, `ShellExperienceHost.exe`, and `ControlCenter.exe`. Walking
+//! with `FindWindowExW` lets us inspect their visibility/cloaked state and align their bottom
+//! edge with our bar (`max_bottom`), saving original rects to restore cleanly on exit.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicIsize, Ordering},
+};
 
 use windows::{
     Win32::{
@@ -16,17 +19,35 @@ use windows::{
             QueryFullProcessImageNameW,
         },
         UI::WindowsAndMessaging::{
-            FindWindowExW, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-            IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            FindWindowExW, GetClassNameW, GetWindowRect, GetWindowTextW,
+            GetWindowThreadProcessId, IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, SetWindowPos,
         },
     },
     core::PWSTR,
 };
 
 static CACHED_START_HWND: AtomicIsize = AtomicIsize::new(0);
-static ORIG_START_VALID: AtomicBool = AtomicBool::new(false);
-static ORIG_START_LEFT: AtomicI32 = AtomicI32::new(0);
-static ORIG_START_TOP: AtomicI32 = AtomicI32::new(0);
+static CACHED_QUICK_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Clone, Copy, Debug)]
+struct SavedFlyoutRect {
+    hwnd_raw: isize,
+    orig: RECT,
+}
+
+fn saved_rects() -> &'static Mutex<Vec<SavedFlyoutRect>> {
+    static SAVED: OnceLock<Mutex<Vec<SavedFlyoutRect>>> = OnceLock::new();
+    SAVED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn save_orig_rect_once(hwnd_raw: isize, orig: RECT) {
+    if let Ok(mut guard) = saved_rects().lock() {
+        if !guard.iter().any(|item| item.hwnd_raw == hwnd_raw) {
+            guard.push(SavedFlyoutRect { hwnd_raw, orig });
+        }
+    }
+}
 
 pub fn process_exe_name(pid: u32) -> Option<String> {
     if pid == 0 {
@@ -71,7 +92,21 @@ fn is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
-fn find_start_menu_core_hwnd() -> Option<HWND> {
+fn window_text_and_class(hwnd: HWND) -> (String, String) {
+    unsafe {
+        let mut class_buf = [0u16; 96];
+        let clen = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
+        let mut title_buf = [0u16; 96];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf).max(0) as usize;
+        (
+            String::from_utf16_lossy(&class_buf[..clen]),
+            String::from_utf16_lossy(&title_buf[..tlen]),
+        )
+    }
+}
+
+fn find_shell_flyout_windows() -> Vec<(HWND, String, String, String, RECT, bool)> {
+    let mut out = Vec::new();
     let mut cur = HWND::default();
     for _ in 0..4096 {
         let next = unsafe { FindWindowExW(None, Some(cur), None, None) }.unwrap_or_default();
@@ -81,15 +116,6 @@ fn find_start_menu_core_hwnd() -> Option<HWND> {
         cur = next;
 
         unsafe {
-            let mut class_buf = [0u16; 64];
-            let clen = GetClassNameW(next, &mut class_buf).max(0) as usize;
-            if &class_buf[..clen]
-                != &*"Windows.UI.Core.CoreWindow"
-                    .encode_utf16()
-                    .collect::<Vec<u16>>()
-            {
-                continue;
-            }
             let mut rc = RECT::default();
             if GetWindowRect(next, &mut rc).is_err()
                 || (rc.right - rc.left) <= 200
@@ -99,12 +125,24 @@ fn find_start_menu_core_hwnd() -> Option<HWND> {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(next, Some(&mut pid));
-            if process_exe_name(pid).as_deref() == Some("startmenuexperiencehost.exe") {
-                return Some(next);
+            let Some(exe) = process_exe_name(pid) else {
+                continue;
+            };
+            if !matches!(
+                exe.as_str(),
+                "startmenuexperiencehost.exe"
+                    | "shellexperiencehost.exe"
+                    | "controlcenter.exe"
+                    | "shellhost.exe"
+            ) {
+                continue;
             }
+            let (class_name, title) = window_text_and_class(next);
+            let shown = IsWindowVisible(next).as_bool() && !is_cloaked(next);
+            out.push((next, exe, class_name, title, rc, shown));
         }
     }
-    None
+    out
 }
 
 fn cached_start_menu_hwnd() -> Option<HWND> {
@@ -116,9 +154,13 @@ fn cached_start_menu_hwnd() -> Option<HWND> {
         }
         CACHED_START_HWND.store(0, Ordering::Release);
     }
-    let found = find_start_menu_core_hwnd()?;
-    CACHED_START_HWND.store(found.0 as isize, Ordering::Release);
-    Some(found)
+    for (hwnd, exe, class_name, _, _, _) in find_shell_flyout_windows() {
+        if exe == "startmenuexperiencehost.exe" && class_name == "Windows.UI.Core.CoreWindow" {
+            CACHED_START_HWND.store(hwnd.0 as isize, Ordering::Release);
+            return Some(hwnd);
+        }
+    }
+    None
 }
 
 /// Fast O(1) check after initial discovery: returns `true` when Start's CoreWindow is
@@ -130,73 +172,211 @@ pub fn start_menu_shown() -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) }
 }
 
-/// Lifts the Start menu CoreWindow so its bottom sits at `max_bottom` (the top of our bar).
-/// Safe to call even while cloaked; saves original coordinates once for restore on exit.
-pub fn lift_start_menu_if_needed(max_bottom: i32) {
-    let Some(hwnd) = cached_start_menu_hwnd() else {
-        return;
-    };
+/// Fast O(1) check: returns `true` when Quick Settings (`shellhost.exe` CoreWindow) is shown.
+pub fn quick_settings_shown() -> bool {
+    let raw = CACHED_QUICK_SETTINGS_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
     unsafe {
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err() || rc.bottom <= max_bottom {
-            return;
+        IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd)
+    }
+}
+
+/// Fast O(1) alignment check for cached Start Menu and Quick Settings HWNDs.
+/// Called frequently on the background guard thread so keyboard `Win` / `Win+A` openings
+/// also start cleanly at `bar_top` without scanning all desktop windows every tick.
+pub fn fast_lift_cached_flyouts(max_bottom: i32) {
+    for (cache, exe) in [
+        (&CACHED_START_HWND, "startmenuexperiencehost.exe"),
+        (&CACHED_QUICK_SETTINGS_HWND, "shellhost.exe"),
+    ] {
+        let raw = cache.load(Ordering::Acquire);
+        if raw == 0 {
+            continue;
         }
-        if ORIG_START_VALID
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            ORIG_START_LEFT.store(rc.left, Ordering::Relaxed);
-            ORIG_START_TOP.store(rc.top, Ordering::Relaxed);
-        }
-        let delta = rc.bottom - max_bottom;
-        let new_top = rc.top - delta;
-        if let Err(err) = SetWindowPos(
-            hwnd,
-            None,
-            rc.left,
-            new_top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        ) {
-            log::debug!("SetWindowPos on StartMenuExperienceHost failed: {err}");
-        } else {
-            log::info!(
-                "Lifted StartMenuExperienceHost up by {delta}px (bottom {} -> {})",
-                rc.bottom,
-                max_bottom
-            );
+        let hwnd = HWND(raw as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                cache.store(0, Ordering::Release);
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() && rc.bottom > max_bottom {
+                adjust_flyout_rect(hwnd, exe, "", rc, max_bottom);
+            }
         }
     }
 }
 
-/// Restores Start menu CoreWindow to its original position when yielding back to the native taskbar.
-pub fn restore_start_menu_position() {
-    if ORIG_START_VALID
-        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+/// Aligns an external popup HWND (such as `TopLevelWindowForOverflowXamlIsland`) above
+/// `max_bottom` and records its original rect for clean restoration on exit.
+pub fn lift_hwnd_above_bar(hwnd: HWND, label: &str, max_bottom: i32) {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() && rc.bottom > max_bottom {
+        adjust_flyout_rect(hwnd, label, "", rc, max_bottom);
+    }
+}
+
+fn adjust_flyout_rect(hwnd: HWND, exe: &str, title: &str, rc: RECT, max_bottom: i32) {
+    if rc.bottom <= max_bottom {
         return;
     }
-    let raw = CACHED_START_HWND.load(Ordering::Acquire);
-    if raw == 0 {
-        return;
-    }
-    let hwnd = HWND(raw as *mut _);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return;
-        }
-        let left = ORIG_START_LEFT.load(Ordering::Relaxed);
-        let top = ORIG_START_TOP.load(Ordering::Relaxed);
-        let _ = SetWindowPos(
+    save_orig_rect_once(hwnd.0 as isize, rc);
+
+    let delta = rc.bottom - max_bottom;
+    let res = unsafe {
+        SetWindowPos(
             hwnd,
             None,
-            left,
-            top,
+            rc.left,
+            rc.top - delta,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        )
+    };
+
+    let mut after = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut after) };
+    log::info!(
+        "Aligned flyout exe={exe} title=\"{title}\" shift (-{delta}px) ({},{},{},{}) -> ({},{},{},{}) res={:?}",
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        after.left,
+        after.top,
+        after.right,
+        after.bottom,
+        res
+    );
+}
+
+/// Discovers and pre-aligns Start Menu and Quick Settings flyouts (even while cloaked)
+/// so both button clicks and physical `Win` / `Win+A` hotkeys emerge cleanly from `bar_top`.
+/// Notification Center (`Win+N`) is deferred to a dedicated step (full-height sidebar).
+pub fn lift_start_menu_if_needed(max_bottom: i32) {
+    for (hwnd, exe, class_name, title, rc, shown) in find_shell_flyout_windows() {
+        if exe == "startmenuexperiencehost.exe" && class_name == "Windows.UI.Core.CoreWindow" {
+            CACHED_START_HWND.store(hwnd.0 as isize, Ordering::Release);
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+        } else if exe == "shellhost.exe"
+            && matches!(
+                class_name.as_str(),
+                "ControlCenterWindow" | "Windows.UI.Core.CoreWindow"
+            )
+        {
+            CACHED_QUICK_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Release);
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+        } else if shown && exe == "controlcenter.exe" {
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+        }
+    }
+}
+
+/// Logs any shown flyout windows (used briefly right after Win+A / Win+N) and aligns them.
+/// Returns `true` if at least one known shell flyout window was currently shown.
+pub fn align_and_log_active_panel(tag: &str, max_bottom: i32, log_details: bool) -> bool {
+    let mut matched = false;
+    for (hwnd, exe, class_name, title, rc, shown) in find_shell_flyout_windows() {
+        if shown {
+            matched = true;
+            if exe == "shellhost.exe"
+                && matches!(
+                    class_name.as_str(),
+                    "ControlCenterWindow" | "Windows.UI.Core.CoreWindow"
+                )
+            {
+                CACHED_QUICK_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Release);
+            }
+            if log_details {
+                log::info!(
+                    "[{tag}] shown flyout hwnd=0x{:X} exe={exe} class=\"{class_name}\" title=\"{title}\" rect=({},{},{},{})",
+                    hwnd.0 as isize,
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom
+                );
+            }
+            // Leave full-height Notification Center (Win+N) untouched for the next step.
+            if tag == "notif-center" || (exe == "shellexperiencehost.exe" && rc.top == 0) {
+                continue;
+            }
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+        }
+    }
+    // If Win+A is hosted by another process/window (not in the list above), dump nearby shown
+    // bottom windows so we immediately see its exact exe/class/rect.
+    if !matched && log_details && tag != "notif-center" {
+        let own_pid = std::process::id();
+        let mut cur = HWND::default();
+        for _ in 0..4096 {
+            let next = unsafe { FindWindowExW(None, Some(cur), None, None) }.unwrap_or_default();
+            if next.is_invalid() {
+                break;
+            }
+            cur = next;
+            unsafe {
+                if !IsWindowVisible(next).as_bool() || is_cloaked(next) {
+                    continue;
+                }
+                let mut rc = RECT::default();
+                if GetWindowRect(next, &mut rc).is_err() {
+                    continue;
+                }
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if w <= 200 || h <= 200 || h >= 2100 || rc.bottom < max_bottom - 50 {
+                    continue;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(next, Some(&mut pid));
+                if pid == own_pid {
+                    continue;
+                }
+                let exe = process_exe_name(pid).unwrap_or_default();
+                let (cls, title) = window_text_and_class(next);
+                if cls == "Shell_TrayWnd" || cls == "Progman" {
+                    continue;
+                }
+                log::info!(
+                    "[{tag}] candidate hwnd=0x{:X} exe={exe} class=\"{cls}\" title=\"{title}\" rect=({},{},{},{})",
+                    next.0 as isize,
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom
+                );
+            }
+        }
+    }
+    matched
+}
+
+/// Restores all adjusted shell flyouts (Start, Quick Settings, Notification Center) on exit.
+pub fn restore_start_menu_position() {
+    let entries: Vec<SavedFlyoutRect> = match saved_rects().lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => return,
+    };
+    for entry in entries {
+        let hwnd = HWND(entry.hwnd_raw as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                continue;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                entry.orig.left,
+                entry.orig.top,
+                entry.orig.right - entry.orig.left,
+                entry.orig.bottom - entry.orig.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 }

@@ -1,15 +1,17 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM},
         System::SystemInformation::GetTickCount64,
         UI::WindowsAndMessaging::{
-            EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
-            SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW, ShowWindow,
-            SystemParametersInfoW, WM_SETTINGCHANGE,
+            EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
+            GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA, SPI_GETWORKAREA, SPI_SETWORKAREA,
+            SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW,
+            SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            SystemParametersInfoW, WM_SETTINGCHANGE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
         },
     },
     core::{BOOL, w},
@@ -18,6 +20,8 @@ use windows::{
 use crate::layout::PhysRect;
 
 static LAST_RENOTIFY_TICK: AtomicU64 = AtomicU64::new(0);
+static ORIG_TRAY_EXSTYLE_VALID: AtomicBool = AtomicBool::new(false);
+static ORIG_TRAY_EXSTYLE: AtomicIsize = AtomicIsize::new(0);
 
 static TAKEOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GUARD_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -118,6 +122,18 @@ pub fn target_workarea_bottom() -> Option<i32> {
         .then(|| TARGET_WA_B.load(Ordering::Relaxed))
 }
 
+pub fn is_takeover_active() -> bool {
+    TAKEOVER_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn toggle_takeover(target_workarea: Option<PhysRect>) {
+    if is_takeover_active() {
+        restore_native_taskbar();
+    } else if let Some(wa) = target_workarea {
+        takeover_bottom_taskbar(wa);
+    }
+}
+
 fn spawn_workarea_notify(reason: &'static str) {
     std::thread::Builder::new()
         .name("workarea-notify".into())
@@ -140,7 +156,7 @@ fn spawn_takeover_guard_thread() {
         .spawn(|| {
             let mut ticks: u32 = 0;
             while TAKEOVER_ACTIVE.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(12));
                 if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
                     break;
                 }
@@ -150,8 +166,9 @@ fn spawn_takeover_guard_thread() {
                     right: TARGET_WA_R.load(Ordering::Relaxed),
                     bottom: TARGET_WA_B.load(Ordering::Relaxed),
                 };
-                crate::taskbar::flyout::lift_start_menu_if_needed(target.bottom);
-                if ticks % 5 == 0 {
+                crate::taskbar::flyout::fast_lift_cached_flyouts(target.bottom);
+                if ticks % 80 == 0 {
+                    crate::taskbar::flyout::lift_start_menu_if_needed(target.bottom);
                     ensure_takeover_active_quiet(target);
                 }
                 ticks = ticks.wrapping_add(1);
@@ -220,6 +237,23 @@ pub fn restore_native_taskbar() {
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !tray.is_invalid() {
+                let _ = SetLayeredWindowAttributes(tray, COLORREF(0), 255, LWA_ALPHA);
+                if ORIG_TRAY_EXSTYLE_VALID.swap(false, Ordering::AcqRel) {
+                    SetWindowLongPtrW(tray, GWL_EXSTYLE, ORIG_TRAY_EXSTYLE.load(Ordering::Relaxed));
+                } else {
+                    let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+                    let cleaned = cur_ex & !(WS_EX_TRANSPARENT.0 as isize);
+                    SetWindowLongPtrW(tray, GWL_EXSTYLE, cleaned);
+                }
+                let _ = SetWindowPos(
+                    tray,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
                 let _ = ShowWindow(tray, SW_SHOWNA);
             }
         }
@@ -247,11 +281,35 @@ pub fn restore_native_taskbar() {
     }
 }
 
+/// Option A tray-probe experiment: keep `Shell_TrayWnd` logically visible (`SW_SHOWNA`) with
+/// `WS_EX_LAYERED` (alpha=0) + `WS_EX_TRANSPARENT` so clicks pass through while UIA keeps
+/// the Windows 11 XAML system tray tree alive.
 unsafe fn hide_native_taskbar_windows() {
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() && IsWindowVisible(tray).as_bool() {
-                let _ = ShowWindow(tray, SW_HIDE);
+            if !tray.is_invalid() {
+                let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+                let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+                if (cur_ex & (WS_EX_TRANSPARENT.0 as isize)) == 0
+                    && ORIG_TRAY_EXSTYLE_VALID
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    ORIG_TRAY_EXSTYLE.store(cur_ex, Ordering::Relaxed);
+                }
+                if (cur_ex & mask) != mask {
+                    SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | mask);
+                    let lwa = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
+                    log::info!(
+                        "Applied transparent Option A to Shell_TrayWnd (ex=0x{:X} -> 0x{:X}, lwa={:?})",
+                        cur_ex,
+                        cur_ex | mask,
+                        lwa
+                    );
+                }
+                if !IsWindowVisible(tray).as_bool() {
+                    let _ = ShowWindow(tray, SW_SHOWNA);
+                }
             }
         }
         if let Ok(sys_tray) = FindWindowW(w!("System_TrayWnd"), None) {
