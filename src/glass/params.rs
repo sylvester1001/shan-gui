@@ -39,7 +39,7 @@ impl Default for GlassParams {
             bezel: 16.0,
             bezel_height: 18.0,
             ior: 1.5,
-            thickness: 20.0,
+            thickness: 52.0,
             lens_sign: 1.0,
             ca: 0.06,
             sharp_mix: 0.5,

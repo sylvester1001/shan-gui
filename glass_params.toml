@@ -12,12 +12,12 @@ debug_view = 0
 blur_radius = 3
 
 # Refraction & bezel geometry
-# Keep thickness ~16-24 so edge refraction stays in the curved bezel instead of crossing the whole bar.
+# Shader soft-caps extreme rim offset so rays stay in the near half while keeping rich edge bending.
 # corner_power: 2.0 = standard circle corner, 2.6-3.2 = Apple macOS Dock continuous squircle.
 bezel = 16.0
 bezel_height = 18.0
 ior = 1.5
-thickness = 20.0
+thickness = 52.0
 lens_sign = 1.0
 ca = 0.06
 corner_power = 2.8

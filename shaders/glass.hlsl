@@ -125,15 +125,14 @@ float4 ps_main(VSOut inp) : SV_Target {
     float bezel_safe = max(bezel, 1e-3);
     float t = saturate(depth / bezel_safe);
 
-    // 2. Convex squircle height & derivative dz/d(depth), clamped to [0, 4.0]
-    // Clamping to 4.0 keeps edge refraction physically confined to the curved bezel rim.
+    // 2. Convex squircle height & derivative dz/d(depth), clamped to [0, 8.0]
     float dzdd = 0.0;
     if (depth < bezel_safe) {
         const float eps_d = 0.25;
         float d0 = max(depth - eps_d, 0.0);
         float d1 = min(depth + eps_d, bezel_safe);
         float dz = bezel_height * (squircleProf(d1 / bezel_safe) - squircleProf(d0 / bezel_safe));
-        dzdd = clamp(dz / max(d1 - d0, 1e-4), 0.0, 4.0);
+        dzdd = clamp(dz / max(d1 - d0, 1e-4), 0.0, 8.0);
     }
 
     // 3. Inward gradient & 3D surface normal
@@ -145,6 +144,15 @@ float4 ps_main(VSOut inp) : SV_Target {
     float3 R = refract(float3(0.0, 0.0, -1.0), n, 1.0 / ior_safe);
     float rz = max(abs(R.z), 0.15);
     float2 offset = (R.xy / rz) * thickness * lens_sign;
+
+    // Soft-saturate extreme rim displacement so the bottom rim never samples across the bar's
+    // centerline into the top edge, while preserving full thick-glass bending on the bezel.
+    float max_refract = max(min(min(half_size.x, half_size.y) * 0.78, bezel_safe * 1.6), 1.0);
+    float off_len = length(offset);
+    if (off_len > 1e-4) {
+        float capped_len = max_refract * tanh(off_len / max_refract);
+        offset *= (capped_len / off_len);
+    }
 
     // Debug View 3: Normal map
     if (debug_view == 3u) {
