@@ -12,8 +12,9 @@ use crate::{
         pinned::{PinnedAction, PinnedItem, default_pinned_items, execute_pinned_action},
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{
-            SystemStatus, adjust_volume_steps, current_system_status, start_status_sampler,
-            toggle_ime, toggle_mute, toggle_notification_center, toggle_quick_settings,
+            NetworkState, SystemStatus, adjust_volume_steps, current_system_status,
+            start_status_sampler, toggle_ime, toggle_mute, toggle_notification_center,
+            toggle_quick_settings,
         },
         win_list::{
             IconCache, TaskWindowItem, activate_or_toggle_minimize, enumerate_taskbar_windows,
@@ -373,6 +374,12 @@ impl IslandUiView {
     fn render_quick_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let hover_bg: Hsla = rgba(0xffffff1f).into();
         let active_bg: Hsla = rgba(0xffffff33).into();
+        let net_part = match self.sys_status.network {
+            NetworkState::Wifi => "📶",
+            NetworkState::Ethernet => "🌐",
+            NetworkState::Limited => "⚠",
+            NetworkState::Offline => "离线",
+        };
         let vol_part = if self.sys_status.muted || self.sys_status.volume_pct == 0 {
             "🔇".to_string()
         } else {
@@ -381,9 +388,9 @@ impl IslandUiView {
         let label = match self.sys_status.battery_pct {
             Some(pct) => {
                 let icon = if self.sys_status.charging { "⚡" } else { "🔋" };
-                format!("{vol_part} · {icon}{pct}%")
+                format!("{net_part} · {vol_part} · {icon}{pct}%")
             }
-            None => vol_part,
+            None => format!("{net_part} · {vol_part}"),
         };
 
         div()

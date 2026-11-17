@@ -11,6 +11,18 @@ use windows::Win32::{
     Media::Audio::{
         Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
     },
+    NetworkManagement::{
+        IpHelper::{
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+            GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+            IP_ADAPTER_ADDRESSES_LH,
+        },
+        Ndis::IfOperStatusUp,
+    },
+    Networking::NetworkListManager::{
+        INetworkListManager, NLM_CONNECTIVITY_DISCONNECTED, NLM_CONNECTIVITY_IPV4_INTERNET,
+        NLM_CONNECTIVITY_IPV6_INTERNET, NetworkListManager,
+    },
     System::{
         Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
@@ -47,12 +59,21 @@ const IME_CMODE_NATIVE: usize = 0x0001;
 // Share flyout category with win32 for click-to-toggle light-dismiss detection.
 pub const FLYOUT_SHELL_PANEL: u8 = crate::win32::FLYOUT_SHELL_PANEL;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkState {
+    Offline,
+    Limited,
+    Wifi,
+    Ethernet,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemStatus {
     pub time_text: String,
     pub date_text: String,
     pub volume_pct: u8,
     pub muted: bool,
+    pub network: NetworkState,
     pub battery_pct: Option<u8>,
     pub charging: bool,
     pub ime_label: &'static str,
@@ -67,6 +88,7 @@ impl Default for SystemStatus {
             date_text,
             volume_pct: 50,
             muted: false,
+            network: NetworkState::Ethernet,
             battery_pct: None,
             charging: false,
             ime_label: "英",
@@ -121,6 +143,8 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
         .name("sys-status-sampler".into())
         .spawn(move || {
             let _com = ComScope::init_mta();
+            let mut ticks: u32 = 0;
+            let mut cached_net = NetworkState::Ethernet;
             loop {
                 apply_pending_audio_actions();
 
@@ -131,6 +155,9 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
                 VOL_PCT.store(vol_pct, Ordering::Relaxed);
                 VOL_MUTED.store(muted, Ordering::Relaxed);
 
+                if ticks % 4 == 0 {
+                    cached_net = read_network_state();
+                }
                 let (battery_pct, charging) = read_battery_status();
                 let ime_label = read_ime_label(ui_hwnd_raw);
                 let (time_text, date_text) = current_local_clock_and_date();
@@ -141,12 +168,14 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
                     guard.date_text = date_text;
                     guard.volume_pct = vol_pct;
                     guard.muted = muted;
+                    guard.network = cached_net;
                     guard.battery_pct = battery_pct;
                     guard.charging = charging;
                     guard.ime_label = ime_label;
                     guard.takeover_active = takeover_active;
                 }
 
+                ticks = ticks.wrapping_add(1);
                 std::thread::sleep(Duration::from_millis(250));
             }
         })
@@ -368,6 +397,73 @@ fn read_battery_status() -> (Option<u8>, bool) {
     }
     let charging = sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0;
     (Some(sps.BatteryLifePercent), charging)
+}
+
+fn read_network_state() -> NetworkState {
+    let internet_bits = NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0;
+    let conn = unsafe {
+        CoCreateInstance::<_, INetworkListManager>(&NetworkListManager, None, CLSCTX_ALL)
+            .ok()
+            .and_then(|mgr| mgr.GetConnectivity().ok())
+    };
+    let Some(conn) = conn else {
+        return NetworkState::Offline;
+    };
+    if conn == NLM_CONNECTIVITY_DISCONNECTED {
+        return NetworkState::Offline;
+    }
+    if (conn.0 & internet_bits) == 0 {
+        return NetworkState::Limited;
+    }
+
+    // Online: check whether an active 802.11 Wi-Fi adapter is up without wired Ethernet.
+    let (has_wired, has_wifi) = active_adapter_kinds();
+    if has_wifi && !has_wired {
+        NetworkState::Wifi
+    } else {
+        NetworkState::Ethernet
+    }
+}
+
+fn active_adapter_kinds() -> (bool, bool) {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+
+    for _ in 0..2 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                0,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            )
+        };
+        if rc == 0 {
+            let mut has_wired = false;
+            let mut has_wifi = false;
+            let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !ptr.is_null() {
+                let adapter = unsafe { &*ptr };
+                if adapter.OperStatus == IfOperStatusUp {
+                    if adapter.IfType == IF_TYPE_ETHERNET_CSMACD {
+                        has_wired = true;
+                    } else if adapter.IfType == IF_TYPE_IEEE80211 {
+                        has_wifi = true;
+                    }
+                }
+                ptr = adapter.Next;
+            }
+            return (has_wired, has_wifi);
+        }
+        // ERROR_BUFFER_OVERFLOW = 111
+        if rc != 111 || size == 0 {
+            break;
+        }
+        buf.resize(size as usize, 0);
+    }
+    (false, false)
 }
 
 fn read_ime_label(own_ui_hwnd: isize) -> &'static str {

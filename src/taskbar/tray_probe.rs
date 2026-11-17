@@ -190,7 +190,7 @@ fn probe_handle(uia: &IUIAutomation, label: &str, hwnd: HWND) {
     };
 
     let count = unsafe { arr.Length().unwrap_or(0) };
-    log::info!("[tray-probe] {label} UIA descendants total={count}");
+    log::debug!("[tray-probe] {label} UIA descendants total={count}");
 
     let mut printed = 0i32;
     for i in 0..count {
@@ -218,7 +218,7 @@ fn probe_handle(uia: &IUIAutomation, label: &str, hwnd: HWND) {
             || class_name.contains("NotifyIcon")
             || (ctrl_type == 50000 && (!name.is_empty() || !auto_id.is_empty()));
         if interesting && printed < 60 {
-            log::info!(
+            log::debug!(
                 "[tray-probe] {label} #{i} type={ctrl_type} class=\"{class_name}\" id=\"{auto_id}\" name=\"{name}\" rect=({},{},{},{}) offscreen={offscreen}",
                 rc.left, rc.top, rc.right, rc.bottom
             );
