@@ -26,8 +26,9 @@ const BLUR_HLSL: &str = include_str!("../../shaders/blur.hlsl");
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BlurCb {
-    texel_size: [f32; 2],
-    offset: [f32; 2],
+    texel_step: [f32; 2],
+    sigma_taps: f32,
+    half_taps: i32,
 }
 
 struct RenderTargetTex {
@@ -113,17 +114,15 @@ pub struct DualKawaseBlur {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
-    ps_down: ID3D11PixelShader,
-    ps_up: ID3D11PixelShader,
-    ps_mix: ID3D11PixelShader,
+    ps_gauss: ID3D11PixelShader,
     shader_watcher: FileMtimeWatcher,
     cb: ID3D11Buffer,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    half: RenderTargetTex,
-    quarter: RenderTargetTex,
-    up_half: RenderTargetTex,
+    scratch_full: RenderTargetTex,
+    half_a: RenderTargetTex,
+    half_b: RenderTargetTex,
     output: RenderTargetTex,
 }
 
@@ -137,7 +136,7 @@ impl DualKawaseBlur {
     ) -> Result<Self> {
         let src =
             std::fs::read_to_string("shaders/blur.hlsl").unwrap_or_else(|_| BLUR_HLSL.to_string());
-        let (vs, ps_down, ps_up, ps_mix) = compile_blur_shaders(&device, &src)?;
+        let (vs, ps_gauss) = compile_blur_shaders(&device, &src)?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<BlurCb>() as u32,
@@ -154,23 +153,22 @@ impl DualKawaseBlur {
         }
         let cb = cb.context("Blur constant buffer is null")?;
 
-        let (half, quarter, up_half, output) = create_pyramid(&device, width, height, format)?;
+        let (scratch_full, half_a, half_b, output) =
+            create_targets(&device, width, height, format)?;
 
         Ok(Self {
             device,
             context,
             vs,
-            ps_down,
-            ps_up,
-            ps_mix,
+            ps_gauss,
             shader_watcher: FileMtimeWatcher::new("shaders/blur.hlsl", true),
             cb,
             width: width.max(1),
             height: height.max(1),
             format,
-            half,
-            quarter,
-            up_half,
+            scratch_full,
+            half_a,
+            half_b,
             output,
         })
     }
@@ -185,11 +183,9 @@ impl DualKawaseBlur {
             return false;
         };
         match compile_blur_shaders(&self.device, &src) {
-            Ok((vs, ps_down, ps_up, ps_mix)) => {
+            Ok((vs, ps_gauss)) => {
                 self.vs = vs;
-                self.ps_down = ps_down;
-                self.ps_up = ps_up;
-                self.ps_mix = ps_mix;
+                self.ps_gauss = ps_gauss;
                 log::info!("Hot-reloaded shaders/blur.hlsl");
                 true
             }
@@ -200,7 +196,8 @@ impl DualKawaseBlur {
         }
     }
 
-    /// Runs 2-level Dual Kawase blur (1/1 -> 1/2 -> 1/4 -> 1/2 -> 1/1) on `src_tex` / `src_srv`.
+    /// Runs continuous separable Gaussian blur so text strokes melt smoothly with zero ghost rings.
+    /// Uses full-resolution Gaussian for `blur_radius_phys <= 6.0` and 1/2-res Gaussian above that.
     pub fn run(
         &mut self,
         src_tex: &ID3D11Texture2D,
@@ -211,11 +208,11 @@ impl DualKawaseBlur {
         blur_radius_phys: f32,
     ) -> Result<()> {
         if src_format != self.format {
-            let (half, quarter, up_half, output) =
-                create_pyramid(&self.device, self.width, self.height, src_format)?;
-            self.half = half;
-            self.quarter = quarter;
-            self.up_half = up_half;
+            let (scratch_full, half_a, half_b, output) =
+                create_targets(&self.device, self.width, self.height, src_format)?;
+            self.scratch_full = scratch_full;
+            self.half_a = half_a;
+            self.half_b = half_b;
             self.output = output;
             self.format = src_format;
         }
@@ -237,116 +234,64 @@ impl DualKawaseBlur {
             self.context
                 .PSSetSamplers(0, Some(&[Some(sampler.clone())]));
 
-            if clamped_radius <= 2.5 {
-                // Ultra-light glass haze: 1/2 downsample + smooth crossfade with sharp original
-                let down_off = 0.2 * clamped_radius;
-                let mix = (clamped_radius / 2.5).clamp(0.0, 1.0);
-                self.draw_pass(
+            if clamped_radius <= 6.0 {
+                // Full-resolution 2-pass separable Gaussian (zero aliasing / zero text ghosting)
+                let sigma = (clamped_radius * 0.70).max(0.35);
+                let half_taps = ((sigma * 3.0).ceil() as i32).clamp(2, 12);
+                self.draw_gauss_pass(
                     src_srv,
-                    None,
-                    self.width,
-                    self.height,
-                    &self.half,
-                    &self.ps_down,
-                    [down_off, down_off],
+                    &self.scratch_full,
+                    [1.0 / self.width as f32, 0.0],
+                    sigma,
+                    half_taps,
                 )?;
-                self.draw_pass(
-                    &self.half.srv,
-                    Some(src_srv),
-                    self.half.width,
-                    self.half.height,
+                self.draw_gauss_pass(
+                    &self.scratch_full.srv,
                     &self.output,
-                    &self.ps_mix,
-                    [0.0, mix],
-                )?;
-            } else if clamped_radius <= 6.0 {
-                // Light 1-level Dual Kawase (1/1 -> 1/2 -> 1/1)
-                let t = clamped_radius - 2.5;
-                let down_off = 0.2 + 0.2 * t;
-                let up_off = 0.25 + 0.22 * t;
-                self.draw_pass(
-                    src_srv,
-                    None,
-                    self.width,
-                    self.height,
-                    &self.half,
-                    &self.ps_down,
-                    [down_off, down_off],
-                )?;
-                self.draw_pass(
-                    &self.half.srv,
-                    None,
-                    self.half.width,
-                    self.half.height,
-                    &self.output,
-                    &self.ps_up,
-                    [up_off, up_off],
+                    [0.0, 1.0 / self.height as f32],
+                    sigma,
+                    half_taps,
                 )?;
             } else {
-                // Full 2-level Dual Kawase (1/1 -> 1/2 -> 1/4 -> 1/2 -> 1/1)
-                let k = (clamped_radius - 6.0) / 8.0;
-                let down_off = 0.4 + 0.75 * k;
-                let up_off = 0.45 + 0.85 * k;
-
-                self.draw_pass(
+                // Large radius: 1/2-res H-pass directly from full-res src, then V-pass upscaling to output
+                let sigma_half = ((clamped_radius * 0.70) * 0.5).max(1.5);
+                let half_taps = ((sigma_half * 3.0).ceil() as i32).clamp(4, 14);
+                self.draw_gauss_pass(
                     src_srv,
-                    None,
-                    self.width,
-                    self.height,
-                    &self.half,
-                    &self.ps_down,
-                    [down_off, down_off],
+                    &self.half_a,
+                    [1.0 / self.width as f32 * 2.0, 0.0],
+                    sigma_half,
+                    half_taps,
                 )?;
-                self.draw_pass(
-                    &self.half.srv,
-                    None,
-                    self.half.width,
-                    self.half.height,
-                    &self.quarter,
-                    &self.ps_down,
-                    [down_off, down_off],
+                self.draw_gauss_pass(
+                    &self.half_a.srv,
+                    &self.half_b,
+                    [0.0, 1.0 / self.half_a.height as f32],
+                    sigma_half,
+                    half_taps,
                 )?;
-                self.draw_pass(
-                    &self.quarter.srv,
-                    None,
-                    self.quarter.width,
-                    self.quarter.height,
-                    &self.up_half,
-                    &self.ps_up,
-                    [up_off, up_off],
-                )?;
-                self.draw_pass(
-                    &self.up_half.srv,
-                    None,
-                    self.up_half.width,
-                    self.up_half.height,
-                    &self.output,
-                    &self.ps_up,
-                    [up_off, up_off],
-                )?;
+                // Smooth bilinear copy back to full-res output (sigma 0.35 -> tap radius 0)
+                self.draw_gauss_pass(&self.half_b.srv, &self.output, [0.0, 0.0], 0.35, 0)?;
             }
 
-            // Unbind SRVs cleanly
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context.PSSetShaderResources(0, Some(&[None]));
         }
 
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_pass(
+    unsafe fn draw_gauss_pass(
         &self,
         src_srv: &ID3D11ShaderResourceView,
-        sharp_srv: Option<&ID3D11ShaderResourceView>,
-        src_w: u32,
-        src_h: u32,
         dst: &RenderTargetTex,
-        ps: &ID3D11PixelShader,
-        offset: [f32; 2],
+        texel_step: [f32; 2],
+        sigma_taps: f32,
+        half_taps: i32,
     ) -> Result<()> {
         let cb_data = BlurCb {
-            texel_size: [1.0 / src_w.max(1) as f32, 1.0 / src_h.max(1) as f32],
-            offset,
+            texel_step,
+            sigma_taps,
+            half_taps,
         };
 
         unsafe {
@@ -357,7 +302,7 @@ impl DualKawaseBlur {
             std::ptr::copy_nonoverlapping(&cb_data as *const BlurCb, mapped.pData as *mut BlurCb, 1);
             self.context.Unmap(&self.cb, 0);
 
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context.PSSetShaderResources(0, Some(&[None]));
             self.context
                 .OMSetRenderTargets(Some(&[Some(dst.rtv.clone())]), None);
             let vp = D3D11_VIEWPORT {
@@ -369,20 +314,18 @@ impl DualKawaseBlur {
                 MaxDepth: 1.0,
             };
             self.context.RSSetViewports(Some(&[vp]));
-            self.context.PSSetShader(ps, None);
+            self.context.PSSetShader(&self.ps_gauss, None);
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            self.context.PSSetShaderResources(
-                0,
-                Some(&[Some(src_srv.clone()), sharp_srv.cloned()]),
-            );
+            self.context
+                .PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
             self.context.Draw(3, 0);
         }
         Ok(())
     }
 }
 
-fn create_pyramid(
+fn create_targets(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -390,14 +333,12 @@ fn create_pyramid(
 ) -> Result<(RenderTargetTex, RenderTargetTex, RenderTargetTex, RenderTargetTex)> {
     let half_w = (width / 2).max(1);
     let half_h = (height / 2).max(1);
-    let quarter_w = (width / 4).max(1);
-    let quarter_h = (height / 4).max(1);
 
-    let half = RenderTargetTex::new(device, half_w, half_h, format)?;
-    let quarter = RenderTargetTex::new(device, quarter_w, quarter_h, format)?;
-    let up_half = RenderTargetTex::new(device, half_w, half_h, format)?;
+    let scratch_full = RenderTargetTex::new(device, width, height, format)?;
+    let half_a = RenderTargetTex::new(device, half_w, half_h, format)?;
+    let half_b = RenderTargetTex::new(device, half_w, half_h, format)?;
     let output = RenderTargetTex::new(device, width, height, format)?;
-    Ok((half, quarter, up_half, output))
+    Ok((scratch_full, half_a, half_b, output))
 }
 
 fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -436,17 +377,10 @@ fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
 fn compile_blur_shaders(
     device: &ID3D11Device,
     src: &str,
-) -> Result<(
-    ID3D11VertexShader,
-    ID3D11PixelShader,
-    ID3D11PixelShader,
-    ID3D11PixelShader,
-)> {
+) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
     unsafe {
         let vs_blob = compile_blob(src, s!("vs_main"), s!("vs_5_0"))?;
-        let down_blob = compile_blob(src, s!("ps_downsample"), s!("ps_5_0"))?;
-        let up_blob = compile_blob(src, s!("ps_upsample"), s!("ps_5_0"))?;
-        let mix_blob = compile_blob(src, s!("ps_mix"), s!("ps_5_0"))?;
+        let ps_blob = compile_blob(src, s!("ps_gaussian"), s!("ps_5_0"))?;
 
         let mut vs = None;
         device
@@ -460,47 +394,18 @@ fn compile_blur_shaders(
             )
             .context("Create blur VS")?;
 
-        let mut ps_down = None;
+        let mut ps = None;
         device
             .CreatePixelShader(
                 std::slice::from_raw_parts(
-                    down_blob.GetBufferPointer() as *const u8,
-                    down_blob.GetBufferSize(),
+                    ps_blob.GetBufferPointer() as *const u8,
+                    ps_blob.GetBufferSize(),
                 ),
                 None,
-                Some(&mut ps_down),
+                Some(&mut ps),
             )
-            .context("Create blur downsample PS")?;
+            .context("Create blur Gaussian PS")?;
 
-        let mut ps_up = None;
-        device
-            .CreatePixelShader(
-                std::slice::from_raw_parts(
-                    up_blob.GetBufferPointer() as *const u8,
-                    up_blob.GetBufferSize(),
-                ),
-                None,
-                Some(&mut ps_up),
-            )
-            .context("Create blur upsample PS")?;
-
-        let mut ps_mix = None;
-        device
-            .CreatePixelShader(
-                std::slice::from_raw_parts(
-                    mix_blob.GetBufferPointer() as *const u8,
-                    mix_blob.GetBufferSize(),
-                ),
-                None,
-                Some(&mut ps_mix),
-            )
-            .context("Create blur mix PS")?;
-
-        Ok((
-            vs.unwrap(),
-            ps_down.unwrap(),
-            ps_up.unwrap(),
-            ps_mix.unwrap(),
-        ))
+        Ok((vs.unwrap(), ps.unwrap()))
     }
 }

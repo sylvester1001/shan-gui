@@ -11,10 +11,10 @@ debug_view = 0
 # Glass style preset:
 #   "volume" = sculpted Apple Liquid Glass (rich inner glow + volume sheen; pairs well with bezel=16, bezel_height=18, thickness=58)
 #   "clear"  = ultra-transparent crystal glass (3D Fresnel hierarchy + dark-bg adaptive tint; pairs well with bezel=22, bezel_height=16, thickness=52)
-glass_style = "clear"
+glass_style = "volume"
 
 # Blur radius: 0 = sharp, 0.5-2.5 = ultra-light crystal haze, 2.5-6.0 = light glass mist, 8-14 = heavier blur
-blur_radius = 3
+blur_radius = 1.2
 
 # Refraction & bezel geometry
 # Shader soft-caps extreme rim offset so rays stay in the near half while keeping rich edge bending.
@@ -28,7 +28,7 @@ ca = 0.06
 corner_power = 2.8
 
 # Color, tint, highlights & shadow (Stage 5+)
-sharp_mix = 0.5
+sharp_mix = 0.45
 saturation = 1.25
 brightness = 0.01
 tint = [1.0, 1.0, 1.0, 0.06]
