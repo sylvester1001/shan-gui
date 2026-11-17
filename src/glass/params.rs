@@ -36,8 +36,8 @@ impl Default for GlassParams {
         Self {
             debug_view: 0,
             blur_radius: 4.0,
-            bezel: 16.0,
-            bezel_height: 18.0,
+            bezel: 22.0,
+            bezel_height: 16.0,
             ior: 1.5,
             thickness: 52.0,
             lens_sign: 1.0,
