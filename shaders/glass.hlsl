@@ -172,14 +172,20 @@ float4 ps_main(VSOut inp) : SV_Target {
         return float4(vis_off * cov, cov);
     }
 
-    // 5. Diagonal Fresnel specular rim + subtle inner glow + top soft sheen
+    // 5. 3D Curvature Fresnel sheen + directional primary/secondary rim catchlights
     float l_len = length(light_dir);
     float2 L = (l_len > 1e-5) ? (light_dir / l_len) : float2(-0.7071, -0.7071);
+    float ndotl = dot(-inward, L);
+    float dir_hierarchy = (ndotl >= 0.0) ? 1.0 : 0.48;
+    float spec_dir = pow(abs(ndotl), max(spec_power, 0.1)) * dir_hierarchy;
+
     float rim_band = 1.0 - smoothstep(0.0, max(rim_width, 0.1), depth);
-    float glow_band = 1.0 - smoothstep(0.0, max(6.0 * dpi_scale, 1.0), depth);
-    float spec = pow(abs(dot(-inward, L)), max(spec_power, 0.1));
-    float spec_val = rim_band * spec * rim_intensity + glow_band * (0.35 + 0.65 * spec) * inner_glow;
-    float3 spec_rgb = float3(1.0, 1.0, 1.0) * spec_val;
+    float fresnel = pow(1.0 - saturate(n.z), 3.0);
+    float glow_band = 1.0 - smoothstep(0.0, max(7.0 * dpi_scale, 1.0), depth);
+
+    float rim_spec = rim_band * (0.12 + 0.88 * spec_dir) * rim_intensity;
+    float curved_fresnel = max(fresnel * 0.85, glow_band * 0.45) * (0.28 + 0.72 * spec_dir) * inner_glow;
+    float3 spec_rgb = float3(1.0, 1.0, 1.0) * (rim_spec + curved_fresnel);
 
     // Debug View 5: Specular highlight only
     if (debug_view == 5u) {
