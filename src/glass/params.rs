@@ -3,11 +3,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassStyle {
+    #[default]
+    Volume,
+    Clear,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 #[allow(dead_code)]
 pub struct GlassParams {
     pub debug_view: u32,
+    pub glass_style: GlassStyle,
     pub blur_radius: f32,
     pub bezel: f32,
     pub bezel_height: f32,
@@ -35,11 +44,12 @@ impl Default for GlassParams {
     fn default() -> Self {
         Self {
             debug_view: 0,
+            glass_style: GlassStyle::Volume,
             blur_radius: 4.0,
-            bezel: 22.0,
-            bezel_height: 16.0,
+            bezel: 16.0,
+            bezel_height: 18.0,
             ior: 1.5,
-            thickness: 52.0,
+            thickness: 58.0,
             lens_sign: 1.0,
             ca: 0.06,
             sharp_mix: 0.5,
@@ -169,9 +179,11 @@ mod tests {
     fn params_watcher_keeps_previous_on_invalid_toml() {
         let mut path = std::env::temp_dir();
         path.push(format!("test_glass_params_{}.toml", std::process::id()));
-        std::fs::write(&path, "blur_radius = 2.5\nsheen_alpha = 0.02\n").unwrap();
+        std::fs::write(&path, "glass_style = \"clear\"\nblur_radius = 2.5\nsheen_alpha = 0.02\n")
+            .unwrap();
 
         let mut watcher = ParamsWatcher::new(&path);
+        assert_eq!(watcher.params().glass_style, GlassStyle::Clear);
         assert!((watcher.params().blur_radius - 2.5).abs() < 1e-4);
         assert!((watcher.params().sheen_alpha - 0.02).abs() < 1e-4);
 

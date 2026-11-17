@@ -20,7 +20,7 @@ use crate::{
         blur::DualKawaseBlur,
         capture::DesktopCapture,
         d3d::{D3DGlassRenderer, GlassParamsCb},
-        params::ParamsWatcher,
+        params::{GlassStyle, ParamsWatcher},
         window::create_glass_window,
     },
     layout::{BarLayout, ResolvedGeometry},
@@ -120,6 +120,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         dpi_scale: geom.scale_factor,
         sheen_alpha: p_init.sheen_alpha,
         corner_power: p_init.corner_power,
+        style_clear: if p_init.glass_style == GlassStyle::Clear { 1.0 } else { 0.0 },
+        _pad: [0.0; 3],
     };
 
     let mut last_z_check = Instant::now();
@@ -206,6 +208,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             cb.dpi_scale = geom.scale_factor;
             cb.sheen_alpha = cur_params.sheen_alpha;
             cb.corner_power = cur_params.corner_power;
+            cb.style_clear = if cur_params.glass_style == GlassStyle::Clear { 1.0 } else { 0.0 };
             let sharp_srv = cap.has_frame.then(|| capture.srv());
             let blur_srv = cap.has_frame.then(|| blur.output_srv());
 

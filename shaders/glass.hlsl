@@ -31,6 +31,8 @@ cbuffer GlassParamsCB : register(b0) {
     float dpi_scale;
     float sheen_alpha;
     float corner_power;
+    float style_clear;
+    float3 _pad;
 };
 
 struct VSOut {
@@ -172,20 +174,27 @@ float4 ps_main(VSOut inp) : SV_Target {
         return float4(vis_off * cov, cov);
     }
 
-    // 5. 3D Curvature Fresnel sheen + directional primary/secondary rim catchlights
+    // 5. Specular rim & inner glow (switches cleanly between Volume and Clear styles)
     float l_len = length(light_dir);
     float2 L = (l_len > 1e-5) ? (light_dir / l_len) : float2(-0.7071, -0.7071);
     float ndotl = dot(-inward, L);
+    float rim_band = 1.0 - smoothstep(0.0, max(rim_width, 0.1), depth);
+    float glow_band = 1.0 - smoothstep(0.0, max(6.0 * dpi_scale, 1.0), depth);
+
+    // Volume style: balanced diagonal rim catchlights + full 6pt glass bevel glow
+    float spec_vol = pow(abs(ndotl), max(spec_power, 0.1));
+    float spec_val_vol = rim_band * spec_vol * rim_intensity
+        + glow_band * (0.35 + 0.65 * spec_vol) * inner_glow;
+
+    // Clear style: asymmetric top/bottom light hierarchy + 3D Fresnel curvature sheen
     float dir_hierarchy = (ndotl >= 0.0) ? 1.0 : 0.48;
     float spec_dir = pow(abs(ndotl), max(spec_power, 0.1)) * dir_hierarchy;
-
-    float rim_band = 1.0 - smoothstep(0.0, max(rim_width, 0.1), depth);
     float fresnel = pow(1.0 - saturate(n.z), 3.0);
-    float glow_band = 1.0 - smoothstep(0.0, max(7.0 * dpi_scale, 1.0), depth);
+    float glow_band_clear = 1.0 - smoothstep(0.0, max(7.0 * dpi_scale, 1.0), depth);
+    float rim_spec_clear = rim_band * (0.12 + 0.88 * spec_dir) * rim_intensity;
+    float fresnel_clear = max(fresnel * 0.85, glow_band_clear * 0.45) * (0.28 + 0.72 * spec_dir) * inner_glow;
 
-    float rim_spec = rim_band * (0.12 + 0.88 * spec_dir) * rim_intensity;
-    float curved_fresnel = max(fresnel * 0.85, glow_band * 0.45) * (0.28 + 0.72 * spec_dir) * inner_glow;
-    float3 spec_rgb = float3(1.0, 1.0, 1.0) * (rim_spec + curved_fresnel);
+    float3 spec_rgb = float3(1.0, 1.0, 1.0) * lerp(spec_val_vol, rim_spec_clear + fresnel_clear, style_clear);
 
     // Debug View 5: Specular highlight only
     if (debug_view == 5u) {
@@ -223,28 +232,29 @@ float4 ps_main(VSOut inp) : SV_Target {
     float b = sampleBackdropAt(p + off_b, sharp_w).b;
     float3 col = float3(r, g, b);
 
-    // Adaptive brightness/tint: keep dark wallpapers crystal deep instead of milky grey
+    // Saturation, brightness & tint:
+    // Volume keeps full body presence; Clear tones down dark-bg brightness/tint and adds bright-bg contour.
     float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
     float bright_bg = smoothstep(0.10, 0.65, luma);
-    float adaptive_bright = brightness * lerp(0.35, 1.0, bright_bg);
-    float adaptive_tint_a = saturate(tint.a) * lerp(0.45, 1.0, bright_bg);
+    float adaptive_bright = brightness * lerp(1.0, lerp(0.35, 1.0, bright_bg), style_clear);
+    float adaptive_tint_a = saturate(tint.a) * lerp(1.0, lerp(0.45, 1.0, bright_bg), style_clear);
 
     col = saturate(lerp(float3(luma, luma, luma), col, saturation) + adaptive_bright);
     col = lerp(col, tint.rgb, adaptive_tint_a);
 
-    // Top soft sheen (sheen_alpha -> 0.0 top-to-bottom gradient, moderated on dark bg)
+    // Top soft sheen
     float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));
-    float cur_sheen = saturate(sheen_alpha) * lerp(0.50, 1.0, bright_bg) * (1.0 - smoothstep(0.0, 0.75, y_frac));
+    float cur_sheen = saturate(sheen_alpha) * lerp(1.0, lerp(0.50, 1.0, bright_bg), style_clear)
+        * (1.0 - smoothstep(0.0, 0.75, y_frac));
     col = lerp(col, float3(1.0, 1.0, 1.0), cur_sheen);
 
-    // Adaptive rim contrast: delicate dark glass contour on bright/white backgrounds
+    // Subtle white-bg contour (stronger in Clear, very delicate in Volume so bright pages stay crisp)
     float outer_contour = 1.0 - smoothstep(0.0, 2.2 * dpi_scale, depth);
     float white_bg = smoothstep(0.48, 0.92, luma);
     float inner_depth_band = glow_band * (1.0 - rim_band) * smoothstep(0.30, 0.85, luma);
-    col *= (1.0 - white_bg * outer_contour * 0.11 - inner_depth_band * 0.04);
+    col *= (1.0 - style_clear * (white_bg * outer_contour * 0.11 + inner_depth_band * 0.04));
 
-    // Specular rim & 3D Fresnel glow (avoid flat clipping on near-white)
-    float spec_damp = 1.0 - 0.30 * smoothstep(0.68, 1.0, luma);
+    float spec_damp = 1.0 - style_clear * (0.30 * smoothstep(0.68, 1.0, luma));
     col = saturate(col + spec_rgb * spec_damp);
 
     // Composite premultiplied glass over outer shadow cleanly at the anti-aliased edge

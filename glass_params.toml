@@ -8,16 +8,21 @@
 #   5 = specular highlight only
 debug_view = 0
 
+# Glass style preset:
+#   "volume" = sculpted Apple Liquid Glass (rich inner glow + volume sheen; pairs well with bezel=16, bezel_height=18, thickness=58)
+#   "clear"  = ultra-transparent crystal glass (3D Fresnel hierarchy + dark-bg adaptive tint; pairs well with bezel=22, bezel_height=16, thickness=52)
+glass_style = "clear"
+
 # Blur radius: 0 = sharp, 0.5-2.5 = ultra-light crystal haze, 2.5-6.0 = light glass mist, 8-14 = heavier blur
 blur_radius = 3
 
 # Refraction & bezel geometry
 # Shader soft-caps extreme rim offset so rays stay in the near half while keeping rich edge bending.
 # corner_power: 2.0 = standard circle corner, 2.6-3.2 = Apple macOS Dock continuous squircle.
-bezel = 22.0
-bezel_height = 16.0
+bezel = 16.0
+bezel_height = 18.0
 ior = 1.5
-thickness = 52.0
+thickness = 58.0
 lens_sign = 1.0
 ca = 0.06
 corner_power = 2.8

@@ -69,6 +69,8 @@ pub struct GlassParamsCb {
     pub dpi_scale: f32,
     pub sheen_alpha: f32,
     pub corner_power: f32,
+    pub style_clear: f32,
+    pub _pad: [f32; 3],
 }
 
 pub struct D3DGlassRenderer {
