@@ -69,15 +69,14 @@ unsafe extern "system" fn ui_subclass_proc(
 }
 
 /// Configures the GPUI UI window as a topmost, Alt-Tab-hidden overlay,
-/// excludes it from desktop capture, aligns its client area to `bar_phys`,
-/// and returns its raw HWND pointer as `isize`.
+/// excludes it from desktop capture, and aligns its client area to `bar_phys`.
+/// Must be called outside any active `RefCell<App>` borrow (e.g. from `foreground_executor`).
 #[cfg(target_os = "windows")]
-pub fn configure_ui_window(
-    window: &mut Window,
-    bar_phys: PhysRect,
-    corner_radius_phys: i32,
-) -> Option<isize> {
-    let hwnd = hwnd_from_gpui_window(window)?;
+pub fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys: i32) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
 
     unsafe {
         let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
@@ -150,6 +149,4 @@ pub fn configure_ui_window(
 
         let _ = SetWindowSubclass(hwnd, Some(ui_subclass_proc), 3001, 0);
     }
-
-    Some(hwnd.0 as isize)
 }

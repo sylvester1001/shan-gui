@@ -35,23 +35,29 @@ impl IslandUiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let entity_handle = cx.entity().downgrade();
         #[cfg(target_os = "windows")]
-        {
+        let ui_hwnd_raw = crate::win32::hwnd_from_gpui_window(window)
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        #[cfg(not(target_os = "windows"))]
+        let ui_hwnd_raw = 0;
+
+        #[cfg(target_os = "windows")]
+        if ui_hwnd_raw != 0 {
             let bar_phys = geom.bar_phys;
             let corner_radius_phys = (layout.corner_radius * geom.scale_factor).round() as i32;
-            window.defer(cx, move |window, cx| {
-                if let Some(ui_hwnd_raw) =
-                    crate::win32::configure_ui_window(window, bar_phys, corner_radius_phys)
-                {
-                    let _ = entity_handle.update(cx, |view, cx| {
-                        view.ui_hwnd_raw = ui_hwnd_raw;
-                        view.refresh_windows();
-                        cx.notify();
-                    });
-                    crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
-                }
-            });
+            // Configure HWND after `open_window` releases its `RefCell<App>` borrow so
+            // synchronous WM_SIZE/WM_MOVE callbacks don't hit `RefCell already borrowed`.
+            cx.spawn(async move |this, cx| {
+                Timer::after(Duration::from_millis(1)).await;
+                crate::win32::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
+                crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
+                let _ = this.update(cx, |view, cx| {
+                    view.refresh_windows();
+                    cx.notify();
+                });
+            })
+            .detach();
         }
 
         // Poll window list and local clock cleanly; notify only when state changes.
@@ -75,7 +81,7 @@ impl IslandUiView {
         .detach();
 
         let mut view = Self {
-            ui_hwnd_raw: 0,
+            ui_hwnd_raw,
             pinned: default_pinned_items(),
             windows: Vec::new(),
             icon_cache: IconCache::default(),
