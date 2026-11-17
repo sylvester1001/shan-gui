@@ -1,3 +1,4 @@
+mod config;
 mod glass;
 mod layout;
 mod taskbar;
@@ -6,13 +7,20 @@ mod win32;
 
 use gpui::{App, Application, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, prelude::*};
 
-use crate::{layout::{BarLayout, resolve_geometry}, ui::IslandUiView};
+use crate::{
+    config::BarConfig,
+    layout::{BarLayout, resolve_geometry},
+    taskbar::shell_bar::{ShellTakeoverGuard, restore_native_taskbar},
+    ui::IslandUiView,
+};
 
 fn main() {
     env_logger::init();
 
-    let bar_layout = BarLayout::default();
-    let geom = resolve_geometry(&bar_layout);
+    let bar_config = BarConfig::load_or_default("bar_config.toml");
+    let bar_layout = BarLayout::from_config(&bar_config);
+    let geom = resolve_geometry(&bar_layout, &bar_config);
+    let _takeover_guard = ShellTakeoverGuard;
 
     Application::new().run(move |cx: &mut App| {
         cx.open_window(
@@ -32,4 +40,6 @@ fn main() {
         )
         .expect("Failed to open Stage 1 GPUI UI window");
     });
+
+    restore_native_taskbar();
 }

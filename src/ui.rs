@@ -45,13 +45,20 @@ impl IslandUiView {
         #[cfg(target_os = "windows")]
         if ui_hwnd_raw != 0 {
             let bar_phys = geom.bar_phys;
-            let corner_radius_phys = (layout.corner_radius * geom.scale_factor).round() as i32;
+            let corner_radius_phys = if layout.flush_bottom_left {
+                0
+            } else {
+                (layout.corner_radius * geom.scale_factor).round() as i32
+            };
             // Configure HWND after `open_window` releases its `RefCell<App>` borrow so
             // synchronous WM_SIZE/WM_MOVE callbacks don't hit `RefCell already borrowed`.
             cx.spawn(async move |this, cx| {
                 Timer::after(Duration::from_millis(1)).await;
                 crate::win32::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
                 crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
+                if let Some(wa) = geom.target_workarea {
+                    crate::taskbar::shell_bar::takeover_bottom_taskbar(wa);
+                }
                 let _ = this.update(cx, |view, cx| {
                     view.refresh_windows();
                     cx.notify();
@@ -428,6 +435,7 @@ impl Render for IslandUiView {
                         "btn-quit",
                         "✕",
                         |_, _, cx| {
+                            crate::taskbar::shell_bar::restore_native_taskbar();
                             cx.quit();
                         },
                         cx,

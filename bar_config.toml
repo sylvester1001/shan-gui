@@ -1,0 +1,11 @@
+# Bar behavior & bottom takeover configuration
+# Set replace_taskbar = false to float cleanly above the native taskbar without hiding it.
+replace_taskbar = true
+
+# Breathing margins when sitting at the bottom of the screen (logical px)
+edge_margin_x = 12.0
+edge_margin_bottom = 8.0
+workarea_gap = 0.0
+
+# Set true to snap the bar flush to bottom-left (0, bottom) so throwing cursor to corner hits Start
+flush_bottom_left = false

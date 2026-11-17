@@ -3,7 +3,7 @@ use gpui::{Bounds, Pixels, Point, Size, px};
 #[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
@@ -11,6 +11,8 @@ use windows::Win32::{
         },
     },
 };
+
+use crate::config::BarConfig;
 
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -28,6 +30,7 @@ pub struct BarLayout {
     pub gap_above_taskbar: f32,
     #[allow(dead_code)]
     pub shadow_margin: f32,
+    pub flush_bottom_left: bool,
 }
 
 impl Default for BarLayout {
@@ -38,11 +41,33 @@ impl Default for BarLayout {
             corner_radius: 18.0,
             gap_above_taskbar: 8.0,
             shadow_margin: 24.0,
+            flush_bottom_left: false,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+impl BarLayout {
+    pub fn from_config(cfg: &BarConfig) -> Self {
+        let margin_x = if cfg.flush_bottom_left {
+            0.0
+        } else {
+            cfg.edge_margin_x.max(0.0)
+        };
+        let gap_bottom = if cfg.flush_bottom_left {
+            0.0
+        } else {
+            cfg.edge_margin_bottom.max(0.0)
+        };
+        Self {
+            mode: WidthMode::FullWidth { margin_x },
+            gap_above_taskbar: gap_bottom,
+            flush_bottom_left: cfg.flush_bottom_left,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysRect {
     pub left: i32,
     pub top: i32,
@@ -67,15 +92,40 @@ pub struct ResolvedGeometry {
     #[allow(dead_code)]
     pub glass_phys: PhysRect,
     pub bar_logical: Bounds<Pixels>,
+    pub target_workarea: Option<PhysRect>,
 }
 
-pub fn resolve_geometry(layout: &BarLayout) -> ResolvedGeometry {
-    let (work_left, work_top, work_right, work_bottom, scale_factor) = query_work_area_and_dpi();
+pub fn resolve_geometry(layout: &BarLayout, config: &BarConfig) -> ResolvedGeometry {
+    if config.replace_taskbar {
+        let (l, t, r, b, scale) = query_monitor_and_dpi();
+        let bounds = PhysRect {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        resolve_geometry_from_bounds(layout, bounds, scale, Some(config.workarea_gap))
+    } else {
+        let (l, t, r, b, scale) = query_work_area_and_dpi();
+        let bounds = PhysRect {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        resolve_geometry_from_bounds(layout, bounds, scale, None)
+    }
+}
 
-    let work_w_logical = (work_right - work_left) as f32 / scale_factor;
-    let work_b_logical = work_bottom as f32 / scale_factor;
-    let work_l_logical = work_left as f32 / scale_factor;
-    let _work_t_logical = work_top as f32 / scale_factor;
+pub fn resolve_geometry_from_bounds(
+    layout: &BarLayout,
+    anchor_bounds: PhysRect,
+    scale_factor: f32,
+    workarea_gap_logical: Option<f32>,
+) -> ResolvedGeometry {
+    let work_w_logical = (anchor_bounds.right - anchor_bounds.left) as f32 / scale_factor;
+    let work_b_logical = anchor_bounds.bottom as f32 / scale_factor;
+    let work_l_logical = anchor_bounds.left as f32 / scale_factor;
 
     let (bar_left_l, bar_width_l) = match layout.mode {
         WidthMode::FullWidth { margin_x } => (
@@ -117,12 +167,55 @@ pub fn resolve_geometry(layout: &BarLayout) -> ResolvedGeometry {
         },
     };
 
+    let target_workarea = workarea_gap_logical.map(|gap_l| {
+        let gap_px = (gap_l.max(0.0) * scale_factor).round() as i32;
+        PhysRect {
+            left: anchor_bounds.left,
+            top: anchor_bounds.top,
+            right: anchor_bounds.right,
+            bottom: (bar_phys.top - gap_px).max(anchor_bounds.top + 100),
+        }
+    });
+
     ResolvedGeometry {
         scale_factor,
         bar_phys,
         glass_phys,
         bar_logical,
+        target_workarea,
     }
+}
+
+#[cfg(target_os = "windows")]
+fn query_monitor_and_dpi() -> (i32, i32, i32, i32, f32) {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (l, t, r, b) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            (
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom,
+            )
+        } else {
+            (0, 0, 1920, 1080)
+        };
+
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = if dpi_x > 0 { dpi_x as f32 / 96.0 } else { 1.0 };
+        (l, t, r, b, scale)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_monitor_and_dpi() -> (i32, i32, i32, i32, f32) {
+    (0, 0, 1920, 1080, 1.0)
 }
 
 #[cfg(target_os = "windows")]
@@ -155,4 +248,75 @@ fn query_work_area_and_dpi() -> (i32, i32, i32, i32, f32) {
 #[cfg(not(target_os = "windows"))]
 fn query_work_area_and_dpi() -> (i32, i32, i32, i32, f32) {
     (0, 0, 1920, 1032, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_bottom_replace_geometry_and_workarea() {
+        let cfg = BarConfig::default();
+        let layout = BarLayout::from_config(&cfg);
+        let monitor = PhysRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let geom = resolve_geometry_from_bounds(&layout, monitor, 1.0, Some(cfg.workarea_gap));
+        assert_eq!(
+            geom.bar_phys,
+            PhysRect {
+                left: 12,
+                top: 1012,
+                right: 1908,
+                bottom: 1072,
+            }
+        );
+        assert_eq!(
+            geom.target_workarea,
+            Some(PhysRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1012,
+            })
+        );
+    }
+
+    #[test]
+    fn flush_bottom_left_snaps_to_corner() {
+        let cfg = BarConfig {
+            flush_bottom_left: true,
+            workarea_gap: 6.0,
+            ..BarConfig::default()
+        };
+        let layout = BarLayout::from_config(&cfg);
+        let monitor = PhysRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let geom = resolve_geometry_from_bounds(&layout, monitor, 1.0, Some(cfg.workarea_gap));
+        assert_eq!(
+            geom.bar_phys,
+            PhysRect {
+                left: 0,
+                top: 1020,
+                right: 1920,
+                bottom: 1080,
+            }
+        );
+        assert_eq!(
+            geom.target_workarea,
+            Some(PhysRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1014,
+            })
+        );
+    }
 }

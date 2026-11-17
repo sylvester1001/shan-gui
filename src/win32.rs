@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{
             DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
@@ -11,13 +13,18 @@ use windows::Win32::{
         },
         Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
     },
+    System::{
+        SystemInformation::GetTickCount64,
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+    },
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowDisplayAffinity, SetWindowLongPtrW,
-            SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_MOUSEMOVE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST,
+            GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+            GetWindowThreadProcessId, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+            WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         },
     },
 };
@@ -28,6 +35,95 @@ use crate::layout::PhysRect;
 const WM_ACTIVATE: u32 = 0x0006;
 #[cfg(target_os = "windows")]
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+pub const FLYOUT_NONE: u8 = 0;
+pub const FLYOUT_START_MENU: u8 = 1;
+pub const FLYOUT_SEARCH: u8 = 2;
+
+static DISMISSED_FLYOUT_KIND: AtomicU8 = AtomicU8::new(FLYOUT_NONE);
+static DISMISSED_FLYOUT_TICK: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+pub fn foreground_shell_flyout_hwnd() -> Option<(u8, HWND)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let kind = match exe.as_str() {
+            "startmenuexperiencehost.exe" => FLYOUT_START_MENU,
+            "searchhost.exe" | "searchapp.exe" => FLYOUT_SEARCH,
+            _ => return None,
+        };
+        Some((kind, fg))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn current_foreground_flyout() -> u8 {
+    // Check Start menu first via FindWindowExW: on Windows 11 24H2+, Start can keep
+    // SearchHost.exe as GetForegroundWindow() while StartMenuExperienceHost is open.
+    if crate::taskbar::flyout::start_menu_shown() {
+        return FLYOUT_START_MENU;
+    }
+    foreground_shell_flyout_hwnd().map(|(k, _)| k).unwrap_or(FLYOUT_NONE)
+}
+
+#[cfg(target_os = "windows")]
+fn capture_shell_flyout_before_dismiss() {
+    let kind = current_foreground_flyout();
+    if kind != FLYOUT_NONE {
+        DISMISSED_FLYOUT_KIND.store(kind, Ordering::Release);
+        DISMISSED_FLYOUT_TICK.store(unsafe { GetTickCount64() }, Ordering::Release);
+    }
+}
+
+/// Returns which shell flyout (if any) was in the foreground when the mouse was pressed on
+/// the bar within the last `within_ms`, and clears the record.
+#[cfg(target_os = "windows")]
+pub fn take_flyout_at_press(within_ms: u64) -> u8 {
+    let kind = DISMISSED_FLYOUT_KIND.swap(FLYOUT_NONE, Ordering::AcqRel);
+    let elapsed = unsafe { GetTickCount64() }
+        .saturating_sub(DISMISSED_FLYOUT_TICK.load(Ordering::Acquire));
+    if elapsed <= within_ms { kind } else { FLYOUT_NONE }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn current_foreground_flyout() -> u8 {
+    FLYOUT_NONE
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn take_flyout_at_press(_within_ms: u64) -> u8 {
+    FLYOUT_NONE
+}
 
 #[cfg(target_os = "windows")]
 pub fn hwnd_from_gpui_window(window: &Window) -> Option<HWND> {
@@ -48,6 +144,13 @@ unsafe extern "system" fn ui_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => {
+            capture_shell_flyout_before_dismiss();
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        WM_LBUTTONDOWN => {
+            capture_shell_flyout_before_dismiss();
+        }
         WM_ACTIVATE => {
             // Capture the previously active external window before our bar took focus.
             if (wparam.0 & 0xFFFF) != 0 && lparam.0 != 0 {
@@ -68,7 +171,7 @@ unsafe extern "system" fn ui_subclass_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Configures the GPUI UI window as a topmost, Alt-Tab-hidden overlay,
+/// Configures the GPUI UI window as a topmost, non-activating, Alt-Tab-hidden overlay,
 /// excludes it from desktop capture, and aligns its client area to `bar_phys`.
 /// Must be called outside any active `RefCell<App>` borrow (e.g. from `foreground_executor`).
 #[cfg(target_os = "windows")]
@@ -80,7 +183,7 @@ pub fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys
 
     unsafe {
         let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
-        let new_ex = ex_style | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let new_ex = ex_style | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex.0 as isize);
 
         // Disable Windows 11 DWM outer rectangular frame/border/rounding
@@ -134,7 +237,8 @@ pub fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys
 
         // Clip GPUI's outer WM_NCCALCSIZE resize frame and rounded corners outside the bar pill
         // so clicks right above/around the visible bar pass cleanly to underlying apps.
-        let diam = (corner_radius_phys.max(0) * 2).max(1);
+        // Passing 0 ellipse diameter (flush_bottom_left) preserves corner hit-testing at (0, bottom - 1).
+        let diam = corner_radius_phys.max(0) * 2;
         let rgn = CreateRoundRectRgn(
             ox,
             oy,
