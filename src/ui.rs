@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::{
-    config::{BarConfigWatcher, ResolvedAlignment, ResolvedCombineMode},
+    config::{BarConfigWatcher, InactiveCardStyle, ResolvedAlignment, ResolvedCombineMode},
     layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::{
         fullscreen::FullscreenDetector,
@@ -24,14 +24,43 @@ use crate::{
             IconCache, TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize,
             enumerate_taskbar_windows, group_windows_by_app, request_bar_settings_menu,
             request_group_window_picker, request_window_context_menu, take_bar_config_dirty,
+            take_bar_menu_actions,
         },
     },
 };
+
+mod palette {
+    pub const TEXT_PRIMARY: u32 = 0xf8fafcff;
+    pub const TEXT_SECONDARY: u32 = 0xffffffc8;
+    pub const TEXT_MUTED: u32 = 0xffffffa2;
+
+    pub const ICON_HOVER_BG: u32 = 0x0f172a26;
+    pub const ICON_PRESSED_BG: u32 = 0x0f172a3d;
+    pub const ICON_ACTIVE_BG: u32 = 0x0f172a42;
+
+    pub const PILL_ACTIVE_BG: u32 = 0x0f172a4d;
+    pub const PILL_ACTIVE_BORDER: u32 = 0xffffff1c;
+    pub const PILL_HOVER_BG: u32 = 0x0f172a36;
+    pub const PILL_PRESSED_BG: u32 = 0x0f172a52;
+    pub const PILL_IDLE_CHARCOAL_BG: u32 = 0x0f172a29;
+    pub const PILL_IDLE_MIST_BG: u32 = 0x0f172a12;
+
+    pub const RIGHT_CAPSULE_BG: u32 = 0x0f172a33;
+    pub const RIGHT_CAPSULE_BORDER: u32 = 0xffffff14;
+    pub const RIGHT_ITEM_HOVER: u32 = 0xffffff14;
+    pub const RIGHT_ITEM_PRESSED: u32 = 0xffffff22;
+
+    pub const INDICATOR_ACTIVE: u32 = 0x60a5faff;
+    pub const INDICATOR_OPEN: u32 = 0xffffffbd;
+    pub const BADGE_BG: u32 = 0x0f172a8a;
+}
 
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
     bar_logical_w: f32,
+    bar_height: f32,
+    bar_corner_radius: f32,
     config_watcher: BarConfigWatcher,
     pinned: Vec<PinnedItem>,
     windows: Vec<TaskWindowItem>,
@@ -105,9 +134,18 @@ impl IslandUiView {
                         if take_bar_config_dirty() {
                             cfg_changed |= view.config_watcher.reload_from_disk();
                         }
+                        let (toggle_takeover_req, quit_req) = take_bar_menu_actions();
+                        if quit_req {
+                            crate::taskbar::shell_bar::restore_native_taskbar();
+                            cx.quit();
+                            return;
+                        }
+                        if toggle_takeover_req {
+                            crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
+                        }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
-                        if fs_resumed || cfg_changed || sys_changed || win_changed {
+                        if fs_resumed || cfg_changed || toggle_takeover_req || sys_changed || win_changed {
                             cx.notify();
                         }
                     })
@@ -123,6 +161,8 @@ impl IslandUiView {
             ui_hwnd_raw,
             target_workarea: geom.target_workarea,
             bar_logical_w: f32::from(geom.bar_logical.size.width),
+            bar_height: layout.height,
+            bar_corner_radius: layout.corner_radius,
             config_watcher: BarConfigWatcher::new("bar_config.toml"),
             pinned: default_pinned_items(),
             windows: Vec::new(),
@@ -178,34 +218,33 @@ impl IslandUiView {
         changed
     }
 
-    fn shadow_label(&self, text: SharedString, color: u32) -> impl IntoElement {
+    fn card_height(&self) -> f32 {
+        (self.bar_height - 10.0).max(36.0)
+    }
+
+    fn card_radius(&self) -> f32 {
+        // Balance 45deg squircle clearance (`~8.6px` at R=18) with perceptual corner softness
+        // so the inner circular turn matches the outer p=2.8 squircle (`~10.5px` at R=18).
+        (self.bar_corner_radius * 0.58).clamp(8.5, 13.0)
+    }
+
+    fn inner_item_height(&self) -> f32 {
+        (self.card_height() - 8.0).max(28.0)
+    }
+
+    fn inner_item_radius(&self) -> f32 {
+        (self.card_radius() - 3.0).max(6.0)
+    }
+
+    fn crisp_label(&self, text: SharedString, color: u32, weight: FontWeight) -> impl IntoElement {
         div()
-            .relative()
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(1.0))
-                    .left(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(rgba(0x00000080))
-                    .child(text.clone()),
-            )
-            .child(
-                div()
-                    .relative()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(rgba(color))
-                    .child(text),
-            )
+            .text_size(px(12.5))
+            .font_weight(weight)
+            .text_color(rgba(color))
+            .child(text)
     }
 
     fn start_logo(&self) -> impl IntoElement {
@@ -238,33 +277,33 @@ impl IslandUiView {
         compact_icons: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover_bg: Hsla = rgba(0xffffff1f).into();
-        let active_bg: Hsla = rgba(0xffffff33).into();
+        let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
+        let active_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
         let action = item.action.clone();
         let label = SharedString::from(item.label);
 
         let icon_el: AnyElement = match (&item.action, &item.icon) {
             (PinnedAction::StartMenu, _) => self.start_logo().into_any_element(),
             (_, Some(render_img)) => img(render_img.clone())
-                .w(px(18.0))
-                .h(px(18.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .into_any_element(),
             (PinnedAction::Search, None) => div()
                 .text_sm()
-                .text_color(rgba(0xffffffff))
+                .text_color(rgba(palette::TEXT_PRIMARY))
                 .child("🔍")
                 .into_any_element(),
             _ => div()
                 .text_sm()
-                .text_color(rgba(0xffffffff))
+                .text_color(rgba(palette::TEXT_PRIMARY))
                 .child("📁")
                 .into_any_element(),
         };
 
         let base = div()
             .id(item.id)
-            .h(px(38.0))
-            .rounded(px(12.0))
+            .h(px(self.card_height()))
+            .rounded(px(self.card_radius()))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
@@ -277,12 +316,12 @@ impl IslandUiView {
             }));
 
         if compact_icons {
-            base.w(px(38.0)).justify_center().child(icon_el)
+            base.w(px(46.0)).justify_center().child(icon_el)
         } else {
-            base.px(px(10.0))
-                .gap(px(6.0))
+            base.px(px(12.0))
+                .gap(px(7.0))
                 .child(icon_el)
-                .child(self.shadow_label(label, 0xffffffff))
+                .child(self.crisp_label(label, palette::TEXT_PRIMARY, FontWeight::MEDIUM))
         }
     }
 
@@ -307,22 +346,27 @@ impl IslandUiView {
             div()
                 .w(px(size_px))
                 .h(px(size_px))
-                .rounded(px(4.0))
-                .bg(rgba(0xffffff28))
+                .rounded(px(5.0))
+                .bg(rgba(palette::RIGHT_CAPSULE_BG))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .text_xs()
-                .text_color(rgba(0xffffffff))
+                .text_color(rgba(palette::TEXT_PRIMARY))
                 .child(initial)
                 .into_any_element()
         }
     }
 
-    fn render_window_indicator(&self, is_active: bool) -> AnyElement {
-        let indicator_w = if is_active { px(16.0) } else { px(6.0) };
-        let indicator_color = if is_active { 0x60a5faff } else { 0xffffff70 };
+    fn render_window_indicator(&self, is_active: bool, compact_dot: bool) -> AnyElement {
+        let (w, h, color) = if is_active {
+            (px(14.0), px(2.5), palette::INDICATOR_ACTIVE)
+        } else if compact_dot {
+            (px(4.0), px(4.0), palette::INDICATOR_OPEN)
+        } else {
+            (px(6.0), px(2.5), palette::INDICATOR_OPEN)
+        };
         div()
             .absolute()
             .bottom(px(2.0))
@@ -330,13 +374,7 @@ impl IslandUiView {
             .right_0()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .w(indicator_w)
-                    .h(px(2.5))
-                    .rounded(px(2.0))
-                    .bg(rgba(indicator_color)),
-            )
+            .child(div().w(w).h(h).rounded(px(3.0)).bg(rgba(color)))
             .into_any_element()
     }
 
@@ -344,53 +382,64 @@ impl IslandUiView {
         &self,
         item: &TaskWindowItem,
         centered: bool,
+        idle_style: InactiveCardStyle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover_bg: Hsla = rgba(0xffffff1f).into();
-        let pressed_bg: Hsla = rgba(0xffffff33).into();
-        let active_bg: Hsla = rgba(0xffffff29).into();
-        let idle_bg: Hsla = rgba(0xffffff0d).into();
+        let hover_bg: Hsla = rgba(palette::PILL_HOVER_BG).into();
+        let pressed_bg: Hsla = rgba(palette::PILL_PRESSED_BG).into();
+        let active_bg: Hsla = rgba(palette::PILL_ACTIVE_BG).into();
 
         let hwnd_raw = item.hwnd_raw;
         let is_active = item.is_active;
         let is_min = item.is_minimized;
 
-        let text_color = if is_active {
-            0xffffffff
+        let (text_color, font_weight) = if is_active {
+            (palette::TEXT_PRIMARY, FontWeight::SEMIBOLD)
         } else if is_min {
-            0xffffff99
+            (palette::TEXT_MUTED, FontWeight::MEDIUM)
         } else {
-            0xffffffe6
+            (palette::TEXT_PRIMARY, FontWeight::MEDIUM)
         };
 
-        let icon_el = self.render_app_icon(&item.icon, &item.title, 18.0);
+        let icon_el = self.render_app_icon(&item.icon, &item.title, 20.0);
         let sized = if centered {
             div()
                 .id(("win-item", hwnd_raw as usize))
-                .w(px(164.0))
-                .min_w(px(88.0))
+                .w(px(176.0))
+                .min_w(px(96.0))
                 .flex_shrink()
         } else {
             div()
                 .id(("win-item", hwnd_raw as usize))
-                .min_w(px(96.0))
-                .max_w(px(200.0))
+                .min_w(px(104.0))
+                .max_w(px(212.0))
                 .flex_1()
         };
 
-        sized
+        let styled = if is_active {
+            sized
+                .bg(active_bg)
+                .border_1()
+                .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+        } else {
+            match idle_style {
+                InactiveCardStyle::SoftCharcoal => sized.bg(rgba(palette::PILL_IDLE_CHARCOAL_BG)),
+                InactiveCardStyle::ClearMist => sized.bg(rgba(palette::PILL_IDLE_MIST_BG)),
+            }
+        };
+
+        styled
             .relative()
-            .h(px(38.0))
-            .px(px(10.0))
-            .rounded(px(12.0))
-            .bg(if is_active { active_bg } else { idle_bg })
+            .h(px(self.card_height()))
+            .px(px(12.0))
+            .rounded(px(self.card_radius()))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(pressed_bg))
             .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .overflow_hidden()
             .child(icon_el)
             .child(
@@ -398,9 +447,13 @@ impl IslandUiView {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.shadow_label(SharedString::from(item.title.clone()), text_color)),
+                    .child(self.crisp_label(
+                        SharedString::from(item.title.clone()),
+                        text_color,
+                        font_weight,
+                    )),
             )
-            .child(self.render_window_indicator(is_active))
+            .child(self.render_window_indicator(is_active, false))
             .on_click(cx.listener(move |view, _, _, cx| {
                 activate_or_toggle_minimize(hwnd_raw);
                 if view.refresh_windows() {
@@ -421,10 +474,9 @@ impl IslandUiView {
         group: &TaskAppGroup,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover_bg: Hsla = rgba(0xffffff24).into();
-        let pressed_bg: Hsla = rgba(0xffffff36).into();
-        let active_bg: Hsla = rgba(0xffffff2c).into();
-        let idle_bg: Hsla = rgba(0xffffff0f).into();
+        let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
+        let pressed_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
+        let active_bg: Hsla = rgba(palette::ICON_ACTIVE_BG).into();
 
         let primary_hwnd = group.windows[0].hwnd_raw;
         let is_multi = group.windows.len() > 1;
@@ -437,59 +489,66 @@ impl IslandUiView {
             .collect();
         let entries_right = entries_left.clone();
 
-        let icon_el = self.render_app_icon(&group.icon, &group.label, 20.0);
+        let icon_el = self.render_app_icon(&group.icon, &group.label, 22.0);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         group.app_key.hash(&mut hasher);
         let group_elem_id = hasher.finish() as usize;
 
-        let mut btn = div()
-            .id(("app-group", group_elem_id))
-            .relative()
-            .w(px(40.0))
-            .h(px(38.0))
-            .rounded(px(12.0))
-            .bg(if is_active { active_bg } else { idle_bg })
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(pressed_bg))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .child(icon_el)
-            .child(self.render_window_indicator(is_active))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if entries_left.len() <= 1 {
-                    activate_or_toggle_minimize(primary_hwnd);
-                    if view.refresh_windows() {
-                        cx.notify();
-                    }
-                } else {
-                    request_group_window_picker(entries_left.clone());
+        let base = div().id(("app-group", group_elem_id));
+        let mut btn = if is_active {
+            base.bg(active_bg)
+                .border_1()
+                .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+        } else {
+            base.bg(gpui::transparent_black())
+        }
+        .relative()
+        .w(px(46.0))
+        .h(px(self.card_height()))
+        .rounded(px(self.card_radius()))
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(pressed_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(icon_el)
+        .child(self.render_window_indicator(is_active, true))
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if entries_left.len() <= 1 {
+                activate_or_toggle_minimize(primary_hwnd);
+                if view.refresh_windows() {
+                    cx.notify();
                 }
-            }))
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |view, _, _, cx| {
-                    cx.stop_propagation();
-                    if entries_right.len() <= 1 {
-                        request_window_context_menu(view.ui_hwnd_raw, primary_hwnd);
-                    } else {
-                        request_group_window_picker(entries_right.clone());
-                    }
-                }),
-            );
+            } else {
+                request_group_window_picker(entries_left.clone());
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Right,
+            cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                if entries_right.len() <= 1 {
+                    request_window_context_menu(view.ui_hwnd_raw, primary_hwnd);
+                } else {
+                    request_group_window_picker(entries_right.clone());
+                }
+            }),
+        );
 
         if is_multi {
-            btn = btn.border_1().border_color(rgba(0xffffff28)).child(
+            btn = btn.child(
                 div()
                     .absolute()
                     .top(px(2.0))
-                    .right(px(3.0))
-                    .px(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(0xffffff38))
-                    .text_color(rgba(0xffffffff))
+                    .right(px(2.0))
+                    .px(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(rgba(palette::BADGE_BG))
+                    .border_1()
+                    .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+                    .text_color(rgba(palette::TEXT_PRIMARY))
                     .text_size(px(9.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{win_count}")),
@@ -506,13 +565,13 @@ impl IslandUiView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg: Hsla = rgba(0xffffff1f).into();
-        let active_bg: Hsla = rgba(0xffffff33).into();
+        let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
+        let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
         div()
             .id(id)
-            .px(px(10.0))
-            .h(px(38.0))
-            .rounded(px(12.0))
+            .px(px(9.0))
+            .h(px(self.inner_item_height()))
+            .rounded(px(self.inner_item_radius()))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
@@ -520,15 +579,15 @@ impl IslandUiView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .child(self.shadow_label(label.into(), 0xffffffff))
+            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, FontWeight::MEDIUM))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
             }))
     }
 
     fn render_quick_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let hover_bg: Hsla = rgba(0xffffff1f).into();
-        let active_bg: Hsla = rgba(0xffffff33).into();
+        let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
+        let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
         let net_part = match self.sys_status.network {
             NetworkState::Wifi => "📶",
             NetworkState::Ethernet => "🌐",
@@ -543,16 +602,16 @@ impl IslandUiView {
         let label = match self.sys_status.battery_pct {
             Some(pct) => {
                 let icon = if self.sys_status.charging { "⚡" } else { "🔋" };
-                format!("{net_part} · {vol_part} · {icon}{pct}%")
+                format!("{net_part}  {vol_part}  {icon}{pct}%")
             }
-            None => format!("{net_part} · {vol_part}"),
+            None => format!("{net_part}  {vol_part}"),
         };
 
         div()
             .id("btn-quick-settings")
-            .px(px(10.0))
-            .h(px(38.0))
-            .rounded(px(12.0))
+            .px(px(9.0))
+            .h(px(self.inner_item_height()))
+            .rounded(px(self.inner_item_radius()))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
@@ -560,13 +619,14 @@ impl IslandUiView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .child(self.shadow_label(label.into(), 0xffffffff))
+            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, FontWeight::MEDIUM))
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_quick_settings();
             }))
             .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(|view, _, _, cx| {
+                    cx.stop_propagation();
                     toggle_mute();
                     if view.refresh_system_status() {
                         cx.notify();
@@ -595,16 +655,16 @@ impl IslandUiView {
     }
 
     fn render_clock_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let hover_bg: Hsla = rgba(0xffffff1f).into();
-        let active_bg: Hsla = rgba(0xffffff33).into();
+        let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
+        let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
         let time_text = SharedString::from(self.sys_status.time_text.clone());
         let date_text = SharedString::from(self.sys_status.date_text.clone());
 
         div()
             .id("btn-clock")
-            .px(px(10.0))
-            .h(px(38.0))
-            .rounded(px(12.0))
+            .px(px(9.0))
+            .h(px(self.inner_item_height()))
+            .rounded(px(self.inner_item_radius()))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
@@ -612,10 +672,23 @@ impl IslandUiView {
             .flex_col()
             .items_end()
             .justify_center()
-            .gap(px(1.0))
             .flex_shrink_0()
-            .child(self.shadow_label(time_text, 0xffffffff))
-            .child(self.shadow_label(date_text, 0xffffffc8))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(palette::TEXT_PRIMARY))
+                    .child(time_text),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(palette::TEXT_SECONDARY))
+                    .child(date_text),
+            )
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_notification_center();
             }))
@@ -624,12 +697,11 @@ impl IslandUiView {
 
 impl Render for IslandUiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let alignment = self
-            .config_watcher
-            .config()
-            .resolve_alignment(self.config_watcher.sys_settings());
+        let cfg = self.config_watcher.config().clone();
+        let alignment = cfg.resolve_alignment(self.config_watcher.sys_settings());
         let compact_icons = self.effective_compact_icons();
         let centered = alignment == ResolvedAlignment::Center;
+        let idle_style = cfg.inactive_card_style;
 
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
         let mut pinned_els = Vec::with_capacity(self.pinned.len());
@@ -646,7 +718,10 @@ impl Render for IslandUiView {
         } else {
             self.windows
                 .iter()
-                .map(|w| self.render_window_button(w, centered, cx).into_any_element())
+                .map(|w| {
+                    self.render_window_button(w, centered, idle_style, cx)
+                        .into_any_element()
+                })
                 .collect()
         };
 
@@ -660,8 +735,8 @@ impl Render for IslandUiView {
 
         let divider = div()
             .w(px(1.0))
-            .h(px(22.0))
-            .bg(rgba(0xffffff2c))
+            .h(px(26.0))
+            .bg(rgba(0xffffff22))
             .flex_shrink_0();
 
         let task_gap = if compact_icons { px(4.0) } else { px(6.0) };
@@ -674,13 +749,27 @@ impl Render for IslandUiView {
             .overflow_hidden()
             .children(task_els);
 
-        let right_zone = div()
+        let capsule_divider = || {
+            div()
+                .w(px(1.0))
+                .h(px(20.0))
+                .mx(px(2.0))
+                .bg(rgba(0xffffff16))
+                .flex_shrink_0()
+        };
+
+        let right_capsule = div()
+            .h(px(self.card_height()))
+            .px(px(4.0))
+            .rounded(px(self.card_radius()))
+            .bg(rgba(palette::RIGHT_CAPSULE_BG))
+            .border_1()
+            .border_color(rgba(palette::RIGHT_CAPSULE_BORDER))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .flex_shrink_0()
-            .children(right_plugins)
             .child(self.render_utility_button(
                 "btn-tray-overflow",
                 "⌃",
@@ -699,39 +788,26 @@ impl Render for IslandUiView {
                 },
                 cx,
             ))
+            .child(capsule_divider())
             .child(self.render_quick_settings_button(cx))
-            .child(self.render_clock_button(cx))
-            .child(self.render_utility_button(
-                "btn-native-toggle",
-                if self.sys_status.takeover_active {
-                    "原生"
-                } else {
-                    "接管"
-                },
-                |view, _, cx| {
-                    crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
-                    if view.refresh_system_status() {
-                        cx.notify();
-                    }
-                },
-                cx,
-            ))
-            .child(self.render_utility_button(
-                "btn-quit",
-                "✕",
-                |_, _, cx| {
-                    crate::taskbar::shell_bar::restore_native_taskbar();
-                    cx.quit();
-                },
-                cx,
-            ));
+            .child(capsule_divider())
+            .child(self.render_clock_button(cx));
+
+        let right_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .children(right_plugins)
+            .child(right_capsule);
 
         let mut root = div()
             .id("island-ui-root")
             .size_full()
             .bg(gpui::transparent_black())
             .font_family("Segoe UI")
-            .px(px(14.0))
+            .px(px(5.0))
             .flex()
             .flex_row()
             .items_center()
@@ -743,6 +819,7 @@ impl Render for IslandUiView {
                         view.config_watcher.config_path(),
                         view.config_watcher.config().clone(),
                         view.config_watcher.sys_settings(),
+                        view.sys_status.takeover_active,
                     );
                 }),
             );

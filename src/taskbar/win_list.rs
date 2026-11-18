@@ -49,16 +49,25 @@ use windows::{
 };
 
 use crate::config::{
-    BarConfig, CombineMode, ResolvedAlignment, ResolvedCombineMode, SystemTaskbarSettings,
-    TaskbarAlignment,
+    BarConfig, CombineMode, InactiveCardStyle, ResolvedAlignment, ResolvedCombineMode,
+    SystemTaskbarSettings, TaskbarAlignment,
 };
 
 static LAST_EXTERNAL_FG: AtomicIsize = AtomicIsize::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static BAR_CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
+static BAR_TOGGLE_TAKEOVER_REQUESTED: AtomicBool = AtomicBool::new(false);
+static BAR_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub fn take_bar_config_dirty() -> bool {
     BAR_CONFIG_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn take_bar_menu_actions() -> (bool, bool) {
+    (
+        BAR_TOGGLE_TAKEOVER_REQUESTED.swap(false, Ordering::AcqRel),
+        BAR_QUIT_REQUESTED.swap(false, Ordering::AcqRel),
+    )
 }
 
 pub fn record_external_foreground(hwnd_raw: isize) {
@@ -579,11 +588,12 @@ pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>) {
     );
 }
 
-/// Show quick taskbar alignment & combine mode menu on right-click of blank taskbar areas.
+/// Show quick taskbar alignment, combine mode, idle pill style, and shell actions menu.
 pub fn request_bar_settings_menu(
     config_path: PathBuf,
     current: BarConfig,
     sys: SystemTaskbarSettings,
+    takeover_active: bool,
 ) {
     const CMD_ALIGN_INHERIT: usize = 10;
     const CMD_ALIGN_CENTER: usize = 11;
@@ -592,6 +602,10 @@ pub fn request_bar_settings_menu(
     const CMD_COMBINE_ALWAYS: usize = 21;
     const CMD_COMBINE_WHEN_FULL: usize = 22;
     const CMD_COMBINE_NEVER: usize = 23;
+    const CMD_STYLE_CHARCOAL: usize = 30;
+    const CMD_STYLE_MIST: usize = 31;
+    const CMD_TOGGLE_TAKEOVER: usize = 40;
+    const CMD_QUIT_BAR: usize = 41;
 
     let sys_align_label = match sys.alignment {
         ResolvedAlignment::Center => "居中",
@@ -657,6 +671,36 @@ pub fn request_bar_settings_menu(
                 CMD_COMBINE_NEVER,
                 "从不 (图标 + 标题)",
             );
+
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+
+            append_menu_text(menu, MF_STRING | MF_GRAYED, 0, "未激活标题底衬 (对比预览)");
+            append_menu_text(
+                menu,
+                checked(build_cfg.inactive_card_style == InactiveCardStyle::SoftCharcoal),
+                CMD_STYLE_CHARCOAL,
+                "柔和深炭小胶囊",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.inactive_card_style == InactiveCardStyle::ClearMist),
+                CMD_STYLE_MIST,
+                "极淡暗雾通透",
+            );
+
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+
+            let takeover_label = if takeover_active {
+                "切换显示原生任务栏"
+            } else {
+                "接管并隐藏原生任务栏"
+            };
+            append_menu_text(menu, MF_STRING, CMD_TOGGLE_TAKEOVER, takeover_label);
+            append_menu_text(menu, MF_STRING, CMD_QUIT_BAR, "退出任务栏 (Quit)");
             true
         },
         move |cmd| {
@@ -669,6 +713,16 @@ pub fn request_bar_settings_menu(
                 CMD_COMBINE_ALWAYS => next.combine_mode = CombineMode::Always,
                 CMD_COMBINE_WHEN_FULL => next.combine_mode = CombineMode::WhenFull,
                 CMD_COMBINE_NEVER => next.combine_mode = CombineMode::Never,
+                CMD_STYLE_CHARCOAL => next.inactive_card_style = InactiveCardStyle::SoftCharcoal,
+                CMD_STYLE_MIST => next.inactive_card_style = InactiveCardStyle::ClearMist,
+                CMD_TOGGLE_TAKEOVER => {
+                    BAR_TOGGLE_TAKEOVER_REQUESTED.store(true, Ordering::Release);
+                    return;
+                }
+                CMD_QUIT_BAR => {
+                    BAR_QUIT_REQUESTED.store(true, Ordering::Release);
+                    return;
+                }
                 _ => return,
             }
             if next != current {

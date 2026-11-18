@@ -2,7 +2,8 @@
 replace_taskbar = true
 bar_mode = "full_width"
 alignment = "inherit"
-combine_mode = "always"
+combine_mode = "when_full"
+inactive_card_style = "soft_charcoal"
 edge_margin_x = 12.0
 edge_margin_bottom = 8.0
 workarea_gap = 0.0

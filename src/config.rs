@@ -34,6 +34,14 @@ pub enum CombineMode {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InactiveCardStyle {
+    #[default]
+    SoftCharcoal,
+    ClearMist,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedAlignment {
     Left,
@@ -69,6 +77,7 @@ pub struct BarConfig {
     pub bar_mode: BarShellMode,
     pub alignment: TaskbarAlignment,
     pub combine_mode: CombineMode,
+    pub inactive_card_style: InactiveCardStyle,
     pub edge_margin_x: f32,
     pub edge_margin_bottom: f32,
     pub workarea_gap: f32,
@@ -82,6 +91,7 @@ impl Default for BarConfig {
             bar_mode: BarShellMode::FullWidth,
             alignment: TaskbarAlignment::Inherit,
             combine_mode: CombineMode::Inherit,
+            inactive_card_style: InactiveCardStyle::SoftCharcoal,
             edge_margin_x: 12.0,
             edge_margin_bottom: 8.0,
             workarea_gap: 0.0,
