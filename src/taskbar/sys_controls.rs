@@ -147,6 +147,10 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
             let mut cached_net = NetworkState::Ethernet;
             loop {
                 apply_pending_audio_actions();
+                if crate::taskbar::fullscreen::is_fullscreen_hidden() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
 
                 let (vol_pct, muted) = read_audio_status().unwrap_or((
                     VOL_PCT.load(Ordering::Relaxed),

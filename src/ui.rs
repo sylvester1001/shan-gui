@@ -9,6 +9,7 @@ use gpui::{
 use crate::{
     layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::{
+        fullscreen::FullscreenDetector,
         pinned::{PinnedAction, PinnedItem, default_pinned_items, execute_pinned_action},
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{
@@ -32,6 +33,8 @@ pub struct IslandUiView {
     plugins: PluginRegistry,
     sys_status: SystemStatus,
     last_snapshot: Vec<(isize, String, bool, bool)>,
+    fullscreen_detector: FullscreenDetector,
+    fullscreen_hidden: bool,
 }
 
 impl IslandUiView {
@@ -76,15 +79,19 @@ impl IslandUiView {
             .detach();
         }
 
-        // Poll window list and system status cleanly; notify only when state changes.
+        // Poll fullscreen yield, window list, and system status cleanly; notify only on change.
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(200)).await;
+                Timer::after(Duration::from_millis(150)).await;
                 let ok = this
                     .update(cx, |view, cx| {
+                        let fs_resumed = view.sync_fullscreen_state();
+                        if view.fullscreen_hidden {
+                            return;
+                        }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
-                        if sys_changed || win_changed {
+                        if fs_resumed || sys_changed || win_changed {
                             cx.notify();
                         }
                     })
@@ -105,7 +112,24 @@ impl IslandUiView {
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
             last_snapshot: Vec::new(),
+            fullscreen_detector: FullscreenDetector::new(),
+            fullscreen_hidden: false,
         }
+    }
+
+    fn sync_fullscreen_state(&mut self) -> bool {
+        let should_hide = self.fullscreen_detector.is_primary_fullscreen();
+        if should_hide == self.fullscreen_hidden {
+            return false;
+        }
+        self.fullscreen_hidden = should_hide;
+        crate::taskbar::fullscreen::set_fullscreen_hidden(should_hide);
+        crate::win32::set_ui_window_visible(self.ui_hwnd_raw, !should_hide);
+        log::info!(
+            "Fullscreen yield state -> {}",
+            if should_hide { "hidden" } else { "visible" }
+        );
+        !should_hide
     }
 
     fn refresh_system_status(&mut self) -> bool {

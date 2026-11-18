@@ -78,7 +78,7 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
     }
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     unsafe {
         DwmGetWindowAttribute(
@@ -92,7 +92,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
-fn window_text_and_class(hwnd: HWND) -> (String, String) {
+pub(crate) fn window_text_and_class(hwnd: HWND) -> (String, String) {
     unsafe {
         let mut class_buf = [0u16; 96];
         let clen = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
@@ -188,6 +188,9 @@ pub fn quick_settings_shown() -> bool {
 /// Called frequently on the background guard thread so keyboard `Win` / `Win+A` openings
 /// also start cleanly at `bar_top` without scanning all desktop windows every tick.
 pub fn fast_lift_cached_flyouts(max_bottom: i32) {
+    if crate::taskbar::fullscreen::is_fullscreen_hidden() {
+        return;
+    }
     for (cache, exe) in [
         (&CACHED_START_HWND, "startmenuexperiencehost.exe"),
         (&CACHED_QUICK_SETTINGS_HWND, "shellhost.exe"),
@@ -258,6 +261,9 @@ fn adjust_flyout_rect(hwnd: HWND, exe: &str, title: &str, rc: RECT, max_bottom: 
 /// so both button clicks and physical `Win` / `Win+A` hotkeys emerge cleanly from `bar_top`.
 /// Notification Center (`Win+N`) is deferred to a dedicated step (full-height sidebar).
 pub fn lift_start_menu_if_needed(max_bottom: i32) {
+    if crate::taskbar::fullscreen::is_fullscreen_hidden() {
+        return;
+    }
     for (hwnd, exe, class_name, title, rc, shown) in find_shell_flyout_windows() {
         if exe == "startmenuexperiencehost.exe" && class_name == "Windows.UI.Core.CoreWindow" {
             CACHED_START_HWND.store(hwnd.0 as isize, Ordering::Release);

@@ -21,10 +21,11 @@ use windows::Win32::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowThreadProcessId, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-            WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            GetWindowThreadProcessId, HWND_TOPMOST, MA_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowDisplayAffinity,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
+            WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST,
         },
     },
 };
@@ -258,3 +259,32 @@ pub fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys
         let _ = SetWindowSubclass(hwnd, Some(ui_subclass_proc), 3001, 0);
     }
 }
+
+/// Shows or hides the GPUI UI window without activating it, re-asserting `HWND_TOPMOST`
+/// when returning from a fullscreen yield.
+#[cfg(target_os = "windows")]
+pub fn set_ui_window_visible(hwnd_raw: isize, visible: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        if visible {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_ui_window_visible(_hwnd_raw: isize, _visible: bool) {}

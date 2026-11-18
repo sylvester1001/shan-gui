@@ -11,7 +11,8 @@ use windows::Win32::{
     System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
     UI::WindowsAndMessaging::{
         DispatchMessageW, GW_HWNDNEXT, GetWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, TranslateMessage, WM_QUIT,
+        SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+        TranslateMessage, WM_QUIT,
     },
 };
 
@@ -126,6 +127,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
     let mut last_z_check = Instant::now();
     let mut rendered_initial = false;
+    let mut was_paused = false;
 
     loop {
         let mut msg = MSG::default();
@@ -141,6 +143,36 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         if !unsafe { IsWindow(Some(ui_hwnd)) }.as_bool() {
             break;
+        }
+
+        let paused = crate::taskbar::fullscreen::is_fullscreen_hidden();
+        if paused && !was_paused {
+            was_paused = true;
+            unsafe {
+                let _ = ShowWindow(glass_hwnd, SW_HIDE);
+            }
+            capture.pause();
+            log::info!("Paused glass capture & hid glass window for fullscreen");
+        } else if !paused && was_paused {
+            was_paused = false;
+            rendered_initial = false;
+            unsafe {
+                let _ = ShowWindow(glass_hwnd, SW_SHOWNA);
+                let _ = SetWindowPos(
+                    glass_hwnd,
+                    Some(ui_hwnd),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            log::info!("Resumed glass capture & restored glass window after fullscreen");
+        }
+        if paused {
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
         }
 
         // Re-assert Z-order once per second: glass_hwnd must remain beneath ui_hwnd

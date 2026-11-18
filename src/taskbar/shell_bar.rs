@@ -179,7 +179,9 @@ fn spawn_takeover_guard_thread() {
 }
 
 fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
-    if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
+    if !TAKEOVER_ACTIVE.load(Ordering::Acquire)
+        || crate::taskbar::fullscreen::is_fullscreen_hidden()
+    {
         return;
     }
 
@@ -225,6 +227,7 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
 }
 
 pub fn restore_native_taskbar() {
+    crate::taskbar::fullscreen::set_fullscreen_hidden(false);
     if TAKEOVER_ACTIVE
         .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

@@ -127,6 +127,14 @@ impl DesktopCapture {
         self.tex_format
     }
 
+    /// Releases the active `IDXGIOutputDuplication` handle while hidden for fullscreen so
+    /// games and fullscreen video players face zero DWM/DXGI duplication contention.
+    pub fn pause(&mut self) {
+        self.duplication = None;
+        self.has_frame = false;
+        self.last_reinit_attempt = None;
+    }
+
     /// Waits up to `timeout_ms` for the next DWM frame update and copies the backdrop region on change.
     pub fn update(&mut self, timeout_ms: u32) -> CaptureUpdate {
         if self.duplication.is_none() {

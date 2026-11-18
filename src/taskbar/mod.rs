@@ -1,4 +1,5 @@
 pub mod flyout;
+pub mod fullscreen;
 pub mod pinned;
 pub mod plugin;
 pub mod shell_bar;
