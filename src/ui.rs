@@ -1,12 +1,15 @@
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Timer, Window, div, img, px, rgba,
+    ParentElement, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Timer, Window, div, img, px, rgba,
 };
 
 use crate::{
+    config::{BarConfigWatcher, ResolvedAlignment, ResolvedCombineMode},
     layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::{
         fullscreen::FullscreenDetector,
@@ -18,8 +21,9 @@ use crate::{
             toggle_quick_settings,
         },
         win_list::{
-            IconCache, TaskWindowItem, activate_or_toggle_minimize, enumerate_taskbar_windows,
-            request_window_context_menu,
+            IconCache, TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize,
+            enumerate_taskbar_windows, group_windows_by_app, request_bar_settings_menu,
+            request_group_window_picker, request_window_context_menu, take_bar_config_dirty,
         },
     },
 };
@@ -27,6 +31,8 @@ use crate::{
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
+    bar_logical_w: f32,
+    config_watcher: BarConfigWatcher,
     pinned: Vec<PinnedItem>,
     windows: Vec<TaskWindowItem>,
     icon_cache: IconCache,
@@ -95,9 +101,13 @@ impl IslandUiView {
                         if view.fullscreen_hidden {
                             return;
                         }
+                        let mut cfg_changed = view.config_watcher.poll();
+                        if take_bar_config_dirty() {
+                            cfg_changed |= view.config_watcher.reload_from_disk();
+                        }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
-                        if fs_resumed || sys_changed || win_changed {
+                        if fs_resumed || cfg_changed || sys_changed || win_changed {
                             cx.notify();
                         }
                     })
@@ -112,6 +122,8 @@ impl IslandUiView {
         Self {
             ui_hwnd_raw,
             target_workarea: geom.target_workarea,
+            bar_logical_w: f32::from(geom.bar_logical.size.width),
+            config_watcher: BarConfigWatcher::new("bar_config.toml"),
             pinned: default_pinned_items(),
             windows: Vec::new(),
             icon_cache: IconCache::default(),
@@ -120,6 +132,24 @@ impl IslandUiView {
             last_snapshot: Vec::new(),
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
+        }
+    }
+
+    fn effective_compact_icons(&self) -> bool {
+        let cfg = self.config_watcher.config();
+        let sys = self.config_watcher.sys_settings();
+        match cfg.resolve_combine_mode(sys) {
+            ResolvedCombineMode::Always => true,
+            ResolvedCombineMode::Never => false,
+            ResolvedCombineMode::WhenFull => {
+                let win_count = self.windows.len();
+                if win_count == 0 {
+                    false
+                } else {
+                    let avail_mid_w = (self.bar_logical_w - 28.0 - 260.0 - 380.0).max(180.0);
+                    (avail_mid_w / win_count as f32) < 112.0
+                }
+            }
         }
     }
 
@@ -205,6 +235,7 @@ impl IslandUiView {
     fn render_pinned_button(
         &self,
         item: &PinnedItem,
+        compact_icons: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let hover_bg: Hsla = rgba(0xffffff1f).into();
@@ -230,9 +261,8 @@ impl IslandUiView {
                 .into_any_element(),
         };
 
-        div()
+        let base = div()
             .id(item.id)
-            .px(px(10.0))
             .h(px(38.0))
             .rounded(px(12.0))
             .hover(move |s| s.bg(hover_bg))
@@ -241,18 +271,79 @@ impl IslandUiView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
             .flex_shrink_0()
-            .child(icon_el)
-            .child(self.shadow_label(label, 0xffffffff))
             .on_click(cx.listener(move |_, _, _, _| {
                 execute_pinned_action(&action);
-            }))
+            }));
+
+        if compact_icons {
+            base.w(px(38.0)).justify_center().child(icon_el)
+        } else {
+            base.px(px(10.0))
+                .gap(px(6.0))
+                .child(icon_el)
+                .child(self.shadow_label(label, 0xffffffff))
+        }
+    }
+
+    fn render_app_icon(
+        &self,
+        icon: &Option<Arc<RenderImage>>,
+        fallback_title: &str,
+        size_px: f32,
+    ) -> AnyElement {
+        if let Some(render_img) = icon {
+            img(render_img.clone())
+                .w(px(size_px))
+                .h(px(size_px))
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            let initial = fallback_title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            div()
+                .w(px(size_px))
+                .h(px(size_px))
+                .rounded(px(4.0))
+                .bg(rgba(0xffffff28))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgba(0xffffffff))
+                .child(initial)
+                .into_any_element()
+        }
+    }
+
+    fn render_window_indicator(&self, is_active: bool) -> AnyElement {
+        let indicator_w = if is_active { px(16.0) } else { px(6.0) };
+        let indicator_color = if is_active { 0x60a5faff } else { 0xffffff70 };
+        div()
+            .absolute()
+            .bottom(px(2.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(indicator_w)
+                    .h(px(2.5))
+                    .rounded(px(2.0))
+                    .bg(rgba(indicator_color)),
+            )
+            .into_any_element()
     }
 
     fn render_window_button(
         &self,
         item: &TaskWindowItem,
+        centered: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let hover_bg: Hsla = rgba(0xffffff1f).into();
@@ -272,43 +363,23 @@ impl IslandUiView {
             0xffffffe6
         };
 
-        let icon_el: AnyElement = if let Some(render_img) = &item.icon {
-            img(render_img.clone())
-                .w(px(18.0))
-                .h(px(18.0))
-                .flex_shrink_0()
-                .into_any_element()
-        } else {
-            let initial = item
-                .title
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_string());
+        let icon_el = self.render_app_icon(&item.icon, &item.title, 18.0);
+        let sized = if centered {
             div()
-                .w(px(18.0))
-                .h(px(18.0))
-                .rounded(px(4.0))
-                .bg(rgba(0xffffff28))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(rgba(0xffffffff))
-                .child(initial)
-                .into_any_element()
+                .id(("win-item", hwnd_raw as usize))
+                .w(px(164.0))
+                .min_w(px(88.0))
+                .flex_shrink()
+        } else {
+            div()
+                .id(("win-item", hwnd_raw as usize))
+                .min_w(px(96.0))
+                .max_w(px(200.0))
+                .flex_1()
         };
 
-        let indicator_w = if is_active { px(16.0) } else { px(6.0) };
-        let indicator_color = if is_active { 0x60a5faff } else { 0xffffff70 };
-
-        div()
-            .id(("win-item", hwnd_raw as usize))
+        sized
             .relative()
-            .min_w(px(96.0))
-            .max_w(px(200.0))
-            .flex_1()
             .h(px(38.0))
             .px(px(10.0))
             .rounded(px(12.0))
@@ -329,22 +400,7 @@ impl IslandUiView {
                     .overflow_hidden()
                     .child(self.shadow_label(SharedString::from(item.title.clone()), text_color)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(2.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(indicator_w)
-                            .h(px(2.5))
-                            .rounded(px(2.0))
-                            .bg(rgba(indicator_color)),
-                    ),
-            )
+            .child(self.render_window_indicator(is_active))
             .on_click(cx.listener(move |view, _, _, cx| {
                 activate_or_toggle_minimize(hwnd_raw);
                 if view.refresh_windows() {
@@ -353,10 +409,94 @@ impl IslandUiView {
             }))
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(move |view, _, _, _| {
+                cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
                     request_window_context_menu(view.ui_hwnd_raw, hwnd_raw);
                 }),
             )
+    }
+
+    fn render_group_button(
+        &self,
+        group: &TaskAppGroup,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover_bg: Hsla = rgba(0xffffff24).into();
+        let pressed_bg: Hsla = rgba(0xffffff36).into();
+        let active_bg: Hsla = rgba(0xffffff2c).into();
+        let idle_bg: Hsla = rgba(0xffffff0f).into();
+
+        let primary_hwnd = group.windows[0].hwnd_raw;
+        let is_multi = group.windows.len() > 1;
+        let win_count = group.windows.len();
+        let is_active = group.is_active;
+        let entries_left: Vec<(isize, String, bool)> = group
+            .windows
+            .iter()
+            .map(|w| (w.hwnd_raw, w.title.clone(), w.is_active))
+            .collect();
+        let entries_right = entries_left.clone();
+
+        let icon_el = self.render_app_icon(&group.icon, &group.label, 20.0);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        group.app_key.hash(&mut hasher);
+        let group_elem_id = hasher.finish() as usize;
+
+        let mut btn = div()
+            .id(("app-group", group_elem_id))
+            .relative()
+            .w(px(40.0))
+            .h(px(38.0))
+            .rounded(px(12.0))
+            .bg(if is_active { active_bg } else { idle_bg })
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(icon_el)
+            .child(self.render_window_indicator(is_active))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if entries_left.len() <= 1 {
+                    activate_or_toggle_minimize(primary_hwnd);
+                    if view.refresh_windows() {
+                        cx.notify();
+                    }
+                } else {
+                    request_group_window_picker(entries_left.clone());
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    if entries_right.len() <= 1 {
+                        request_window_context_menu(view.ui_hwnd_raw, primary_hwnd);
+                    } else {
+                        request_group_window_picker(entries_right.clone());
+                    }
+                }),
+            );
+
+        if is_multi {
+            btn = btn.border_1().border_color(rgba(0xffffff28)).child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(3.0))
+                    .px(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(0xffffff38))
+                    .text_color(rgba(0xffffffff))
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{win_count}")),
+            );
+        }
+
+        btn
     }
 
     fn render_utility_button(
@@ -484,17 +624,109 @@ impl IslandUiView {
 
 impl Render for IslandUiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let alignment = self
+            .config_watcher
+            .config()
+            .resolve_alignment(self.config_watcher.sys_settings());
+        let compact_icons = self.effective_compact_icons();
+        let centered = alignment == ResolvedAlignment::Center;
+
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
         let mut pinned_els = Vec::with_capacity(self.pinned.len());
         for item in &self.pinned {
-            pinned_els.push(self.render_pinned_button(item, cx));
-        }
-        let mut window_els = Vec::with_capacity(self.windows.len());
-        for item in &self.windows {
-            window_els.push(self.render_window_button(item, cx));
+            pinned_els.push(self.render_pinned_button(item, compact_icons, cx));
         }
 
-        div()
+        let task_els: Vec<AnyElement> = if compact_icons {
+            let groups = group_windows_by_app(&self.windows);
+            groups
+                .iter()
+                .map(|g| self.render_group_button(g, cx).into_any_element())
+                .collect()
+        } else {
+            self.windows
+                .iter()
+                .map(|w| self.render_window_button(w, centered, cx).into_any_element())
+                .collect()
+        };
+
+        let pinned_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .children(pinned_els);
+
+        let divider = div()
+            .w(px(1.0))
+            .h(px(22.0))
+            .bg(rgba(0xffffff2c))
+            .flex_shrink_0();
+
+        let task_gap = if compact_icons { px(4.0) } else { px(6.0) };
+        let task_zone = div()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(task_gap)
+            .overflow_hidden()
+            .children(task_els);
+
+        let right_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .children(right_plugins)
+            .child(self.render_utility_button(
+                "btn-tray-overflow",
+                "⌃",
+                |view, _, _| {
+                    crate::taskbar::tray_probe::invoke_tray_overflow(
+                        view.target_workarea.map(|w| w.bottom),
+                    );
+                },
+                cx,
+            ))
+            .child(self.render_utility_button(
+                "btn-ime",
+                self.sys_status.ime_label,
+                |_, _, _| {
+                    toggle_ime();
+                },
+                cx,
+            ))
+            .child(self.render_quick_settings_button(cx))
+            .child(self.render_clock_button(cx))
+            .child(self.render_utility_button(
+                "btn-native-toggle",
+                if self.sys_status.takeover_active {
+                    "原生"
+                } else {
+                    "接管"
+                },
+                |view, _, cx| {
+                    crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
+                    if view.refresh_system_status() {
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(self.render_utility_button(
+                "btn-quit",
+                "✕",
+                |_, _, cx| {
+                    crate::taskbar::shell_bar::restore_native_taskbar();
+                    cx.quit();
+                },
+                cx,
+            ));
+
+        let mut root = div()
             .id("island-ui-root")
             .size_full()
             .bg(gpui::transparent_black())
@@ -504,89 +736,42 @@ impl Render for IslandUiView {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            // Left fixed zone: Start, Search, Files
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
-                    .children(pinned_els),
-            )
-            // Subtle vertical divider
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(22.0))
-                    .bg(rgba(0xffffff2c))
-                    .flex_shrink_0(),
-            )
-            // Middle task list: open top-level windows (icon + title)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .children(window_els),
-            )
-            // Right system / plugin slot zone
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
-                    .children(right_plugins)
-                    .child(self.render_utility_button(
-                        "btn-tray-overflow",
-                        "⌃",
-                        |view, _, _| {
-                            crate::taskbar::tray_probe::invoke_tray_overflow(
-                                view.target_workarea.map(|w| w.bottom),
-                            );
-                        },
-                        cx,
-                    ))
-                    .child(self.render_utility_button(
-                        "btn-ime",
-                        self.sys_status.ime_label,
-                        |_, _, _| {
-                            toggle_ime();
-                        },
-                        cx,
-                    ))
-                    .child(self.render_quick_settings_button(cx))
-                    .child(self.render_clock_button(cx))
-                    .child(self.render_utility_button(
-                        "btn-native-toggle",
-                        if self.sys_status.takeover_active {
-                            "原生"
-                        } else {
-                            "接管"
-                        },
-                        |view, _, cx| {
-                            crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
-                            if view.refresh_system_status() {
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.render_utility_button(
-                        "btn-quit",
-                        "✕",
-                        |_, _, cx| {
-                            crate::taskbar::shell_bar::restore_native_taskbar();
-                            cx.quit();
-                        },
-                        cx,
-                    )),
-            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|view, _, _, _| {
+                    request_bar_settings_menu(
+                        view.config_watcher.config_path(),
+                        view.config_watcher.config().clone(),
+                        view.config_watcher.sys_settings(),
+                    );
+                }),
+            );
+
+        if centered {
+            let cluster = div()
+                .min_w_0()
+                .flex_shrink()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(pinned_zone)
+                .child(divider)
+                .child(task_zone.flex_shrink());
+
+            root = root
+                .child(div().flex_1().min_w_0())
+                .child(cluster)
+                .child(div().flex_1().min_w_0())
+                .child(right_zone);
+        } else {
+            root = root
+                .child(pinned_zone)
+                .child(divider)
+                .child(task_zone.flex_1())
+                .child(right_zone);
+        }
+
+        root
     }
 }

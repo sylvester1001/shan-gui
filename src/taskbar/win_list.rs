@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
@@ -32,22 +33,33 @@ use windows::{
                 DestroyIcon, DestroyMenu, DestroyWindow, EnumChildWindows, EnumWindows, GCLP_HICON,
                 GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW, GetCursorPos,
                 GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
-                GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG,
-                ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-                LWA_ALPHA, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SC_CLOSE,
-                SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-                SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes,
-                ShowWindowAsync, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                TrackPopupMenu, WM_GETICON, WM_NULL, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, HMENU,
+                ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible,
+                IsZoomed, LWA_ALPHA, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+                MF_STRING, MF_UNCHECKED, PostMessageW, SC_CLOSE, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE,
+                SW_RESTORE, SW_SHOWNA, SendMessageTimeoutW, SetForegroundWindow,
+                SetLayeredWindowAttributes, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_NONOTIFY,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_GETICON, WM_NULL, WM_SYSCOMMAND,
+                WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_POPUP,
             },
         },
     },
     core::{BOOL, PCWSTR, PWSTR, w},
 };
 
+use crate::config::{
+    BarConfig, CombineMode, ResolvedAlignment, ResolvedCombineMode, SystemTaskbarSettings,
+    TaskbarAlignment,
+};
+
 static LAST_EXTERNAL_FG: AtomicIsize = AtomicIsize::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static BAR_CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn take_bar_config_dirty() -> bool {
+    BAR_CONFIG_DIRTY.swap(false, Ordering::AcqRel)
+}
 
 pub fn record_external_foreground(hwnd_raw: isize) {
     if hwnd_raw == 0 {
@@ -63,52 +75,127 @@ pub fn record_external_foreground(hwnd_raw: isize) {
 #[derive(Clone)]
 pub struct TaskWindowItem {
     pub hwnd_raw: isize,
+    pub app_key: String,
     pub title: String,
     pub is_active: bool,
     pub is_minimized: bool,
     pub icon: Option<Arc<RenderImage>>,
 }
 
+#[derive(Clone)]
+pub struct TaskAppGroup {
+    pub app_key: String,
+    pub label: String,
+    pub is_active: bool,
+    pub any_minimized: bool,
+    pub all_minimized: bool,
+    pub icon: Option<Arc<RenderImage>>,
+    pub windows: Vec<TaskWindowItem>,
+}
+
+/// Group taskbar windows by `app_key` while preserving first-seen taskbar order.
+pub fn group_windows_by_app(items: &[TaskWindowItem]) -> Vec<TaskAppGroup> {
+    let mut groups: Vec<TaskAppGroup> = Vec::with_capacity(items.len());
+    let mut index_by_key: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+
+    for item in items {
+        if let Some(&idx) = index_by_key.get(item.app_key.as_str()) {
+            let group = &mut groups[idx];
+            if item.is_active {
+                group.is_active = true;
+                group.label = item.title.clone();
+                if item.icon.is_some() {
+                    group.icon = item.icon.clone();
+                }
+            } else if group.icon.is_none() && item.icon.is_some() {
+                group.icon = item.icon.clone();
+            }
+            group.any_minimized |= item.is_minimized;
+            group.all_minimized &= item.is_minimized;
+            group.windows.push(item.clone());
+        } else {
+            let idx = groups.len();
+            index_by_key.insert(item.app_key.as_str(), idx);
+            groups.push(TaskAppGroup {
+                app_key: item.app_key.clone(),
+                label: item.title.clone(),
+                is_active: item.is_active,
+                any_minimized: item.is_minimized,
+                all_minimized: item.is_minimized,
+                icon: item.icon.clone(),
+                windows: vec![item.clone()],
+            });
+        }
+    }
+
+    groups
+}
+
 #[derive(Default)]
 pub struct IconCache {
     by_hicon: HashMap<(isize, usize), Arc<RenderImage>>,
     by_exe: HashMap<String, Arc<RenderImage>>,
+    exe_by_hwnd: HashMap<isize, String>,
 }
 
 impl IconCache {
-    pub fn resolve_for_window(
+    fn resolve_exe_path(
         &mut self,
         hwnd: HWND,
         class_name: &str,
         live_hwnds: &HashSet<isize>,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<String> {
+        let hwnd_raw = hwnd.0 as isize;
+        if let Some(cached) = self.exe_by_hwnd.get(&hwnd_raw) {
+            return Some(cached.clone());
+        }
+        let pid = resolve_effective_pid(hwnd, class_name);
+        if let Some(exe_path) = query_process_exe_path(pid) {
+            self.exe_by_hwnd.retain(|h, _| live_hwnds.contains(h));
+            self.exe_by_hwnd.insert(hwnd_raw, exe_path.clone());
+            return Some(exe_path);
+        }
+        None
+    }
+
+    pub fn resolve_app_key_and_icon(
+        &mut self,
+        hwnd: HWND,
+        class_name: &str,
+        live_hwnds: &HashSet<isize>,
+    ) -> (String, Option<Arc<RenderImage>>) {
+        let exe_path = self.resolve_exe_path(hwnd, class_name, live_hwnds);
+        let app_key = exe_path
+            .as_deref()
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| format!("class:{}", class_name.to_lowercase()));
+
         if let Some(hicon) = query_window_hicon(hwnd) {
             let key = (hwnd.0 as isize, hicon.0 as usize);
             if let Some(cached) = self.by_hicon.get(&key) {
-                return Some(cached.clone());
+                return (app_key, Some(cached.clone()));
             }
             if let Some(img) = hicon_to_render_image(hicon) {
                 self.by_hicon.retain(|(h, _), _| live_hwnds.contains(h));
                 self.by_hicon.insert(key, img.clone());
-                return Some(img);
+                return (app_key, Some(img));
             }
         }
 
-        let pid = resolve_effective_pid(hwnd, class_name);
-        if let Some(exe_path) = query_process_exe_path(pid) {
+        if let Some(exe_path) = exe_path {
             if let Some(cached) = self.by_exe.get(&exe_path) {
-                return Some(cached.clone());
+                return (app_key, Some(cached.clone()));
             }
             if let Some(img) = extract_file_icon(&exe_path) {
                 if self.by_exe.len() > 64 {
                     self.by_exe.clear();
                 }
                 self.by_exe.insert(exe_path, img.clone());
-                return Some(img);
+                return (app_key, Some(img));
             }
         }
 
-        None
+        (app_key, None)
     }
 }
 
@@ -197,9 +284,10 @@ pub fn enumerate_taskbar_windows(
             let hwnd_raw = hwnd.0 as isize;
             let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
             let is_active = hwnd_raw == active_hwnd_raw && !is_minimized;
-            let icon = cache.resolve_for_window(hwnd, &class_name, &live_set);
+            let (app_key, icon) = cache.resolve_app_key_and_icon(hwnd, &class_name, &live_set);
             TaskWindowItem {
                 hwnd_raw,
+                app_key,
                 title,
                 is_active,
                 is_minimized,
@@ -241,10 +329,32 @@ impl Drop for MenuOpenGuard {
     }
 }
 
-pub fn request_window_context_menu(_owner_ui_hwnd_raw: isize, target_hwnd_raw: isize) {
-    if target_hwnd_raw == 0 {
-        return;
+fn encode_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn append_menu_text(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
+    let wide = encode_wide(text);
+    unsafe {
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
     }
+}
+
+fn truncate_menu_label(label: &str, max_chars: usize) -> String {
+    let mut chars = label.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn spawn_isolated_popup_menu<B, H>(thread_name: &str, build_menu: B, on_command: H)
+where
+    B: FnOnce(HMENU) -> bool + Send + 'static,
+    H: FnOnce(usize) + Send + 'static,
+{
     if MENU_OPEN
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -258,101 +368,318 @@ pub fn request_window_context_menu(_owner_ui_hwnd_raw: isize, target_hwnd_raw: i
         let _ = GetCursorPos(&mut pt);
     }
 
-    std::thread::Builder::new()
-        .name("taskbar-ctx-menu".into())
+    if std::thread::Builder::new()
+        .name(thread_name.into())
         .spawn(move || {
             let _guard = MenuOpenGuard;
-            show_window_context_menu_isolated(target_hwnd_raw, pt);
+            unsafe {
+                let Ok(h_inst) = GetModuleHandleW(None) else {
+                    return;
+                };
+                let Ok(helper) = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                    w!("Static"),
+                    w!(""),
+                    WS_POPUP,
+                    pt.x,
+                    pt.y,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(h_inst.into()),
+                    None,
+                ) else {
+                    return;
+                };
+                let _ = SetLayeredWindowAttributes(helper, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindowAsync(helper, SW_SHOWNA);
+                let _ = SetForegroundWindow(helper);
+
+                let Ok(menu) = CreatePopupMenu() else {
+                    let _ = DestroyWindow(helper);
+                    return;
+                };
+
+                if !build_menu(menu) {
+                    let _ = DestroyMenu(menu);
+                    let _ = DestroyWindow(helper);
+                    return;
+                }
+
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+                    pt.x,
+                    pt.y,
+                    None,
+                    helper,
+                    None,
+                );
+                let _ = PostMessageW(Some(helper), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = DestroyMenu(menu);
+                let _ = DestroyWindow(helper);
+
+                if cmd.0 != 0 {
+                    on_command(cmd.0 as usize);
+                }
+            }
         })
-        .ok();
+        .is_err()
+    {
+        MENU_OPEN.store(false, Ordering::Release);
+    }
 }
 
-fn show_window_context_menu_isolated(target_hwnd_raw: isize, pt: POINT) {
-    let target = HWND(target_hwnd_raw as *mut _);
+pub fn activate_window_foreground(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
-        if !IsWindow(Some(target)).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
-
-        let Ok(h_inst) = GetModuleHandleW(None) else {
-            return;
-        };
-        let Ok(helper) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            w!("Static"),
-            w!(""),
-            WS_POPUP,
-            pt.x,
-            pt.y,
-            1,
-            1,
-            None,
-            None,
-            Some(h_inst.into()),
-            None,
-        ) else {
-            return;
-        };
-        let _ = SetLayeredWindowAttributes(helper, COLORREF(0), 0, LWA_ALPHA);
-        let _ = ShowWindowAsync(helper, SW_SHOWNA);
-        let _ = SetForegroundWindow(helper);
-
-        let Ok(menu) = CreatePopupMenu() else {
-            let _ = DestroyWindow(helper);
-            return;
-        };
-
-        let is_min = IsIconic(target).as_bool();
-        let is_max = IsZoomed(target).as_bool();
-
-        const CMD_RESTORE_OR_MAX: usize = 1;
-        const CMD_MINIMIZE: usize = 2;
-        const CMD_CLOSE: usize = 3;
-
-        if is_min || is_max {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE_OR_MAX, w!("还原 (Restore)"));
-        } else {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE_OR_MAX, w!("最大化 (Maximize)"));
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
+        let _ = SetForegroundWindow(hwnd);
+        LAST_EXTERNAL_FG.store(hwnd_raw, Ordering::Relaxed);
+    }
+}
 
-        let min_flags = if is_min { MF_STRING | MF_GRAYED } else { MF_STRING };
-        let _ = AppendMenuW(menu, min_flags, CMD_MINIMIZE, w!("最小化 (Minimize)"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE, w!("关闭窗口 (Close)"));
+pub fn request_window_context_menu(_owner_ui_hwnd_raw: isize, target_hwnd_raw: isize) {
+    if target_hwnd_raw == 0 {
+        return;
+    }
+    const CMD_RESTORE_OR_MAX: usize = 1;
+    const CMD_MINIMIZE: usize = 2;
+    const CMD_CLOSE: usize = 3;
 
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            None,
-            helper,
-            None,
-        );
-        let _ = PostMessageW(Some(helper), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        let _ = DestroyWindow(helper);
-
-        match cmd.0 as usize {
-            CMD_RESTORE_OR_MAX => {
-                if is_min || is_max {
-                    let _ = ShowWindowAsync(target, SW_RESTORE);
-                } else {
-                    let _ = ShowWindowAsync(target, SW_MAXIMIZE);
+    spawn_isolated_popup_menu(
+        "taskbar-ctx-menu",
+        move |menu| {
+            let target = HWND(target_hwnd_raw as *mut _);
+            unsafe {
+                if !IsWindow(Some(target)).as_bool() {
+                    return false;
                 }
-                let _ = SetForegroundWindow(target);
-                LAST_EXTERNAL_FG.store(target_hwnd_raw, Ordering::Relaxed);
+                let is_min = IsIconic(target).as_bool();
+                let is_max = IsZoomed(target).as_bool();
+                let restore_label = if is_min || is_max {
+                    "还原 (Restore)"
+                } else {
+                    "最大化 (Maximize)"
+                };
+                append_menu_text(menu, MF_STRING, CMD_RESTORE_OR_MAX, restore_label);
+                let min_flags = if is_min {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                };
+                append_menu_text(menu, min_flags, CMD_MINIMIZE, "最小化 (Minimize)");
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                append_menu_text(menu, MF_STRING, CMD_CLOSE, "关闭窗口 (Close)");
             }
-            CMD_MINIMIZE => {
-                let _ = ShowWindowAsync(target, SW_MINIMIZE);
+            true
+        },
+        move |cmd| {
+            let target = HWND(target_hwnd_raw as *mut _);
+            unsafe {
+                if !IsWindow(Some(target)).as_bool() {
+                    return;
+                }
+                match cmd {
+                    CMD_RESTORE_OR_MAX => {
+                        if IsIconic(target).as_bool() || IsZoomed(target).as_bool() {
+                            let _ = ShowWindowAsync(target, SW_RESTORE);
+                        } else {
+                            let _ = ShowWindowAsync(target, SW_MAXIMIZE);
+                        }
+                        let _ = SetForegroundWindow(target);
+                        LAST_EXTERNAL_FG.store(target_hwnd_raw, Ordering::Relaxed);
+                    }
+                    CMD_MINIMIZE => {
+                        let _ = ShowWindowAsync(target, SW_MINIMIZE);
+                        LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
+                    }
+                    CMD_CLOSE => {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_CLOSE as usize),
+                            LPARAM(0),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        },
+    );
+}
+
+/// Show a window switcher menu when clicking a grouped taskbar button with multiple windows.
+pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>) {
+    if entries.is_empty() {
+        return;
+    }
+    const CMD_WINDOW_BASE: usize = 100;
+    const CMD_MINIMIZE_ALL: usize = 2;
+    const CMD_CLOSE_ALL: usize = 3;
+
+    let cmd_entries = entries.clone();
+    spawn_isolated_popup_menu(
+        "taskbar-group-picker",
+        move |menu| {
+            for (idx, (_, title, is_active)) in entries.iter().enumerate() {
+                let flags = MF_STRING | if *is_active { MF_CHECKED } else { MF_UNCHECKED };
+                let label = truncate_menu_label(title, 52);
+                append_menu_text(menu, flags, CMD_WINDOW_BASE + idx, &label);
+            }
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+            append_menu_text(menu, MF_STRING, CMD_MINIMIZE_ALL, "全部最小化 (Minimize all)");
+            append_menu_text(menu, MF_STRING, CMD_CLOSE_ALL, "全部关闭 (Close all)");
+            true
+        },
+        move |cmd| match cmd {
+            CMD_MINIMIZE_ALL => {
+                unsafe {
+                    for (hwnd_raw, _, _) in &cmd_entries {
+                        let hwnd = HWND(*hwnd_raw as *mut _);
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                        }
+                    }
+                }
                 LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
             }
-            CMD_CLOSE => {
-                let _ = PostMessageW(Some(target), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+            CMD_CLOSE_ALL => unsafe {
+                for (hwnd_raw, _, _) in &cmd_entries {
+                    let hwnd = HWND(*hwnd_raw as *mut _);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_CLOSE as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            },
+            id if id >= CMD_WINDOW_BASE => {
+                if let Some((hwnd_raw, _, _)) = cmd_entries.get(id - CMD_WINDOW_BASE) {
+                    activate_window_foreground(*hwnd_raw);
+                }
             }
             _ => {}
-        }
-    }
+        },
+    );
+}
+
+/// Show quick taskbar alignment & combine mode menu on right-click of blank taskbar areas.
+pub fn request_bar_settings_menu(
+    config_path: PathBuf,
+    current: BarConfig,
+    sys: SystemTaskbarSettings,
+) {
+    const CMD_ALIGN_INHERIT: usize = 10;
+    const CMD_ALIGN_CENTER: usize = 11;
+    const CMD_ALIGN_LEFT: usize = 12;
+    const CMD_COMBINE_INHERIT: usize = 20;
+    const CMD_COMBINE_ALWAYS: usize = 21;
+    const CMD_COMBINE_WHEN_FULL: usize = 22;
+    const CMD_COMBINE_NEVER: usize = 23;
+
+    let sys_align_label = match sys.alignment {
+        ResolvedAlignment::Center => "居中",
+        ResolvedAlignment::Left => "靠左",
+    };
+    let sys_combine_label = match sys.combine_mode {
+        ResolvedCombineMode::Always => "始终",
+        ResolvedCombineMode::WhenFull => "已满时",
+        ResolvedCombineMode::Never => "从不",
+    };
+
+    let build_cfg = current.clone();
+    spawn_isolated_popup_menu(
+        "taskbar-bar-menu",
+        move |menu| {
+            let checked = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+            append_menu_text(menu, MF_STRING | MF_GRAYED, 0, "任务栏对齐 (Alignment)");
+            append_menu_text(
+                menu,
+                checked(build_cfg.alignment == TaskbarAlignment::Inherit),
+                CMD_ALIGN_INHERIT,
+                &format!("跟随系统 ({sys_align_label})"),
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.alignment == TaskbarAlignment::Center),
+                CMD_ALIGN_CENTER,
+                "居中 (Center)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.alignment == TaskbarAlignment::Left),
+                CMD_ALIGN_LEFT,
+                "靠左 (Left)",
+            );
+
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+
+            append_menu_text(menu, MF_STRING | MF_GRAYED, 0, "合并按钮并隐藏标签 (Combine)");
+            append_menu_text(
+                menu,
+                checked(build_cfg.combine_mode == CombineMode::Inherit),
+                CMD_COMBINE_INHERIT,
+                &format!("跟随系统 ({sys_combine_label})"),
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.combine_mode == CombineMode::Always),
+                CMD_COMBINE_ALWAYS,
+                "始终 (仅图标)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.combine_mode == CombineMode::WhenFull),
+                CMD_COMBINE_WHEN_FULL,
+                "任务栏已满时",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.combine_mode == CombineMode::Never),
+                CMD_COMBINE_NEVER,
+                "从不 (图标 + 标题)",
+            );
+            true
+        },
+        move |cmd| {
+            let mut next = current.clone();
+            match cmd {
+                CMD_ALIGN_INHERIT => next.alignment = TaskbarAlignment::Inherit,
+                CMD_ALIGN_CENTER => next.alignment = TaskbarAlignment::Center,
+                CMD_ALIGN_LEFT => next.alignment = TaskbarAlignment::Left,
+                CMD_COMBINE_INHERIT => next.combine_mode = CombineMode::Inherit,
+                CMD_COMBINE_ALWAYS => next.combine_mode = CombineMode::Always,
+                CMD_COMBINE_WHEN_FULL => next.combine_mode = CombineMode::WhenFull,
+                CMD_COMBINE_NEVER => next.combine_mode = CombineMode::Never,
+                _ => return,
+            }
+            if next != current {
+                if let Err(err) = next.save(&config_path) {
+                    eprintln!("[bar-config] save failed: {err}");
+                } else {
+                    BAR_CONFIG_DIRTY.store(true, Ordering::Release);
+                }
+            }
+        },
+    );
 }
 
 fn is_own_process_window(hwnd: HWND) -> bool {
@@ -645,5 +972,42 @@ unsafe fn extract_icon_bgra(info: &ICONINFO) -> Option<(u32, u32, Vec<u8>)> {
         Some((w, h, bgra))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_win(hwnd: isize, app_key: &str, title: &str, active: bool, minimized: bool) -> TaskWindowItem {
+        TaskWindowItem {
+            hwnd_raw: hwnd,
+            app_key: app_key.to_string(),
+            title: title.to_string(),
+            is_active: active,
+            is_minimized: minimized,
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn groups_preserve_first_seen_order_and_track_state() {
+        let items = vec![
+            fake_win(1, "c:\\app\\code.exe", "repo-a", false, true),
+            fake_win(2, "c:\\app\\chrome.exe", "Docs", false, false),
+            fake_win(3, "c:\\app\\code.exe", "repo-b", true, false),
+        ];
+        let groups = group_windows_by_app(&items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].app_key, "c:\\app\\code.exe");
+        assert_eq!(groups[0].windows.len(), 2);
+        assert!(groups[0].is_active);
+        assert_eq!(groups[0].label, "repo-b");
+        assert!(groups[0].any_minimized);
+        assert!(!groups[0].all_minimized);
+
+        assert_eq!(groups[1].app_key, "c:\\app\\chrome.exe");
+        assert_eq!(groups[1].windows.len(), 1);
+        assert!(!groups[1].is_active);
     }
 }

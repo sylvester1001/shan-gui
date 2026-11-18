@@ -1,7 +1,7 @@
 mod blur;
 mod capture;
 mod d3d;
-mod params;
+pub mod params;
 mod window;
 
 use std::time::{Duration, Instant};
