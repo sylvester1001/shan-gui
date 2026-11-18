@@ -64,7 +64,9 @@ impl IslandUiView {
             cx.spawn(async move |this, cx| {
                 Timer::after(Duration::from_millis(1)).await;
                 crate::win32::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
+                crate::taskbar::fullscreen::register_ui_hwnd(ui_hwnd_raw);
                 crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
+                crate::taskbar::fullscreen::spawn_fullscreen_watcher();
                 if let Some(wa) = geom.target_workarea {
                     crate::taskbar::shell_bar::takeover_bottom_taskbar(wa);
                 }
@@ -79,13 +81,17 @@ impl IslandUiView {
             .detach();
         }
 
-        // Poll fullscreen yield, window list, and system status cleanly; notify only on change.
+        // Fallback poll for fullscreen yield + active polling for window list and system status.
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(150)).await;
                 let ok = this
                     .update(cx, |view, cx| {
-                        let fs_resumed = view.sync_fullscreen_state();
+                        let now_hidden = crate::taskbar::fullscreen::sync_with_detector(
+                            &view.fullscreen_detector,
+                        );
+                        let fs_resumed = view.fullscreen_hidden && !now_hidden;
+                        view.fullscreen_hidden = now_hidden;
                         if view.fullscreen_hidden {
                             return;
                         }
@@ -115,21 +121,6 @@ impl IslandUiView {
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
         }
-    }
-
-    fn sync_fullscreen_state(&mut self) -> bool {
-        let should_hide = self.fullscreen_detector.is_primary_fullscreen();
-        if should_hide == self.fullscreen_hidden {
-            return false;
-        }
-        self.fullscreen_hidden = should_hide;
-        crate::taskbar::fullscreen::set_fullscreen_hidden(should_hide);
-        crate::win32::set_ui_window_visible(self.ui_hwnd_raw, !should_hide);
-        log::info!(
-            "Fullscreen yield state -> {}",
-            if should_hide { "hidden" } else { "visible" }
-        );
-        !should_hide
     }
 
     fn refresh_system_status(&mut self) -> bool {

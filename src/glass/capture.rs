@@ -51,6 +51,7 @@ pub struct DesktopCapture {
     capture_phys: PhysRect,
     backdrop_sharp: ID3D11Texture2D,
     backdrop_srv: ID3D11ShaderResourceView,
+    clean_backdrop: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, DXGI_FORMAT)>,
     tex_format: DXGI_FORMAT,
     last_reinit_attempt: Option<Instant>,
     has_frame: bool,
@@ -105,6 +106,7 @@ impl DesktopCapture {
             capture_phys,
             backdrop_sharp,
             backdrop_srv,
+            clean_backdrop: None,
             tex_format,
             last_reinit_attempt: Some(Instant::now()),
             has_frame: false,
@@ -125,6 +127,44 @@ impl DesktopCapture {
 
     pub fn tex_format(&self) -> DXGI_FORMAT {
         self.tex_format
+    }
+
+    pub fn snapshot_clean_backdrop(&mut self) {
+        if !self.has_frame {
+            return;
+        }
+        let needs_alloc = self
+            .clean_backdrop
+            .as_ref()
+            .map(|(_, _, fmt)| *fmt != self.tex_format)
+            .unwrap_or(true);
+        if needs_alloc {
+            match create_backdrop_texture(
+                &self.device,
+                self.capture_phys.width() as u32,
+                self.capture_phys.height() as u32,
+                self.tex_format,
+            ) {
+                Ok((tex, srv)) => {
+                    self.clean_backdrop = Some((tex, srv, self.tex_format));
+                }
+                Err(err) => {
+                    log::warn!("Failed to allocate clean backdrop snapshot: {err:?}");
+                    return;
+                }
+            }
+        }
+        if let Some((dst_tex, _, _)) = &self.clean_backdrop {
+            unsafe {
+                self.context.CopyResource(dst_tex, &self.backdrop_sharp);
+            }
+        }
+    }
+
+    pub fn clean_backdrop(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)> {
+        self.clean_backdrop
+            .as_ref()
+            .map(|(tex, srv, fmt)| (tex, srv, *fmt))
     }
 
     /// Releases the active `IDXGIOutputDuplication` handle while hidden for fullscreen so
@@ -180,8 +220,9 @@ impl DesktopCapture {
         match res {
             Ok(()) => {
                 let _release = FrameReleaseGuard { dupl };
-                // Skip pointer-only updates once an initial desktop image has been captured.
-                if !self.has_frame || frame_info.LastPresentTime != 0 {
+                // Require a real desktop presentation (`LastPresentTime != 0`) so a pointer-only
+                // wake right after `DuplicateOutput` never copies an uninitialized black texture.
+                if frame_info.LastPresentTime != 0 {
                     if let Some(res_iface) = desktop_res {
                         match res_iface.cast::<ID3D11Texture2D>() {
                             Ok(src_tex) => {

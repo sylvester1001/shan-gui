@@ -6,12 +6,13 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM},
         System::SystemInformation::GetTickCount64,
         UI::WindowsAndMessaging::{
-            EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
-            GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA, SPI_GETWORKAREA, SPI_SETWORKAREA,
-            SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW,
-            SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            SystemParametersInfoW, WM_SETTINGCHANGE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+            EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes,
+            GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA,
+            SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETTINGCHANGE,
+            WS_EX_LAYERED, WS_EX_TRANSPARENT,
         },
     },
     core::{BOOL, w},
@@ -284,6 +285,17 @@ pub fn restore_native_taskbar() {
     }
 }
 
+/// Immediately re-asserts `Shell_TrayWnd` transparency when returning from fullscreen so
+/// Explorer cannot flash the native taskbar underneath our transparent bar.
+pub fn ensure_tray_hidden_on_resume() {
+    if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        hide_native_taskbar_windows();
+    }
+}
+
 /// Option A tray-probe experiment: keep `Shell_TrayWnd` logically visible (`SW_SHOWNA`) with
 /// `WS_EX_LAYERED` (alpha=0) + `WS_EX_TRANSPARENT` so clicks pass through while UIA keeps
 /// the Windows 11 XAML system tray tree alive.
@@ -300,7 +312,10 @@ unsafe fn hide_native_taskbar_windows() {
                 {
                     ORIG_TRAY_EXSTYLE.store(cur_ex, Ordering::Relaxed);
                 }
-                if (cur_ex & mask) != mask {
+                let mut alpha: u8 = 255;
+                let got_alpha =
+                    GetLayeredWindowAttributes(tray, None, Some(&mut alpha), None).is_ok();
+                if (cur_ex & mask) != mask || !got_alpha || alpha != 0 {
                     SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | mask);
                     let lwa = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
                     log::info!(

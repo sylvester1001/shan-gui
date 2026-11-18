@@ -4,30 +4,34 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(target_os = "windows")]
-use windows::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::{
-        Dwm::{
-            DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-            DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{
+                DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
+                DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DwmSetWindowAttribute,
+            },
+            Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
         },
-        Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
-    },
     System::{
         SystemInformation::GetTickCount64,
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
-    UI::{
-        Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{
-            GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowThreadProcessId, HWND_TOPMOST, MA_NOACTIVATE, SW_HIDE, SW_SHOWNA,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowDisplayAffinity,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
-            WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST,
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+                GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
+                MA_NOACTIVATE, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+                WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            },
         },
     },
+    core::BOOL,
 };
 
 use crate::layout::PhysRect;
@@ -171,6 +175,23 @@ unsafe extern "system" fn ui_subclass_proc(
                 let _ = DefSubclassProc(hwnd, WM_MOUSEMOVE, WPARAM(0), offscreen);
             }
         }
+        m if m == crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC => {
+            // Read live authoritative state instead of queued message params so rapid
+            // fullscreen / Alt+Tab transitions can never apply a stale Z-order.
+            let yield_to_fs = crate::taskbar::fullscreen::is_fullscreen_hidden();
+            let fg_raw = crate::taskbar::fullscreen::fullscreen_fg_raw();
+            apply_ui_fullscreen_zorder(hwnd, yield_to_fs, fg_raw);
+            let glass_raw = crate::taskbar::fullscreen::glass_hwnd_raw();
+            if glass_raw != 0 {
+                let glass_hwnd = HWND(glass_raw as *mut core::ffi::c_void);
+                unsafe {
+                    if IsWindow(Some(glass_hwnd)).as_bool() {
+                        let _ = PostMessageW(Some(glass_hwnd), m, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -260,17 +281,72 @@ pub fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys
     }
 }
 
-/// Shows or hides the GPUI UI window without activating it, re-asserting `HWND_TOPMOST`
-/// when returning from a fullscreen yield.
+/// Cloaks or uncloaks a window at the DWM compositor level without `SW_HIDE`/`SW_SHOW`
+/// or cross-thread `WndProc` re-entrancy (`RefCell` safe).
 #[cfg(target_os = "windows")]
-pub fn set_ui_window_visible(hwnd_raw: isize, visible: bool) {
+pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) {
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let val = BOOL::from(cloaked);
     unsafe {
-        if visible {
-            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &val as *const _ as *const _,
+                std::mem::size_of_val(&val) as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_window_cloaked(_hwnd_raw: isize, _cloaked: bool) {}
+
+/// Places `ui_hwnd` either behind the active fullscreen window or back on `HWND_TOPMOST`.
+#[cfg(target_os = "windows")]
+fn apply_ui_fullscreen_zorder(hwnd: HWND, yield_to_fullscreen: bool, fg_raw: isize) {
+    unsafe {
+        if yield_to_fullscreen {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if fg_raw != 0 {
+                let fg = HWND(fg_raw as *mut core::ffi::c_void);
+                if IsWindow(Some(fg)).as_bool() {
+                    let fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+                    if (fg_ex & WS_EX_TOPMOST.0) == 0 {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(fg),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        } else {
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -280,11 +356,7 @@ pub fn set_ui_window_visible(hwnd_raw: isize, visible: bool) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-        } else {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            crate::taskbar::shell_bar::ensure_tray_hidden_on_resume();
         }
     }
 }
-
-#[cfg(not(target_os = "windows"))]
-pub fn set_ui_window_visible(_hwnd_raw: isize, _visible: bool) {}
