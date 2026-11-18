@@ -176,11 +176,10 @@ unsafe extern "system" fn ui_subclass_proc(
             }
         }
         m if m == crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC => {
-            // Read live authoritative state instead of queued message params so rapid
+            // Read live authoritative phase instead of queued message params so rapid
             // fullscreen / Alt+Tab transitions can never apply a stale Z-order.
-            let yield_to_fs = crate::taskbar::fullscreen::is_fullscreen_hidden();
-            let fg_raw = crate::taskbar::fullscreen::fullscreen_fg_raw();
-            apply_ui_fullscreen_zorder(hwnd, yield_to_fs, fg_raw);
+            let phase = crate::taskbar::fullscreen::yield_phase();
+            apply_ui_fullscreen_zorder(hwnd, phase);
             let glass_raw = crate::taskbar::fullscreen::glass_hwnd_raw();
             if glass_raw != 0 {
                 let glass_hwnd = HWND(glass_raw as *mut core::ffi::c_void);
@@ -305,58 +304,49 @@ pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) {
 #[cfg(not(target_os = "windows"))]
 pub fn set_window_cloaked(_hwnd_raw: isize, _cloaked: bool) {}
 
-/// Places `ui_hwnd` either behind the active fullscreen window or back on `HWND_TOPMOST`.
 #[cfg(target_os = "windows")]
-fn apply_ui_fullscreen_zorder(hwnd: HWND, yield_to_fullscreen: bool, fg_raw: isize) {
+pub(crate) fn has_topmost_style(hwnd: HWND) -> bool {
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    (ex & WS_EX_TOPMOST.0) != 0
+}
+
+/// Moves `hwnd` immediately after `insert_after` in Z-order without activating or resizing.
+#[cfg(target_os = "windows")]
+pub(crate) fn set_window_zorder(hwnd: HWND, insert_after: HWND) {
     unsafe {
-        if yield_to_fullscreen {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            if fg_raw != 0 {
-                let fg = HWND(fg_raw as *mut core::ffi::c_void);
-                if IsWindow(Some(fg)).as_bool() {
-                    let fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
-                    if (fg_ex & WS_EX_TOPMOST.0) == 0 {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(fg),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Places `ui_hwnd` behind the active fullscreen window or back on `HWND_TOPMOST`.
+#[cfg(target_os = "windows")]
+fn apply_ui_fullscreen_zorder(hwnd: HWND, phase: crate::taskbar::fullscreen::YieldPhase) {
+    unsafe {
+        match phase {
+            crate::taskbar::fullscreen::YieldPhase::Yielded { fg_hwnd, .. } => {
+                set_window_zorder(hwnd, HWND_NOTOPMOST);
+                if fg_hwnd != 0 {
+                    let fg = HWND(fg_hwnd as *mut core::ffi::c_void);
+                    if IsWindow(Some(fg)).as_bool() && !has_topmost_style(fg) {
+                        set_window_zorder(hwnd, fg);
                     }
+                } else {
+                    set_window_zorder(hwnd, HWND_BOTTOM);
                 }
-            } else {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
             }
-        } else {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            crate::taskbar::shell_bar::ensure_tray_hidden_on_resume();
+            crate::taskbar::fullscreen::YieldPhase::Visible
+            | crate::taskbar::fullscreen::YieldPhase::PendingUncloak => {
+                set_window_zorder(hwnd, HWND_TOPMOST);
+                crate::taskbar::shell_bar::ensure_tray_hidden_on_resume();
+            }
         }
     }
 }

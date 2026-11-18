@@ -7,8 +7,8 @@
 //! cloaked (`DWMWA_CLOAK = 1`) only until `glass` renders + `DwmFlush`-latches a live frame.
 
 use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicIsize, Ordering},
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(target_os = "windows")]
@@ -37,47 +37,98 @@ use crate::layout::PhysRect;
 
 pub const WM_APP_FULLSCREEN_SYNC: u32 = WM_APP + 0x42;
 
-static SYNC_LOCK: Mutex<()> = Mutex::new(());
-static FULLSCREEN_HIDDEN: AtomicBool = AtomicBool::new(false);
-static IS_EXCLUSIVE_D3D: AtomicBool = AtomicBool::new(false);
-static DEFER_UNCLOAK: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN_FG_HWND: AtomicIsize = AtomicIsize::new(0);
-static KNOWN_FULLSCREEN_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-static UI_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
-static GLASS_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+/// Authoritative fullscreen yield phase for both bar windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldPhase {
+    /// Bar sits on `HWND_TOPMOST` above desktop windows.
+    Visible,
+    /// Primary monitor is covered by a fullscreen app; bar yields behind `fg_hwnd`.
+    Yielded {
+        fg_hwnd: isize,
+        exclusive_d3d: bool,
+    },
+    /// Bar is rising over a still-fullscreen background window (`Alt+Tab`); cloaked until
+    /// `glass` renders and DWM-latches a live frame.
+    PendingUncloak,
+}
+
+impl YieldPhase {
+    pub fn is_yielded(self) -> bool {
+        matches!(self, Self::Yielded { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenEval {
+    ActiveFullscreen { fg_raw: isize, exclusive_d3d: bool },
+    DesktopVisible,
+}
+
+#[derive(Default)]
+struct YieldState {
+    phase: Option<YieldPhase>,
+    ui_hwnd: isize,
+    glass_hwnd: isize,
+    known_fullscreen: Vec<isize>,
+}
+
+impl YieldState {
+    fn phase(&self) -> YieldPhase {
+        self.phase.unwrap_or(YieldPhase::Visible)
+    }
+
+    fn apply_eval(
+        &mut self,
+        eval: FullscreenEval,
+        bg_fullscreen: impl FnOnce(&mut Vec<isize>) -> bool,
+    ) -> Option<bool> {
+        let prev_yielded = self.phase().is_yielded();
+        match eval {
+            FullscreenEval::ActiveFullscreen {
+                fg_raw,
+                exclusive_d3d,
+            } => {
+                if fg_raw != 0 && !self.known_fullscreen.contains(&fg_raw) {
+                    if self.known_fullscreen.len() >= 8 {
+                        self.known_fullscreen.remove(0);
+                    }
+                    self.known_fullscreen.push(fg_raw);
+                }
+                self.phase = Some(YieldPhase::Yielded {
+                    fg_hwnd: fg_raw,
+                    exclusive_d3d,
+                });
+                (!prev_yielded).then_some(exclusive_d3d)
+            }
+            FullscreenEval::DesktopVisible => {
+                if !prev_yielded {
+                    return None;
+                }
+                let defer_cloak = bg_fullscreen(&mut self.known_fullscreen);
+                self.phase = Some(if defer_cloak {
+                    YieldPhase::PendingUncloak
+                } else {
+                    YieldPhase::Visible
+                });
+                Some(defer_cloak)
+            }
+        }
+    }
+}
+
+static COORDINATOR: OnceLock<Mutex<YieldState>> = OnceLock::new();
+static IS_YIELDED: AtomicBool = AtomicBool::new(false);
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
-pub fn is_fullscreen_hidden() -> bool {
-    FULLSCREEN_HIDDEN.load(Ordering::Acquire)
+fn coordinator() -> &'static Mutex<YieldState> {
+    COORDINATOR.get_or_init(|| Mutex::new(YieldState::default()))
 }
 
-pub fn is_exclusive_d3d() -> bool {
-    IS_EXCLUSIVE_D3D.load(Ordering::Acquire)
+fn lock_state() -> std::sync::MutexGuard<'static, YieldState> {
+    coordinator().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn take_defer_uncloak() -> bool {
-    DEFER_UNCLOAK.swap(false, Ordering::AcqRel)
-}
-
-pub fn fullscreen_fg_raw() -> isize {
-    FULLSCREEN_FG_HWND.load(Ordering::Acquire)
-}
-
-pub fn register_ui_hwnd(hwnd_raw: isize) {
-    UI_HWND_RAW.store(hwnd_raw, Ordering::Release);
-}
-
-pub fn register_glass_hwnd(hwnd_raw: isize) {
-    GLASS_HWND_RAW.store(hwnd_raw, Ordering::Release);
-}
-
-pub fn glass_hwnd_raw() -> isize {
-    GLASS_HWND_RAW.load(Ordering::Acquire)
-}
-
-pub fn set_bar_cloaked(cloaked: bool) {
-    let ui_raw = UI_HWND_RAW.load(Ordering::Acquire);
-    let glass_raw = GLASS_HWND_RAW.load(Ordering::Acquire);
+fn set_windows_cloaked(ui_raw: isize, glass_raw: isize, cloaked: bool) {
     if cloaked {
         crate::win32::set_window_cloaked(ui_raw, true);
         crate::win32::set_window_cloaked(glass_raw, true);
@@ -87,101 +138,101 @@ pub fn set_bar_cloaked(cloaked: bool) {
     }
 }
 
-pub fn set_fullscreen_hidden(hidden: bool) {
-    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !hidden {
-        FULLSCREEN_FG_HWND.store(0, Ordering::Release);
-        IS_EXCLUSIVE_D3D.store(false, Ordering::Release);
-        DEFER_UNCLOAK.store(false, Ordering::Release);
-        set_bar_cloaked(false);
-    }
-    FULLSCREEN_HIDDEN.store(hidden, Ordering::Release);
+pub fn is_fullscreen_hidden() -> bool {
+    IS_YIELDED.load(Ordering::Acquire)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FullscreenEval {
-    ActiveFullscreen { fg_raw: isize, exclusive_d3d: bool },
-    DesktopVisible,
+pub fn yield_phase() -> YieldPhase {
+    lock_state().phase()
+}
+
+pub fn register_ui_hwnd(hwnd_raw: isize) {
+    lock_state().ui_hwnd = hwnd_raw;
+}
+
+pub fn register_glass_hwnd(hwnd_raw: isize) {
+    lock_state().glass_hwnd = hwnd_raw;
+}
+
+pub fn glass_hwnd_raw() -> isize {
+    lock_state().glass_hwnd
+}
+
+pub fn finish_pending_uncloak() {
+    let (ui_raw, glass_raw) = {
+        let mut st = lock_state();
+        if matches!(st.phase(), YieldPhase::PendingUncloak) {
+            st.phase = Some(YieldPhase::Visible);
+        }
+        (st.ui_hwnd, st.glass_hwnd)
+    };
+    set_windows_cloaked(ui_raw, glass_raw, false);
+}
+
+pub fn set_fullscreen_hidden(hidden: bool) {
+    let mut st = lock_state();
+    if hidden {
+        st.phase = Some(YieldPhase::Yielded {
+            fg_hwnd: 0,
+            exclusive_d3d: false,
+        });
+        IS_YIELDED.store(true, Ordering::Release);
+    } else {
+        st.phase = Some(YieldPhase::Visible);
+        IS_YIELDED.store(false, Ordering::Release);
+        set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, false);
+    }
 }
 
 /// Evaluates primary-monitor fullscreen state and coordinates instant Z-order yield / cloak.
 pub fn sync_with_detector(detector: &FullscreenDetector) -> bool {
     let eval = detector.evaluate_primary_fullscreen();
-    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    match eval {
-        FullscreenEval::ActiveFullscreen {
-            fg_raw,
-            exclusive_d3d,
-        } => {
-            FULLSCREEN_FG_HWND.store(fg_raw, Ordering::Release);
-            IS_EXCLUSIVE_D3D.store(exclusive_d3d, Ordering::Release);
-            DEFER_UNCLOAK.store(false, Ordering::Release);
-            if fg_raw != 0 {
-                let mut list = KNOWN_FULLSCREEN_HWNDS.lock().unwrap_or_else(|e| e.into_inner());
-                if !list.contains(&fg_raw) {
-                    if list.len() >= 8 {
-                        list.remove(0);
-                    }
-                    list.push(fg_raw);
-                }
-            }
-            let prev = FULLSCREEN_HIDDEN.swap(true, Ordering::AcqRel);
-            if !prev {
-                if exclusive_d3d {
-                    set_bar_cloaked(true);
-                } else {
-                    set_bar_cloaked(false);
-                }
+    let (ui_raw, notify, now_yielded) = {
+        let mut st = lock_state();
+        let prev_yielded = st.phase().is_yielded();
+        let transition = st.apply_eval(eval, |known| {
+            detector.has_background_fullscreen_locked(known, 0)
+        });
+        let now_yielded = st.phase().is_yielded();
+        IS_YIELDED.store(now_yielded, Ordering::Release);
+
+        if let Some(cloak) = transition {
+            set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, cloak);
+            if !prev_yielded && now_yielded {
                 log::info!("Fullscreen yield state -> hidden");
-                notify_windows_sync();
+            } else if prev_yielded && !now_yielded {
+                log::info!("Fullscreen yield state -> visible (defer_uncloak={})", cloak);
             }
-            true
         }
-        FullscreenEval::DesktopVisible => {
-            FULLSCREEN_FG_HWND.store(0, Ordering::Release);
-            IS_EXCLUSIVE_D3D.store(false, Ordering::Release);
-            let prev = FULLSCREEN_HIDDEN.swap(false, Ordering::AcqRel);
-            if prev {
-                // Only cloak across the Z-order lift when another fullscreen window is still
-                // covering the bar area (`Alt+Tab` over fullscreen). When the fullscreen window
-                // itself shrank (`F11` exit), stay uncloaked so the bar appears at 0ms behind it.
-                let need_cloak = detector.has_background_fullscreen_excluding(0);
-                DEFER_UNCLOAK.store(need_cloak, Ordering::Release);
-                if need_cloak {
-                    set_bar_cloaked(true);
-                } else {
-                    set_bar_cloaked(false);
-                }
-                log::info!(
-                    "Fullscreen yield state -> visible (defer_uncloak={})",
-                    need_cloak
-                );
-                notify_windows_sync();
-            }
-            false
-        }
+        (st.ui_hwnd, transition.is_some(), now_yielded)
+    };
+
+    if notify {
+        post_sync_to_ui(ui_raw);
     }
+    now_yielded
 }
 
 /// Requests `ui_hwnd` (and chained `glass_hwnd`) to re-synchronize Z-order with current
 /// authoritative fullscreen state.
 pub fn request_zorder_sync() {
-    notify_windows_sync();
+    let ui_raw = lock_state().ui_hwnd;
+    post_sync_to_ui(ui_raw);
 }
 
 #[cfg(target_os = "windows")]
-fn notify_windows_sync() {
-    let ui_raw = UI_HWND_RAW.load(Ordering::Acquire);
+fn post_sync_to_ui(ui_raw: isize) {
     if ui_raw != 0 {
         let ui_hwnd = HWND(ui_raw as *mut core::ffi::c_void);
         if unsafe { IsWindow(Some(ui_hwnd)) }.as_bool() {
-            let _ = unsafe { PostMessageW(Some(ui_hwnd), WM_APP_FULLSCREEN_SYNC, WPARAM(0), LPARAM(0)) };
+            let _ =
+                unsafe { PostMessageW(Some(ui_hwnd), WM_APP_FULLSCREEN_SYNC, WPARAM(0), LPARAM(0)) };
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn notify_windows_sync() {}
+fn post_sync_to_ui(_ui_raw: isize) {}
 
 /// Starts the low-latency WinEventHook listener (`EVENT_SYSTEM_FOREGROUND` +
 /// `EVENT_OBJECT_LOCATIONCHANGE`) so F11 fullscreen transitions take effect in <1ms.
@@ -316,9 +367,17 @@ impl FullscreenDetector {
     /// the newly focused fullscreen window) is still covering the primary monitor in the
     /// background, pruning windows that exited fullscreen or closed.
     pub fn has_background_fullscreen_excluding(&self, exclude_hwnd: isize) -> bool {
+        let mut st = lock_state();
+        self.has_background_fullscreen_locked(&mut st.known_fullscreen, exclude_hwnd)
+    }
+
+    fn has_background_fullscreen_locked(
+        &self,
+        list: &mut Vec<isize>,
+        exclude_hwnd: isize,
+    ) -> bool {
         #[cfg(target_os = "windows")]
         {
-            let mut list = KNOWN_FULLSCREEN_HWNDS.lock().unwrap_or_else(|e| e.into_inner());
             if list.is_empty() {
                 return false;
             }
@@ -333,7 +392,7 @@ impl FullscreenDetector {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = exclude_hwnd;
+            let _ = (list, exclude_hwnd);
             false
         }
     }
@@ -557,5 +616,45 @@ mod tests {
             "shellhost.exe"
         ));
         assert!(!is_excluded_fullscreen_window("MozillaWindowClass", "firefox.exe"));
+    }
+
+    #[test]
+    fn yield_state_transitions_are_explicit_and_consistent() {
+        let mut st = YieldState::default();
+        assert_eq!(st.phase(), YieldPhase::Visible);
+
+        // Entering borderless fullscreen yields without cloaking (`Some(false)`)
+        let t1 = st.apply_eval(
+            FullscreenEval::ActiveFullscreen {
+                fg_raw: 0x1001,
+                exclusive_d3d: false,
+            },
+            |_| false,
+        );
+        assert_eq!(t1, Some(false));
+        assert_eq!(
+            st.phase(),
+            YieldPhase::Yielded {
+                fg_hwnd: 0x1001,
+                exclusive_d3d: false
+            }
+        );
+
+        // Exiting F11 with no background fullscreen returns directly to `Visible` (`Some(false)`)
+        let t2 = st.apply_eval(FullscreenEval::DesktopVisible, |_| false);
+        assert_eq!(t2, Some(false));
+        assert_eq!(st.phase(), YieldPhase::Visible);
+
+        // Alt+Tab over a background fullscreen app transitions to `PendingUncloak` (`Some(true)`)
+        let _ = st.apply_eval(
+            FullscreenEval::ActiveFullscreen {
+                fg_raw: 0x1002,
+                exclusive_d3d: false,
+            },
+            |_| false,
+        );
+        let t3 = st.apply_eval(FullscreenEval::DesktopVisible, |_| true);
+        assert_eq!(t3, Some(true));
+        assert_eq!(st.phase(), YieldPhase::PendingUncloak);
     }
 }

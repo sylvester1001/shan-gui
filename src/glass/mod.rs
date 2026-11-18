@@ -8,25 +8,30 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::{
     Foundation::HWND,
-    Graphics::Dwm::DwmFlush,
+    Graphics::{
+        Direct3D11::{ID3D11ShaderResourceView, ID3D11Texture2D},
+        Dwm::DwmFlush,
+        Dxgi::Common::DXGI_FORMAT,
+    },
     System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
     UI::WindowsAndMessaging::{
-        DispatchMessageW, GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HWND_BOTTOM,
-        HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MSG, MWMO_INPUTAVAILABLE,
-        MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, TranslateMessage, WM_QUIT, WS_EX_TOPMOST,
+        DispatchMessageW, GW_HWNDNEXT, GetWindow, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+        IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+        QS_ALLINPUT, TranslateMessage, WM_QUIT,
     },
 };
 
 use crate::{
     glass::{
         blur::DualKawaseBlur,
-        capture::DesktopCapture,
+        capture::{CaptureUpdate, DesktopCapture},
         d3d::{D3DGlassRenderer, GlassParamsCb},
         params::{GlassParams, GlassStyle, ParamsWatcher},
         window::create_glass_window,
     },
-    layout::{BarLayout, ResolvedGeometry},
+    layout::{BarLayout, PhysRect, ResolvedGeometry},
+    taskbar::fullscreen::{self, FullscreenDetector, YieldPhase},
+    win32::{has_topmost_style, set_window_zorder},
 };
 
 pub fn spawn_glass_thread(ui_hwnd_raw: isize, geom: ResolvedGeometry, layout: BarLayout) {
@@ -52,12 +57,57 @@ fn is_below_ui(ui_hwnd: HWND, glass_hwnd: HWND) -> bool {
     false
 }
 
-fn has_topmost_style(hwnd: HWND) -> bool {
-    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    (ex & WS_EX_TOPMOST.0) != 0
+fn build_glass_cb(
+    glass_rect: PhysRect,
+    bar_rect: PhysRect,
+    cap_rect: PhysRect,
+    layout: &BarLayout,
+    scale: f32,
+    p: &GlassParams,
+) -> GlassParamsCb {
+    let mut cb = GlassParamsCb {
+        win_size: [glass_rect.width() as f32, glass_rect.height() as f32],
+        half_size: [
+            bar_rect.width() as f32 * 0.5,
+            bar_rect.height() as f32 * 0.5,
+        ],
+        cap_origin: [
+            (glass_rect.left - cap_rect.left) as f32,
+            (glass_rect.top - cap_rect.top) as f32,
+        ],
+        cap_size: [cap_rect.width() as f32, cap_rect.height() as f32],
+        corner_radius: (layout.corner_radius * scale).min(bar_rect.height() as f32 * 0.5),
+        has_capture: 0.0,
+        debug_view: 0,
+        bezel: 0.0,
+        bezel_height: 0.0,
+        ior: 0.0,
+        thickness: 0.0,
+        lens_sign: 0.0,
+        ca: 0.0,
+        sharp_mix: 0.0,
+        saturation: 0.0,
+        brightness: 0.0,
+        tint: [0.0; 4],
+        light_dir: [0.0; 2],
+        rim_width: 0.0,
+        spec_power: 0.0,
+        rim_intensity: 0.0,
+        inner_glow: 0.0,
+        shadow_sigma: 0.0,
+        shadow_alpha: 0.0,
+        shadow_offset_y: 0.0,
+        dpi_scale: scale,
+        sheen_alpha: 0.0,
+        corner_power: 0.0,
+        style_clear: 0.0,
+        _pad: [0.0; 3],
+    };
+    apply_params_to_cb(&mut cb, p, scale, false);
+    cb
 }
 
-fn update_glass_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_capture: bool) {
+fn apply_params_to_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_capture: bool) {
     cb.has_capture = if has_capture { 1.0 } else { 0.0 };
     cb.debug_view = p.debug_view;
     cb.bezel = p.bezel * scale;
@@ -89,60 +139,233 @@ fn update_glass_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_capt
 }
 
 fn apply_glass_fullscreen_zorder(glass_hwnd: HWND, ui_hwnd: HWND, yield_to_fs: bool) {
-    unsafe {
-        if yield_to_fs {
-            let _ = SetWindowPos(
-                glass_hwnd,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let anchor = if !has_topmost_style(ui_hwnd) {
-                ui_hwnd
-            } else {
-                HWND_BOTTOM
-            };
-            let _ = SetWindowPos(
-                glass_hwnd,
-                Some(anchor),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+    if yield_to_fs {
+        set_window_zorder(glass_hwnd, HWND_NOTOPMOST);
+        let anchor = if !has_topmost_style(ui_hwnd) {
+            ui_hwnd
         } else {
-            // Re-grant `WS_EX_TOPMOST` explicitly before anchoring under `ui_hwnd`: in Win32,
-            // inserting a non-topmost HWND after the bottom-most topmost HWND leaves it
-            // non-topmost, allowing normal Alt+Tab windows to slip above `glass_hwnd`.
-            if !has_topmost_style(glass_hwnd) {
-                let _ = SetWindowPos(
-                    glass_hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-            if has_topmost_style(ui_hwnd) {
-                let _ = SetWindowPos(
-                    glass_hwnd,
-                    Some(ui_hwnd),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            } else {
-                crate::taskbar::fullscreen::request_zorder_sync();
+            HWND_BOTTOM
+        };
+        set_window_zorder(glass_hwnd, anchor);
+    } else {
+        // Re-grant `WS_EX_TOPMOST` explicitly before anchoring under `ui_hwnd` so normal
+        // Alt+Tab windows cannot slip above `glass_hwnd`.
+        if !has_topmost_style(glass_hwnd) {
+            set_window_zorder(glass_hwnd, HWND_TOPMOST);
+        }
+        if has_topmost_style(ui_hwnd) {
+            set_window_zorder(glass_hwnd, ui_hwnd);
+        } else {
+            fullscreen::request_zorder_sync();
+        }
+    }
+}
+
+/// Blurs `src` (if provided) and presents one glass frame using the shared shader pipeline.
+#[allow(clippy::too_many_arguments)]
+fn render_backdrop_pass(
+    renderer: &D3DGlassRenderer,
+    blur: &mut DualKawaseBlur,
+    cb: &mut GlassParamsCb,
+    params: &GlassParams,
+    scale: f32,
+    run_blur: bool,
+    src: Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)>,
+) -> bool {
+    if run_blur {
+        if let Some((tex, srv, fmt)) = src {
+            if let Err(err) = blur.run(
+                tex,
+                srv,
+                fmt,
+                &renderer.sampler_clamp,
+                &renderer.blend_state,
+                params.blur_radius * scale,
+            ) {
+                log::warn!("Dual Kawase blur failed: {err:?}");
             }
         }
+    }
+
+    if !renderer.wait_for_frame(32) {
+        return false;
+    }
+
+    apply_params_to_cb(cb, params, scale, src.is_some());
+    let sharp_srv = src.map(|(_, srv, _)| srv);
+    let blur_srv = src.map(|_| blur.output_srv());
+    match renderer.render_frame(cb, sharp_srv, blur_srv) {
+        Ok(()) => true,
+        Err(err) => {
+            log::warn!("render_frame failed: {err:?}");
+            std::thread::sleep(Duration::from_millis(16));
+            false
+        }
+    }
+}
+
+struct GlassYieldController {
+    was_paused: bool,
+    dirty_from_bg_fullscreen: bool,
+    last_clean_snap: Instant,
+    awaiting_uncloak_since: Option<Instant>,
+    last_z_check: Instant,
+}
+
+impl GlassYieldController {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            was_paused: false,
+            dirty_from_bg_fullscreen: false,
+            last_clean_snap: now - Duration::from_secs(1),
+            awaiting_uncloak_since: None,
+            last_z_check: now,
+        }
+    }
+
+    fn pump_messages(&self, glass_hwnd: HWND, ui_hwnd: HWND) -> bool {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            if msg.message == fullscreen::WM_APP_FULLSCREEN_SYNC {
+                apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, fullscreen::is_fullscreen_hidden());
+                continue;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        unsafe { IsWindow(Some(ui_hwnd)) }.as_bool()
+    }
+
+    /// Synchronizes pause/resume transitions with `fullscreen::yield_phase()`.
+    /// Returns `true` when the glass loop should stay idle (`paused`).
+    #[allow(clippy::too_many_arguments)]
+    fn sync_phase(
+        &mut self,
+        glass_hwnd: HWND,
+        ui_hwnd: HWND,
+        fs_detector: &FullscreenDetector,
+        capture: &mut DesktopCapture,
+        renderer: &D3DGlassRenderer,
+        blur: &mut DualKawaseBlur,
+        cb: &mut GlassParamsCb,
+        params: &GlassParams,
+        scale: f32,
+    ) -> bool {
+        let phase = fullscreen::yield_phase();
+        let paused = phase.is_yielded();
+        if paused && !self.was_paused {
+            self.was_paused = true;
+            self.awaiting_uncloak_since = None;
+            apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, true);
+            if let YieldPhase::Yielded {
+                fg_hwnd,
+                exclusive_d3d,
+            } = phase
+            {
+                if self.dirty_from_bg_fullscreen
+                    && !exclusive_d3d
+                    && !fs_detector.has_background_fullscreen_excluding(fg_hwnd)
+                {
+                    if let Some(clean) = capture.clean_backdrop() {
+                        if render_backdrop_pass(renderer, blur, cb, params, scale, true, Some(clean)) {
+                            let _ = unsafe { DwmFlush() };
+                        }
+                    }
+                    self.dirty_from_bg_fullscreen = false;
+                }
+                if exclusive_d3d {
+                    capture.pause();
+                }
+            }
+            log::info!("Paused glass render & lowered Z-order for fullscreen");
+        } else if !paused && self.was_paused {
+            self.was_paused = false;
+            if matches!(phase, YieldPhase::PendingUncloak) {
+                self.awaiting_uncloak_since = Some(Instant::now());
+                self.dirty_from_bg_fullscreen = true;
+            } else {
+                self.awaiting_uncloak_since = None;
+            }
+            apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
+            self.last_z_check = Instant::now();
+            log::info!("Restored glass Z-order after fullscreen");
+        }
+        if paused {
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+        paused
+    }
+
+    fn maintain_zorder(&mut self, glass_hwnd: HWND, ui_hwnd: HWND) {
+        if self.awaiting_uncloak_since.is_some()
+            || self.last_z_check.elapsed() < Duration::from_millis(350)
+        {
+            return;
+        }
+        self.last_z_check = Instant::now();
+        if !has_topmost_style(ui_hwnd) {
+            fullscreen::request_zorder_sync();
+        } else if !has_topmost_style(glass_hwnd) || !is_below_ui(ui_hwnd, glass_hwnd) {
+            apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
+        }
+    }
+
+    fn track_backdrop_cleanliness(
+        &mut self,
+        capture: &mut DesktopCapture,
+        fs_detector: &FullscreenDetector,
+        cap: CaptureUpdate,
+    ) {
+        if !(cap.has_frame && cap.updated) {
+            return;
+        }
+        if fs_detector.has_background_fullscreen_excluding(0) {
+            self.dirty_from_bg_fullscreen = true;
+        } else {
+            self.dirty_from_bg_fullscreen = false;
+            if self.last_clean_snap.elapsed() >= Duration::from_millis(300) {
+                capture.snapshot_clean_backdrop();
+                self.last_clean_snap = Instant::now();
+            }
+        }
+    }
+
+    fn finish_uncloak_if_ready(
+        &mut self,
+        glass_hwnd: HWND,
+        ui_hwnd: HWND,
+        freshly_rendered: bool,
+    ) {
+        let Some(started) = self.awaiting_uncloak_since else {
+            return;
+        };
+        if !freshly_rendered && started.elapsed() < Duration::from_millis(160) {
+            return;
+        }
+        if freshly_rendered {
+            let _ = unsafe { DwmFlush() };
+        }
+        if !has_topmost_style(ui_hwnd) {
+            fullscreen::request_zorder_sync();
+        } else if !has_topmost_style(glass_hwnd) || !is_below_ui(ui_hwnd, glass_hwnd) {
+            apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
+        }
+        self.awaiting_uncloak_since = None;
+        fullscreen::finish_pending_uncloak();
+        self.last_z_check = Instant::now();
+        log::info!(
+            "Uncloaked bar after {}ms (fresh_frame={})",
+            started.elapsed().as_millis(),
+            freshly_rendered
+        );
     }
 }
 
@@ -153,7 +376,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let glass_rect = geom.glass_phys;
     let bar_rect = geom.bar_phys;
     let glass_hwnd = create_glass_window(glass_rect, ui_hwnd)?;
-    crate::taskbar::fullscreen::register_glass_hwnd(glass_hwnd.0 as isize);
+    fullscreen::register_glass_hwnd(glass_hwnd.0 as isize);
 
     let mut renderer = D3DGlassRenderer::new(
         glass_hwnd,
@@ -180,149 +403,35 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     )?;
 
     let mut params_watcher = ParamsWatcher::new("glass_params.toml");
+    let mut cb = build_glass_cb(
+        glass_rect,
+        bar_rect,
+        cap_rect,
+        &layout,
+        geom.scale_factor,
+        params_watcher.params(),
+    );
 
-    let p_init = params_watcher.params();
-    let mut cb = GlassParamsCb {
-        win_size: [glass_rect.width() as f32, glass_rect.height() as f32],
-        half_size: [
-            bar_rect.width() as f32 * 0.5,
-            bar_rect.height() as f32 * 0.5,
-        ],
-        cap_origin: [
-            (glass_rect.left - cap_rect.left) as f32,
-            (glass_rect.top - cap_rect.top) as f32,
-        ],
-        cap_size: [cap_rect.width() as f32, cap_rect.height() as f32],
-        corner_radius: (layout.corner_radius * geom.scale_factor)
-            .min(bar_rect.height() as f32 * 0.5),
-        has_capture: 0.0,
-        debug_view: p_init.debug_view,
-        bezel: p_init.bezel * geom.scale_factor,
-        bezel_height: p_init.bezel_height * geom.scale_factor,
-        ior: p_init.ior,
-        thickness: p_init.thickness * geom.scale_factor,
-        lens_sign: p_init.lens_sign,
-        ca: p_init.ca,
-        sharp_mix: p_init.sharp_mix,
-        saturation: p_init.saturation,
-        brightness: p_init.brightness,
-        tint: p_init.tint,
-        light_dir: p_init.light_dir,
-        rim_width: p_init.rim_width * geom.scale_factor,
-        spec_power: p_init.spec_power,
-        rim_intensity: p_init.rim_intensity,
-        inner_glow: p_init.inner_glow,
-        shadow_sigma: p_init.shadow_sigma * geom.scale_factor,
-        shadow_alpha: p_init.shadow_alpha,
-        shadow_offset_y: p_init.shadow_offset_y * geom.scale_factor,
-        dpi_scale: geom.scale_factor,
-        sheen_alpha: p_init.sheen_alpha,
-        corner_power: p_init.corner_power,
-        style_clear: if p_init.glass_style == GlassStyle::Clear { 1.0 } else { 0.0 },
-        _pad: [0.0; 3],
-    };
-
-    let fs_detector = crate::taskbar::fullscreen::FullscreenDetector::new();
-    let mut last_z_check = Instant::now();
-    let mut last_clean_snap = Instant::now() - Duration::from_secs(1);
+    let fs_detector = FullscreenDetector::new();
+    let mut yield_ctrl = GlassYieldController::new();
     let mut rendered_initial = false;
-    let mut was_paused = false;
-    let mut dirty_from_bg_fullscreen = false;
-    let mut awaiting_uncloak_since: Option<Instant> = None;
 
-    loop {
-        let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return Ok(());
-            }
-            if msg.message == crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC {
-                let yield_now = crate::taskbar::fullscreen::is_fullscreen_hidden();
-                apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, yield_now);
-                continue;
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        if !unsafe { IsWindow(Some(ui_hwnd)) }.as_bool() {
-            break;
-        }
-
-        let paused = crate::taskbar::fullscreen::is_fullscreen_hidden();
-        if paused && !was_paused {
-            was_paused = true;
-            awaiting_uncloak_since = None;
-            apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, true);
-            let fg_raw = crate::taskbar::fullscreen::fullscreen_fg_raw();
-            if dirty_from_bg_fullscreen
-                && !crate::taskbar::fullscreen::is_exclusive_d3d()
-                && !fs_detector.has_background_fullscreen_excluding(fg_raw)
-            {
-                // Behind the newly focused fullscreen app (`fg_raw`) sits the desktop rather
-                // than another fullscreen app: restore the clean desktop glass behind `fg_raw`
-                // so exiting F11 reveals it seamlessly at 0ms without flashing dark pixels.
-                if let Some((clean_tex, clean_srv, clean_fmt)) = capture.clean_backdrop() {
-                    let cur_params = params_watcher.params();
-                    let blur_radius_phys = cur_params.blur_radius * geom.scale_factor;
-                    if blur
-                        .run(
-                            clean_tex,
-                            clean_srv,
-                            clean_fmt,
-                            &renderer.sampler_clamp,
-                            &renderer.blend_state,
-                            blur_radius_phys,
-                        )
-                        .is_ok()
-                        && renderer.wait_for_frame(32)
-                    {
-                        update_glass_cb(&mut cb, cur_params, geom.scale_factor, true);
-                        if renderer
-                            .render_frame(&cb, Some(clean_srv), Some(blur.output_srv()))
-                            .is_ok()
-                        {
-                            let _ = unsafe { DwmFlush() };
-                        }
-                    }
-                }
-                dirty_from_bg_fullscreen = false;
-            }
-            if crate::taskbar::fullscreen::is_exclusive_d3d() {
-                capture.pause();
-            }
-            log::info!("Paused glass render & lowered Z-order for fullscreen");
-        } else if !paused && was_paused {
-            was_paused = false;
-            if crate::taskbar::fullscreen::take_defer_uncloak() {
-                awaiting_uncloak_since = Some(Instant::now());
-                dirty_from_bg_fullscreen = true;
-            } else {
-                awaiting_uncloak_since = None;
-            }
-            apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
-            last_z_check = Instant::now();
-            log::info!("Restored glass Z-order after fullscreen");
-        }
-        if paused {
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
+    while yield_ctrl.pump_messages(glass_hwnd, ui_hwnd) {
+        if yield_ctrl.sync_phase(
+            glass_hwnd,
+            ui_hwnd,
+            &fs_detector,
+            &mut capture,
+            &renderer,
+            &mut blur,
+            &mut cb,
+            params_watcher.params(),
+            geom.scale_factor,
+        ) {
             continue;
         }
 
-        // Self-heal Z-order every 350ms: both `ui_hwnd` and `glass_hwnd` must hold
-        // `WS_EX_TOPMOST` with `glass_hwnd` anchored directly beneath `ui_hwnd`.
-        if awaiting_uncloak_since.is_none() && last_z_check.elapsed() >= Duration::from_millis(350) {
-            last_z_check = Instant::now();
-            if !has_topmost_style(ui_hwnd) {
-                crate::taskbar::fullscreen::request_zorder_sync();
-            } else if !has_topmost_style(glass_hwnd) || !is_below_ui(ui_hwnd, glass_hwnd) {
-                apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
-            }
-        }
+        yield_ctrl.maintain_zorder(glass_hwnd, ui_hwnd);
 
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
@@ -331,38 +440,15 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
         // immediately without rendering.
-        if crate::taskbar::fullscreen::is_fullscreen_hidden()
-            || (cap.updated && crate::taskbar::fullscreen::sync_with_detector(&fs_detector))
+        if fullscreen::is_fullscreen_hidden()
+            || (cap.updated && fullscreen::sync_with_detector(&fs_detector))
         {
             continue;
         }
 
-        if cap.has_frame && cap.updated {
-            if fs_detector.has_background_fullscreen_excluding(0) {
-                dirty_from_bg_fullscreen = true;
-            } else {
-                dirty_from_bg_fullscreen = false;
-                if last_clean_snap.elapsed() >= Duration::from_millis(300) {
-                    capture.snapshot_clean_backdrop();
-                    last_clean_snap = Instant::now();
-                }
-            }
-        }
+        yield_ctrl.track_backdrop_cleanliness(&mut capture, &fs_detector, cap);
 
-        if cap.has_frame && (cap.updated || params_changed || blur_shader_changed) {
-            let blur_radius_phys = params_watcher.params().blur_radius * geom.scale_factor;
-            if let Err(err) = blur.run(
-                capture.tex(),
-                capture.srv(),
-                capture.tex_format(),
-                &renderer.sampler_clamp,
-                &renderer.blend_state,
-                blur_radius_phys,
-            ) {
-                log::warn!("Dual Kawase blur failed: {err:?}");
-            }
-        }
-
+        let run_blur = cap.has_frame && (cap.updated || params_changed || blur_shader_changed);
         // Never overwrite an already-rendered glass frame with an empty `has_capture = 0` frame
         // while `DuplicateOutput` is re-acquiring its first post-fullscreen desktop frame.
         let should_render = (cap.updated
@@ -371,46 +457,27 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             && (cap.has_frame || !rendered_initial);
 
         let mut freshly_rendered = false;
-        if should_render && renderer.wait_for_frame(32) {
-            update_glass_cb(&mut cb, params_watcher.params(), geom.scale_factor, cap.has_frame);
-            let sharp_srv = cap.has_frame.then(|| capture.srv());
-            let blur_srv = cap.has_frame.then(|| blur.output_srv());
-
-            match renderer.render_frame(&cb, sharp_srv, blur_srv) {
-                Ok(()) => {
-                    rendered_initial = true;
-                    freshly_rendered = cap.has_frame;
-                }
-                Err(err) => {
-                    log::warn!("render_frame failed: {err:?}");
-                    std::thread::sleep(Duration::from_millis(16));
-                }
+        if should_render {
+            let src = cap
+                .has_frame
+                .then(|| (capture.tex(), capture.srv(), capture.tex_format()));
+            if render_backdrop_pass(
+                &renderer,
+                &mut blur,
+                &mut cb,
+                params_watcher.params(),
+                geom.scale_factor,
+                run_blur,
+                src,
+            ) {
+                rendered_initial = true;
+                freshly_rendered = cap.has_frame;
             }
         } else if !cap.available {
             std::thread::sleep(Duration::from_millis(16));
         }
 
-        if let Some(started) = awaiting_uncloak_since {
-            if freshly_rendered || started.elapsed() >= Duration::from_millis(160) {
-                if freshly_rendered {
-                    let _ = unsafe { DwmFlush() };
-                }
-                // Guarantee `ui_hwnd` is TOPMOST and `glass_hwnd` sits beneath it before revealing.
-                if !has_topmost_style(ui_hwnd) {
-                    crate::taskbar::fullscreen::request_zorder_sync();
-                } else if !has_topmost_style(glass_hwnd) || !is_below_ui(ui_hwnd, glass_hwnd) {
-                    apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
-                }
-                awaiting_uncloak_since = None;
-                crate::taskbar::fullscreen::set_bar_cloaked(false);
-                last_z_check = Instant::now();
-                log::info!(
-                    "Uncloaked bar after {}ms (fresh_frame={})",
-                    started.elapsed().as_millis(),
-                    freshly_rendered
-                );
-            }
-        }
+        yield_ctrl.finish_uncloak_if_ready(glass_hwnd, ui_hwnd, freshly_rendered);
     }
 
     Ok(())
