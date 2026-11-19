@@ -10,16 +10,24 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, POINT, PROPERTYKEY, RECT, SIZE, WPARAM},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
                 BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
-                DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC,
+                DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
             },
         },
-        Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+        Storage::{
+            EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchIconResource},
+            FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+            Packaging::Appx::GetApplicationUserModelId,
+        },
         System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx,
+                StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+            },
             LibraryLoader::GetModuleHandleW,
             Threading::{
                 GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT,
@@ -27,7 +35,12 @@ use windows::{
             },
         },
         UI::{
-            Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW},
+            Shell::{
+                ExtractIconExW, IShellItemImageFactory,
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+                SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+            },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
                 DestroyIcon, DestroyMenu, DestroyWindow, EnumChildWindows, EnumWindows, GCLP_HICON,
@@ -140,31 +153,103 @@ pub fn group_windows_by_app(items: &[TaskWindowItem]) -> Vec<TaskAppGroup> {
     groups
 }
 
+/// Keep existing keys in their original slots, drop disappeared keys, and append new ones.
+fn stabilize_key_order<K: Eq + std::hash::Hash + Clone>(
+    known_order: &mut Vec<K>,
+    live_keys: impl IntoIterator<Item = K>,
+) {
+    let live_ordered: Vec<K> = live_keys.into_iter().collect();
+    let live_set: HashSet<&K> = live_ordered.iter().collect();
+    known_order.retain(|k| live_set.contains(k));
+
+    let mut seen: HashSet<&K> = known_order.iter().collect();
+    let mut to_add = Vec::new();
+    for key in &live_ordered {
+        if seen.insert(key) {
+            to_add.push(key.clone());
+        }
+    }
+    known_order.extend(to_add);
+}
+
+/// Preserve stable taskbar tab slots across Z-order changes when clicking windows.
+pub fn stabilize_window_order(
+    known_hwnds: &mut Vec<isize>,
+    items: Vec<TaskWindowItem>,
+) -> Vec<TaskWindowItem> {
+    stabilize_key_order(known_hwnds, items.iter().map(|w| w.hwnd_raw));
+    let mut by_hwnd: HashMap<isize, TaskWindowItem> =
+        items.into_iter().map(|w| (w.hwnd_raw, w)).collect();
+    known_hwnds
+        .iter()
+        .filter_map(|hwnd| by_hwnd.remove(hwnd))
+        .collect()
+}
+
+/// Group windows by `app_key` while keeping compact app icon slots fixed across clicks.
+pub fn group_windows_by_app_ordered(
+    items: &[TaskWindowItem],
+    known_apps: &mut Vec<String>,
+) -> Vec<TaskAppGroup> {
+    let groups = group_windows_by_app(items);
+    stabilize_key_order(known_apps, groups.iter().map(|g| g.app_key.clone()));
+    let mut by_key: HashMap<String, TaskAppGroup> = groups
+        .into_iter()
+        .map(|g| (g.app_key.clone(), g))
+        .collect();
+    known_apps
+        .iter()
+        .filter_map(|key| by_key.remove(key))
+        .collect()
+}
+
+#[derive(Clone)]
+struct WindowIdentity {
+    app_key: String,
+    aumid: Option<String>,
+    relaunch_icon: Option<String>,
+    exe_path: Option<String>,
+    is_packaged: bool,
+}
+
 #[derive(Default)]
 pub struct IconCache {
     by_hicon: HashMap<(isize, usize), Arc<RenderImage>>,
-    by_exe: HashMap<String, Arc<RenderImage>>,
-    exe_by_hwnd: HashMap<isize, String>,
+    by_exe: HashMap<String, Option<Arc<RenderImage>>>,
+    by_aumid: HashMap<String, Option<Arc<RenderImage>>>,
+    by_icon_spec: HashMap<String, Option<Arc<RenderImage>>>,
+    identity_by_hwnd: HashMap<isize, WindowIdentity>,
 }
 
 impl IconCache {
-    fn resolve_exe_path(
+    fn resolve_identity(
         &mut self,
         hwnd: HWND,
         class_name: &str,
         live_hwnds: &HashSet<isize>,
-    ) -> Option<String> {
+    ) -> WindowIdentity {
         let hwnd_raw = hwnd.0 as isize;
-        if let Some(cached) = self.exe_by_hwnd.get(&hwnd_raw) {
-            return Some(cached.clone());
+        if let Some(cached) = self.identity_by_hwnd.get(&hwnd_raw) {
+            return cached.clone();
         }
-        let pid = resolve_effective_pid(hwnd, class_name);
-        if let Some(exe_path) = query_process_exe_path(pid) {
-            self.exe_by_hwnd.retain(|h, _| live_hwnds.contains(h));
-            self.exe_by_hwnd.insert(hwnd_raw, exe_path.clone());
-            return Some(exe_path);
+
+        let ident = query_window_identity(hwnd, class_name);
+        // UWP `ApplicationFrameWindow` can briefly report `ApplicationFrameHost.exe`
+        // before its hosted CoreWindow finishes attaching; avoid pinning that transient state.
+        let is_transient_host = class_name == "ApplicationFrameWindow"
+            && !ident.is_packaged
+            && ident.aumid.is_none()
+            && ident
+                .exe_path
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase().ends_with("applicationframehost.exe"))
+                .unwrap_or(false);
+
+        if !is_transient_host {
+            self.identity_by_hwnd.retain(|h, _| live_hwnds.contains(h));
+            self.identity_by_hwnd.insert(hwnd_raw, ident.clone());
         }
-        None
+        ident
     }
 
     pub fn resolve_app_key_and_icon(
@@ -173,12 +258,28 @@ impl IconCache {
         class_name: &str,
         live_hwnds: &HashSet<isize>,
     ) -> (String, Option<Arc<RenderImage>>) {
-        let exe_path = self.resolve_exe_path(hwnd, class_name, live_hwnds);
-        let app_key = exe_path
-            .as_deref()
-            .map(str::to_lowercase)
-            .unwrap_or_else(|| format!("class:{}", class_name.to_lowercase()));
+        let ident = self.resolve_identity(hwnd, class_name, live_hwnds);
+        let app_key = ident.app_key.clone();
 
+        // 1. Explicit window relaunch icon resource (PWAs, custom Shell shortcuts).
+        if let Some(ref icon_spec) = ident.relaunch_icon {
+            if let Some(img) = self.cached_relaunch_icon(icon_spec) {
+                return (app_key, Some(img));
+            }
+        }
+
+        // 2. Packaged UWP / MSIX apps (Settings, Terminal, Store, Notepad) get modern
+        // unplated icons via `shell:AppsFolder\<AUMID>` rather than legacy `.exe` icons.
+        let prefer_aumid = ident.is_packaged || class_name == "ApplicationFrameWindow";
+        if prefer_aumid {
+            if let Some(ref aumid) = ident.aumid {
+                if let Some(img) = self.cached_aumid_icon(aumid) {
+                    return (app_key, Some(img));
+                }
+            }
+        }
+
+        // 3. Classic Win32 per-window HICON (captures dynamic tabs/profiles).
         if let Some(hicon) = query_window_hicon(hwnd) {
             let key = (hwnd.0 as isize, hicon.0 as usize);
             if let Some(cached) = self.by_hicon.get(&key) {
@@ -191,21 +292,137 @@ impl IconCache {
             }
         }
 
-        if let Some(exe_path) = exe_path {
-            if let Some(cached) = self.by_exe.get(&exe_path) {
-                return (app_key, Some(cached.clone()));
+        // 4. Non-packaged AUMID fallback (if window set PKEY_AppUserModel_ID without HICON).
+        if !prefer_aumid {
+            if let Some(ref aumid) = ident.aumid {
+                if let Some(img) = self.cached_aumid_icon(aumid) {
+                    return (app_key, Some(img));
+                }
             }
-            if let Some(img) = extract_file_icon(&exe_path) {
+        }
+
+        // 5. Fallback to executable file icon.
+        if let Some(ref exe_path) = ident.exe_path {
+            if let Some(cached) = self.by_exe.get(exe_path) {
+                if cached.is_some() {
+                    return (app_key, cached.clone());
+                }
+            } else {
+                let extracted = extract_file_icon(exe_path);
                 if self.by_exe.len() > 64 {
                     self.by_exe.clear();
                 }
-                self.by_exe.insert(exe_path, img.clone());
-                return (app_key, Some(img));
+                self.by_exe.insert(exe_path.clone(), extracted.clone());
+                if extracted.is_some() {
+                    return (app_key, extracted);
+                }
             }
         }
 
         (app_key, None)
     }
+
+    fn cached_aumid_icon(&mut self, aumid: &str) -> Option<Arc<RenderImage>> {
+        if let Some(cached) = self.by_aumid.get(aumid) {
+            return cached.clone();
+        }
+        let img = extract_aumid_icon(aumid);
+        if self.by_aumid.len() > 64 {
+            self.by_aumid.clear();
+        }
+        self.by_aumid.insert(aumid.to_string(), img.clone());
+        img
+    }
+
+    fn cached_relaunch_icon(&mut self, spec: &str) -> Option<Arc<RenderImage>> {
+        if let Some(cached) = self.by_icon_spec.get(spec) {
+            return cached.clone();
+        }
+        let img = extract_icon_resource(spec);
+        if self.by_icon_spec.len() > 64 {
+            self.by_icon_spec.clear();
+        }
+        self.by_icon_spec.insert(spec.to_string(), img.clone());
+        img
+    }
+}
+
+/// Extract modern Shell / AppX icon via `IShellItemImageFactory` for an `AUMID`.
+pub fn extract_aumid_icon(aumid: &str) -> Option<Arc<RenderImage>> {
+    if aumid.is_empty() {
+        return None;
+    }
+    let parsing_name = format!("shell:AppsFolder\\{aumid}");
+    let wide: Vec<u16> = OsStr::new(&parsing_name)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        struct ComUninit(bool);
+        impl Drop for ComUninit {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com = ComUninit(hr.is_ok());
+
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName::<_, Option<&IBindCtx>, IShellItemImageFactory>(
+                PCWSTR(wide.as_ptr()),
+                None,
+            )
+            .ok()?;
+
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: 48, cy: 48 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+
+        let img = hbitmap_to_render_image(hbmp);
+        let _ = DeleteObject(hbmp.into());
+        img
+    }
+}
+
+fn extract_icon_resource(spec: &str) -> Option<Arc<RenderImage>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return None;
+    }
+    let (raw_path, index) = match trimmed.rsplit_once(',') {
+        Some((p, idx_str)) => (p.trim(), idx_str.trim().parse::<i32>().unwrap_or(0)),
+        None => (trimmed, 0),
+    };
+    let clean_path = raw_path.trim_matches('"');
+    if clean_path.is_empty() {
+        return None;
+    }
+
+    let wide: Vec<u16> = OsStr::new(clean_path).encode_wide().chain(Some(0)).collect();
+    let mut large_icon = HICON::default();
+    let count = unsafe {
+        ExtractIconExW(
+            PCWSTR(wide.as_ptr()),
+            index,
+            Some(&mut large_icon),
+            None,
+            1,
+        )
+    };
+    if count > 0 && !large_icon.is_invalid() {
+        let img = hicon_to_render_image(large_icon);
+        unsafe {
+            let _ = DestroyIcon(large_icon);
+        }
+        return img;
+    }
+    extract_file_icon(clean_path)
 }
 
 pub fn extract_file_icon(path: &str) -> Option<Arc<RenderImage>> {
@@ -978,30 +1195,111 @@ fn resolve_effective_pid(hwnd: HWND, class_name: &str) -> u32 {
     }
 }
 
-fn query_process_exe_path(pid: u32) -> Option<String> {
+fn prop_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let mut pv = store.GetValue(key).ok()?;
+        let res = PropVariantToStringAlloc(&pv).ok().map(|pw| {
+            let s = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            s
+        });
+        let _ = PropVariantClear(&mut pv);
+        res.filter(|s| !s.is_empty())
+    }
+}
+
+fn query_window_identity(hwnd: HWND, class_name: &str) -> WindowIdentity {
+    let (prop_aumid, relaunch_icon) = unsafe {
+        match SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
+            Ok(store) => (
+                prop_store_string(&store, &PKEY_AppUserModel_ID),
+                prop_store_string(&store, &PKEY_AppUserModel_RelaunchIconResource),
+            ),
+            Err(_) => (None, None),
+        }
+    };
+
+    let pid = resolve_effective_pid(hwnd, class_name);
+    let (exe_path, proc_aumid) = query_process_identity(pid);
+    let is_packaged = proc_aumid.is_some();
+    let aumid = prop_aumid.or(proc_aumid);
+
+    let app_key = aumid
+        .as_deref()
+        .map(str::to_lowercase)
+        .or_else(|| exe_path.as_deref().map(str::to_lowercase))
+        .unwrap_or_else(|| format!("class:{}", class_name.to_lowercase()));
+
+    WindowIdentity {
+        app_key,
+        aumid,
+        relaunch_icon,
+        exe_path,
+        is_packaged,
+    }
+}
+
+fn query_process_identity(pid: u32) -> (Option<String>, Option<String>) {
     if pid == 0 {
-        return None;
+        return (None, None);
     }
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return None;
+            return (None, None);
         };
-        let mut buf = vec![0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
+
+        let mut path_buf = vec![0u16; 512];
+        let mut path_len = path_buf.len() as u32;
+        let path_ok = QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut path_len,
         )
         .is_ok();
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-        if ok && len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        let exe_path = (path_ok && path_len > 0)
+            .then(|| String::from_utf16_lossy(&path_buf[..path_len as usize]));
+
+        let mut aumid_len: u32 = 0;
+        let probe = GetApplicationUserModelId(handle, &mut aumid_len, None);
+        let proc_aumid = if aumid_len > 1 && probe != ERROR_SUCCESS {
+            let mut aumid_buf = vec![0u16; aumid_len as usize];
+            let err = GetApplicationUserModelId(
+                handle,
+                &mut aumid_len,
+                Some(PWSTR(aumid_buf.as_mut_ptr())),
+            );
+            if err == ERROR_SUCCESS {
+                let text = String::from_utf16_lossy(&aumid_buf[..aumid_len as usize])
+                    .trim_end_matches('\0')
+                    .to_string();
+                (!text.is_empty()).then_some(text)
+            } else {
+                None
+            }
         } else {
             None
-        }
+        };
+
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        (exe_path, proc_aumid)
     }
+}
+
+fn bgra_to_render_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+        Frame::new(buf),
+        1,
+    ))))
+}
+
+fn hbitmap_to_render_image(hbm_color: HBITMAP) -> Option<Arc<RenderImage>> {
+    if hbm_color.is_invalid() {
+        return None;
+    }
+    let (w, h, bgra) = unsafe { extract_bitmap_bgra(hbm_color, None) }?;
+    bgra_to_render_image(w, h, bgra)
 }
 
 fn hicon_to_render_image(hicon: HICON) -> Option<Arc<RenderImage>> {
@@ -1015,7 +1313,8 @@ fn hicon_to_render_image(hicon: HICON) -> Option<Arc<RenderImage>> {
             return None;
         }
 
-        let result = extract_icon_bgra(&info);
+        let mask = (!info.hbmMask.is_invalid()).then_some(info.hbmMask);
+        let result = extract_bitmap_bgra(info.hbmColor, mask);
 
         if !info.hbmColor.is_invalid() {
             let _ = DeleteObject(info.hbmColor.into());
@@ -1025,23 +1324,22 @@ fn hicon_to_render_image(hicon: HICON) -> Option<Arc<RenderImage>> {
         }
 
         let (w, h, bgra) = result?;
-        let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
-        Some(Arc::new(RenderImage::new(SmallVec::from_elem(
-            Frame::new(buf),
-            1,
-        ))))
+        bgra_to_render_image(w, h, bgra)
     }
 }
 
-unsafe fn extract_icon_bgra(info: &ICONINFO) -> Option<(u32, u32, Vec<u8>)> {
-    if info.hbmColor.is_invalid() {
+unsafe fn extract_bitmap_bgra(
+    hbm_color: HBITMAP,
+    hbm_mask: Option<HBITMAP>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if hbm_color.is_invalid() {
         return None;
     }
 
     let mut bmp = BITMAP::default();
     let got = unsafe {
         GetObjectW(
-            info.hbmColor.into(),
+            hbm_color.into(),
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bmp as *mut _ as *mut _),
         )
@@ -1071,7 +1369,7 @@ unsafe fn extract_icon_bgra(info: &ICONINFO) -> Option<(u32, u32, Vec<u8>)> {
     let lines = unsafe {
         GetDIBits(
             mem_dc,
-            info.hbmColor,
+            hbm_color,
             0,
             h,
             Some(bgra.as_mut_ptr() as *mut _),
@@ -1081,22 +1379,28 @@ unsafe fn extract_icon_bgra(info: &ICONINFO) -> Option<(u32, u32, Vec<u8>)> {
     };
 
     let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
-    if !has_alpha && !info.hbmMask.is_invalid() {
-        let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
-        let mask_lines = unsafe {
-            GetDIBits(
-                mem_dc,
-                info.hbmMask,
-                0,
-                h,
-                Some(mask_bgra.as_mut_ptr() as *mut _),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        };
-        if mask_lines > 0 {
-            for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
-                px[3] = if mpx[0] == 0 { 255 } else { 0 };
+    if !has_alpha {
+        if let Some(mask) = hbm_mask {
+            let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
+            let mask_lines = unsafe {
+                GetDIBits(
+                    mem_dc,
+                    mask,
+                    0,
+                    h,
+                    Some(mask_bgra.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if mask_lines > 0 {
+                for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                    px[3] = if mpx[0] == 0 { 255 } else { 0 };
+                }
+            }
+        } else if bgra.chunks_exact(4).any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0) {
+            for px in bgra.chunks_exact_mut(4) {
+                px[3] = 255;
             }
         }
     }
@@ -1147,5 +1451,36 @@ mod tests {
         assert_eq!(groups[1].app_key, "c:\\app\\chrome.exe");
         assert_eq!(groups[1].windows.len(), 1);
         assert!(!groups[1].is_active);
+    }
+
+    #[test]
+    fn stable_order_keeps_slots_when_z_order_flips_and_drops_closed() {
+        let mut known_hwnds = vec![10, 20, 30];
+        let reordered = vec![
+            fake_win(30, "a", "A3", true, false),
+            fake_win(40, "b", "B4", false, false),
+            fake_win(10, "c", "C1", false, false),
+        ];
+        let out = stabilize_window_order(&mut known_hwnds, reordered);
+        let ids: Vec<isize> = out.iter().map(|w| w.hwnd_raw).collect();
+        assert_eq!(ids, vec![10, 30, 40]);
+
+        let mut known_apps = vec!["app_a".to_string(), "app_b".to_string()];
+        let items = vec![
+            fake_win(2, "app_b", "B", true, false),
+            fake_win(3, "app_c", "C", false, false),
+            fake_win(1, "app_a", "A", false, false),
+        ];
+        let groups = group_windows_by_app_ordered(&items, &mut known_apps);
+        let keys: Vec<&str> = groups.iter().map(|g| g.app_key.as_str()).collect();
+        assert_eq!(keys, vec!["app_a", "app_b", "app_c"]);
+    }
+
+    #[test]
+    fn settings_aumid_extracts_modern_shell_icon() {
+        let img = extract_aumid_icon(
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+        );
+        assert!(img.is_some(), "Windows Settings AUMID icon should resolve via IShellItemImageFactory");
     }
 }

@@ -26,9 +26,9 @@ use crate::{
         },
         win_list::{
             IconCache, TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize,
-            enumerate_taskbar_windows, group_windows_by_app, request_bar_settings_menu,
-            request_group_window_picker, request_window_context_menu, take_bar_config_dirty,
-            take_bar_menu_actions,
+            enumerate_taskbar_windows, group_windows_by_app_ordered, request_bar_settings_menu,
+            request_group_window_picker, request_window_context_menu, stabilize_window_order,
+            take_bar_config_dirty, take_bar_menu_actions,
         },
     },
 };
@@ -69,10 +69,12 @@ pub struct IslandUiView {
     config_watcher: BarConfigWatcher,
     pinned: Vec<PinnedItem>,
     windows: Vec<TaskWindowItem>,
+    window_order: Vec<isize>,
+    app_order: Vec<String>,
     icon_cache: IconCache,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
-    last_snapshot: Vec<(isize, String, bool, bool)>,
+    last_snapshot: Vec<(isize, String, String, bool, bool, bool)>,
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
 }
@@ -173,6 +175,8 @@ impl IslandUiView {
             config_watcher: BarConfigWatcher::new("bar_config.toml"),
             pinned: default_pinned_items(),
             windows: Vec::new(),
+            window_order: Vec::new(),
+            app_order: Vec::new(),
             icon_cache: IconCache::default(),
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
@@ -211,10 +215,20 @@ impl IslandUiView {
     }
 
     fn refresh_windows(&mut self) -> bool {
-        let items = enumerate_taskbar_windows(self.ui_hwnd_raw, &mut self.icon_cache);
-        let next_snap: Vec<(isize, String, bool, bool)> = items
+        let raw = enumerate_taskbar_windows(self.ui_hwnd_raw, &mut self.icon_cache);
+        let items = stabilize_window_order(&mut self.window_order, raw);
+        let next_snap: Vec<(isize, String, String, bool, bool, bool)> = items
             .iter()
-            .map(|w| (w.hwnd_raw, w.title.clone(), w.is_active, w.is_minimized))
+            .map(|w| {
+                (
+                    w.hwnd_raw,
+                    w.app_key.clone(),
+                    w.title.clone(),
+                    w.is_active,
+                    w.is_minimized,
+                    w.icon.is_some(),
+                )
+            })
             .collect();
 
         let changed = next_snap != self.last_snapshot;
@@ -744,7 +758,7 @@ impl Render for IslandUiView {
         }
 
         let task_els: Vec<AnyElement> = if compact_icons {
-            let groups = group_windows_by_app(&self.windows);
+            let groups = group_windows_by_app_ordered(&self.windows, &mut self.app_order);
             groups
                 .iter()
                 .map(|g| self.render_group_button(g, cx).into_any_element())
