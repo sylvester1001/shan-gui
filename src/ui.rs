@@ -1,18 +1,22 @@
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Timer, Window, div, img, px, rgba,
+    AnyElement, Context, Font, FontFallbacks, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, TextRun, Timer, Window, div, font, img, px,
+    rgba,
 };
 
 use crate::{
-    config::{BarConfigWatcher, InactiveCardStyle, ResolvedAlignment, ResolvedCombineMode},
+    config::{
+        BarConfigWatcher, InactiveCardStyle, ResolvedAlignment, ResolvedCombineMode, UiFontPreset,
+    },
     layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::{
         fullscreen::FullscreenDetector,
+        hover_tip,
         pinned::{PinnedAction, PinnedItem, default_pinned_items, execute_pinned_action},
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{
@@ -34,31 +38,32 @@ mod palette {
     pub const TEXT_SECONDARY: u32 = 0xffffffc8;
     pub const TEXT_MUTED: u32 = 0xffffffa2;
 
-    pub const ICON_HOVER_BG: u32 = 0x0f172a26;
-    pub const ICON_PRESSED_BG: u32 = 0x0f172a3d;
-    pub const ICON_ACTIVE_BG: u32 = 0x0f172a42;
+    pub const ICON_HOVER_BG: u32 = 0x0f172a19;
+    pub const ICON_PRESSED_BG: u32 = 0x0f172a30;
+    pub const ICON_ACTIVE_BG: u32 = 0x0f172a29;
 
-    pub const PILL_ACTIVE_BG: u32 = 0x0f172a4d;
-    pub const PILL_ACTIVE_BORDER: u32 = 0xffffff1c;
-    pub const PILL_HOVER_BG: u32 = 0x0f172a36;
-    pub const PILL_PRESSED_BG: u32 = 0x0f172a52;
-    pub const PILL_IDLE_CHARCOAL_BG: u32 = 0x0f172a29;
-    pub const PILL_IDLE_MIST_BG: u32 = 0x0f172a12;
+    pub const PILL_ACTIVE_BG: u32 = 0x0f172a2e;
+    pub const PILL_ACTIVE_BORDER: u32 = 0xffffff18;
+    pub const PILL_HOVER_BG: u32 = 0x0f172a21;
+    pub const PILL_PRESSED_BG: u32 = 0x0f172a38;
+    pub const PILL_IDLE_CHARCOAL_BG: u32 = 0x0f172a18;
+    pub const PILL_IDLE_MIST_BG: u32 = 0x0f172a0b;
 
-    pub const RIGHT_CAPSULE_BG: u32 = 0x0f172a33;
+    pub const RIGHT_CAPSULE_BG: u32 = 0x0f172a24;
     pub const RIGHT_CAPSULE_BORDER: u32 = 0xffffff14;
     pub const RIGHT_ITEM_HOVER: u32 = 0xffffff14;
     pub const RIGHT_ITEM_PRESSED: u32 = 0xffffff22;
 
     pub const INDICATOR_ACTIVE: u32 = 0x60a5faff;
     pub const INDICATOR_OPEN: u32 = 0xffffffbd;
-    pub const BADGE_BG: u32 = 0x0f172a8a;
+    pub const BADGE_BG: u32 = 0x0f172a7a;
 }
 
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
     bar_logical_w: f32,
+    bar_top_phys: i32,
     bar_height: f32,
     bar_corner_radius: f32,
     config_watcher: BarConfigWatcher,
@@ -128,6 +133,7 @@ impl IslandUiView {
                         let fs_resumed = view.fullscreen_hidden && !now_hidden;
                         view.fullscreen_hidden = now_hidden;
                         if view.fullscreen_hidden {
+                            hover_tip::hide_now();
                             return;
                         }
                         let mut cfg_changed = view.config_watcher.poll();
@@ -161,6 +167,7 @@ impl IslandUiView {
             ui_hwnd_raw,
             target_workarea: geom.target_workarea,
             bar_logical_w: f32::from(geom.bar_logical.size.width),
+            bar_top_phys: geom.bar_phys.top,
             bar_height: layout.height,
             bar_corner_radius: layout.corner_radius,
             config_watcher: BarConfigWatcher::new("bar_config.toml"),
@@ -186,7 +193,7 @@ impl IslandUiView {
                 if win_count == 0 {
                     false
                 } else {
-                    let avail_mid_w = (self.bar_logical_w - 28.0 - 260.0 - 380.0).max(180.0);
+                    let avail_mid_w = (self.bar_logical_w - 20.0 - 170.0 - 300.0).max(180.0);
                     (avail_mid_w / win_count as f32) < 112.0
                 }
             }
@@ -236,19 +243,35 @@ impl IslandUiView {
         (self.card_radius() - 3.0).max(6.0)
     }
 
-    fn crisp_label(&self, text: SharedString, color: u32, weight: FontWeight) -> impl IntoElement {
-        div()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_size(px(12.5))
-            .font_weight(weight)
-            .text_color(rgba(color))
-            .child(text)
+    fn crisp_label(&self, text: SharedString, color: u32, typo: &Typography) -> AnyElement {
+        if text.is_ascii()
+            || (typo.primary.family == typo.cjk.family && typo.primary.weight == typo.cjk.weight)
+        {
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_xs()
+                .font_weight(typo.primary.weight)
+                .text_color(rgba(color))
+                .child(text)
+                .into_any_element()
+        } else {
+            let hsla: Hsla = rgba(color).into();
+            let runs = build_script_runs(text.as_ref(), hsla, typo);
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_xs()
+                .text_color(rgba(color))
+                .child(StyledText::new(text).with_runs(runs))
+                .into_any_element()
+        }
     }
 
     fn start_logo(&self) -> impl IntoElement {
-        let pane = |color: u32| div().w(px(7.0)).h(px(7.0)).rounded(px(1.5)).bg(rgba(color));
+        let pane = |color: u32| div().w(px(11.0)).h(px(11.0)).rounded(px(2.0)).bg(rgba(color));
         div()
             .flex()
             .flex_col()
@@ -271,58 +294,51 @@ impl IslandUiView {
             )
     }
 
-    fn render_pinned_button(
-        &self,
-        item: &PinnedItem,
-        compact_icons: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn render_pinned_button(&self, item: &PinnedItem, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
         let active_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
         let action = item.action.clone();
-        let label = SharedString::from(item.label);
+        let tip_label = item.label;
 
         let icon_el: AnyElement = match (&item.action, &item.icon) {
             (PinnedAction::StartMenu, _) => self.start_logo().into_any_element(),
             (_, Some(render_img)) => img(render_img.clone())
-                .w(px(20.0))
-                .h(px(20.0))
+                .w(px(24.0))
+                .h(px(24.0))
                 .into_any_element(),
             (PinnedAction::Search, None) => div()
-                .text_sm()
+                .text_size(px(20.0))
                 .text_color(rgba(palette::TEXT_PRIMARY))
                 .child("🔍")
                 .into_any_element(),
             _ => div()
-                .text_sm()
+                .text_size(px(20.0))
                 .text_color(rgba(palette::TEXT_PRIMARY))
                 .child("📁")
                 .into_any_element(),
         };
 
-        let base = div()
+        let side = self.card_height();
+        div()
             .id(item.id)
-            .h(px(self.card_height()))
+            .w(px(side))
+            .h(px(side))
             .rounded(px(self.card_radius()))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
             .flex()
-            .flex_row()
             .items_center()
+            .justify_center()
             .flex_shrink_0()
+            .child(icon_el)
+            .on_hover(cx.listener(move |view, hovered, _, _| {
+                hover_tip::set_hovered(*hovered, tip_label, view.bar_top_phys);
+            }))
             .on_click(cx.listener(move |_, _, _, _| {
+                hover_tip::hide_now();
                 execute_pinned_action(&action);
-            }));
-
-        if compact_icons {
-            base.w(px(46.0)).justify_center().child(icon_el)
-        } else {
-            base.px(px(12.0))
-                .gap(px(7.0))
-                .child(icon_el)
-                .child(self.crisp_label(label, palette::TEXT_PRIMARY, FontWeight::MEDIUM))
-        }
+            }))
     }
 
     fn render_app_icon(
@@ -383,6 +399,7 @@ impl IslandUiView {
         item: &TaskWindowItem,
         centered: bool,
         idle_style: InactiveCardStyle,
+        typo: &Typography,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let hover_bg: Hsla = rgba(palette::PILL_HOVER_BG).into();
@@ -393,26 +410,24 @@ impl IslandUiView {
         let is_active = item.is_active;
         let is_min = item.is_minimized;
 
-        let (text_color, font_weight) = if is_active {
-            (palette::TEXT_PRIMARY, FontWeight::SEMIBOLD)
-        } else if is_min {
-            (palette::TEXT_MUTED, FontWeight::MEDIUM)
+        let text_color = if is_active || !is_min {
+            palette::TEXT_PRIMARY
         } else {
-            (palette::TEXT_PRIMARY, FontWeight::MEDIUM)
+            palette::TEXT_MUTED
         };
 
-        let icon_el = self.render_app_icon(&item.icon, &item.title, 20.0);
+        let icon_el = self.render_app_icon(&item.icon, &item.title, 24.0);
         let sized = if centered {
             div()
                 .id(("win-item", hwnd_raw as usize))
-                .w(px(176.0))
-                .min_w(px(96.0))
+                .w(px(164.0))
+                .min_w(px(88.0))
                 .flex_shrink()
         } else {
             div()
                 .id(("win-item", hwnd_raw as usize))
-                .min_w(px(104.0))
-                .max_w(px(212.0))
+                .min_w(px(96.0))
+                .max_w(px(200.0))
                 .flex_1()
         };
 
@@ -439,7 +454,7 @@ impl IslandUiView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(9.0))
             .overflow_hidden()
             .child(icon_el)
             .child(
@@ -450,7 +465,7 @@ impl IslandUiView {
                     .child(self.crisp_label(
                         SharedString::from(item.title.clone()),
                         text_color,
-                        font_weight,
+                        typo,
                     )),
             )
             .child(self.render_window_indicator(is_active, false))
@@ -489,11 +504,13 @@ impl IslandUiView {
             .collect();
         let entries_right = entries_left.clone();
 
-        let icon_el = self.render_app_icon(&group.icon, &group.label, 22.0);
+        let icon_el = self.render_app_icon(&group.icon, &group.label, 24.0);
+        let group_tip = group.label.clone();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         group.app_key.hash(&mut hasher);
         let group_elem_id = hasher.finish() as usize;
 
+        let side = self.card_height();
         let base = div().id(("app-group", group_elem_id));
         let mut btn = if is_active {
             base.bg(active_bg)
@@ -503,8 +520,8 @@ impl IslandUiView {
             base.bg(gpui::transparent_black())
         }
         .relative()
-        .w(px(46.0))
-        .h(px(self.card_height()))
+        .w(px(side))
+        .h(px(side))
         .rounded(px(self.card_radius()))
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(pressed_bg))
@@ -515,7 +532,11 @@ impl IslandUiView {
         .flex_shrink_0()
         .child(icon_el)
         .child(self.render_window_indicator(is_active, true))
+        .on_hover(cx.listener(move |view, hovered, _, _| {
+            hover_tip::set_hovered(*hovered, &group_tip, view.bar_top_phys);
+        }))
         .on_click(cx.listener(move |view, _, _, cx| {
+            hover_tip::hide_now();
             if entries_left.len() <= 1 {
                 activate_or_toggle_minimize(primary_hwnd);
                 if view.refresh_windows() {
@@ -529,6 +550,7 @@ impl IslandUiView {
             MouseButton::Right,
             cx.listener(move |view, _, _, cx| {
                 cx.stop_propagation();
+                hover_tip::hide_now();
                 if entries_right.len() <= 1 {
                     request_window_context_menu(view.ui_hwnd_raw, primary_hwnd);
                 } else {
@@ -562,6 +584,7 @@ impl IslandUiView {
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
+        typo: &Typography,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -579,13 +602,17 @@ impl IslandUiView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, FontWeight::MEDIUM))
+            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, typo))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
             }))
     }
 
-    fn render_quick_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_quick_settings_button(
+        &self,
+        typo: &Typography,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
         let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
         let net_part = match self.sys_status.network {
@@ -619,7 +646,7 @@ impl IslandUiView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, FontWeight::MEDIUM))
+            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, typo))
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_quick_settings();
             }))
@@ -654,7 +681,11 @@ impl IslandUiView {
             }))
     }
 
-    fn render_clock_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_clock_button(
+        &self,
+        font_weight: FontWeight,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
         let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
         let time_text = SharedString::from(self.sys_status.time_text.clone());
@@ -675,17 +706,17 @@ impl IslandUiView {
             .flex_shrink_0()
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .line_height(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_xs()
+                    .line_height(px(14.0))
+                    .font_weight(font_weight)
                     .text_color(rgba(palette::TEXT_PRIMARY))
                     .child(time_text),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .line_height(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_xs()
+                    .line_height(px(14.0))
+                    .font_weight(font_weight)
                     .text_color(rgba(palette::TEXT_SECONDARY))
                     .child(date_text),
             )
@@ -702,11 +733,14 @@ impl Render for IslandUiView {
         let compact_icons = self.effective_compact_icons();
         let centered = alignment == ResolvedAlignment::Center;
         let idle_style = cfg.inactive_card_style;
+        let typo = resolve_typography(cfg.font_preset, cfg.cjk_font_weight);
+        let ui_font = typo.primary.clone();
+        let font_weight = ui_font.weight;
 
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
         let mut pinned_els = Vec::with_capacity(self.pinned.len());
         for item in &self.pinned {
-            pinned_els.push(self.render_pinned_button(item, compact_icons, cx));
+            pinned_els.push(self.render_pinned_button(item, cx));
         }
 
         let task_els: Vec<AnyElement> = if compact_icons {
@@ -719,7 +753,7 @@ impl Render for IslandUiView {
             self.windows
                 .iter()
                 .map(|w| {
-                    self.render_window_button(w, centered, idle_style, cx)
+                    self.render_window_button(w, centered, idle_style, &typo, cx)
                         .into_any_element()
                 })
                 .collect()
@@ -773,6 +807,7 @@ impl Render for IslandUiView {
             .child(self.render_utility_button(
                 "btn-tray-overflow",
                 "⌃",
+                &typo,
                 |view, _, _| {
                     crate::taskbar::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
@@ -783,15 +818,16 @@ impl Render for IslandUiView {
             .child(self.render_utility_button(
                 "btn-ime",
                 self.sys_status.ime_label,
+                &typo,
                 |_, _, _| {
                     toggle_ime();
                 },
                 cx,
             ))
             .child(capsule_divider())
-            .child(self.render_quick_settings_button(cx))
+            .child(self.render_quick_settings_button(&typo, cx))
             .child(capsule_divider())
-            .child(self.render_clock_button(cx));
+            .child(self.render_clock_button(font_weight, cx));
 
         let right_zone = div()
             .flex()
@@ -806,7 +842,7 @@ impl Render for IslandUiView {
             .id("island-ui-root")
             .size_full()
             .bg(gpui::transparent_black())
-            .font_family("Segoe UI")
+            .font(ui_font)
             .px(px(5.0))
             .flex()
             .flex_row()
@@ -850,5 +886,286 @@ impl Render for IslandUiView {
         }
 
         root
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_font_installed(family: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::{
+        DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+    };
+
+    unsafe extern "system" fn enum_proc(
+        _lpelfe: *const LOGFONTW,
+        _lpntme: *const TEXTMETRICW,
+        _font_type: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        unsafe {
+            *(lparam.0 as *mut bool) = true;
+        }
+        0
+    }
+
+    let mut lf = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let wide: Vec<u16> = OsStr::new(family).encode_wide().chain(Some(0)).collect();
+    let copy_len = wide.len().min(lf.lfFaceName.len());
+    lf.lfFaceName[..copy_len].copy_from_slice(&wide[..copy_len]);
+
+    let mut found = false;
+    unsafe {
+        let hdc = GetDC(None);
+        let _ = EnumFontFamiliesExW(
+            hdc,
+            &lf,
+            Some(enum_proc),
+            LPARAM(&mut found as *mut bool as isize),
+            0,
+        );
+        let _ = ReleaseDC(None, hdc);
+    }
+    found
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_font_installed(_family: &str) -> bool {
+    false
+}
+
+#[derive(Clone)]
+struct FontProbeCache {
+    has_google_sans: bool,
+    has_inter: bool,
+    has_misans: bool,
+    has_noto_sc: bool,
+    auto_family: &'static str,
+    auto_weight: FontWeight,
+    cjk_fallbacks: Option<FontFallbacks>,
+}
+
+fn font_probe() -> &'static FontProbeCache {
+    static CACHE: OnceLock<FontProbeCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let has_google_sans = is_font_installed("Google Sans Flex");
+        let has_inter = is_font_installed("Inter");
+        let has_misans = is_font_installed("MiSans");
+        let has_noto_sc = is_font_installed("Noto Sans SC");
+
+        let mut cjk_list = Vec::new();
+        if has_misans {
+            cjk_list.push("MiSans".to_string());
+        }
+        if has_noto_sc {
+            cjk_list.push("Noto Sans SC".to_string());
+        }
+        let cjk_fallbacks = if cjk_list.is_empty() {
+            None
+        } else {
+            Some(FontFallbacks::from_fonts(cjk_list))
+        };
+
+        let (auto_family, auto_weight) = if has_misans {
+            ("MiSans", FontWeight::MEDIUM)
+        } else if is_font_installed("PingFang SC") {
+            ("PingFang SC", FontWeight::MEDIUM)
+        } else if is_font_installed("HarmonyOS Sans SC") {
+            ("HarmonyOS Sans SC", FontWeight::MEDIUM)
+        } else if has_noto_sc {
+            ("Noto Sans SC", FontWeight::MEDIUM)
+        } else {
+            ("Segoe UI Variable Text", FontWeight::SEMIBOLD)
+        };
+        FontProbeCache {
+            has_google_sans,
+            has_inter,
+            has_misans,
+            has_noto_sc,
+            auto_family,
+            auto_weight,
+            cjk_fallbacks,
+        }
+    })
+}
+
+/// Resolve UI font family, weight, and installed CJK fallbacks for a preset.
+fn resolve_ui_font(preset: UiFontPreset) -> Font {
+    let probe = font_probe();
+    let mut selected = match preset {
+        UiFontPreset::Auto => {
+            let mut f = font(probe.auto_family);
+            f.weight = probe.auto_weight;
+            f
+        }
+        UiFontPreset::GoogleSans => {
+            if probe.has_google_sans {
+                let mut f = font("Google Sans Flex");
+                f.weight = FontWeight::MEDIUM;
+                f.fallbacks = probe.cjk_fallbacks.clone();
+                f
+            } else {
+                let mut f = font("Segoe UI Variable Text");
+                f.weight = FontWeight::SEMIBOLD;
+                f
+            }
+        }
+        UiFontPreset::Inter => {
+            if probe.has_inter {
+                let mut f = font("Inter");
+                f.weight = FontWeight::MEDIUM;
+                f.fallbacks = probe.cjk_fallbacks.clone();
+                f
+            } else {
+                let mut f = font("Segoe UI Variable Text");
+                f.weight = FontWeight::SEMIBOLD;
+                f
+            }
+        }
+        UiFontPreset::MiSans => {
+            if probe.has_misans {
+                let mut f = font("MiSans");
+                f.weight = FontWeight::MEDIUM;
+                f
+            } else {
+                let mut f = font("Segoe UI Variable Text");
+                f.weight = FontWeight::SEMIBOLD;
+                f
+            }
+        }
+        UiFontPreset::NotoSansSC => {
+            if probe.has_noto_sc {
+                let mut f = font("Noto Sans SC");
+                f.weight = FontWeight::MEDIUM;
+                f
+            } else {
+                let mut f = font("Segoe UI Variable Text");
+                f.weight = FontWeight::SEMIBOLD;
+                f
+            }
+        }
+        UiFontPreset::System => {
+            let mut f = font("Segoe UI Variable Text");
+            f.weight = FontWeight::SEMIBOLD;
+            f
+        }
+    };
+    if selected.fallbacks.is_none() && selected.family.as_ref() == "Segoe UI Variable Text" {
+        selected.fallbacks = probe.cjk_fallbacks.clone();
+    }
+    selected
+}
+
+#[derive(Clone)]
+struct Typography {
+    primary: Font,
+    cjk: Font,
+}
+
+/// Resolve primary Latin font and paired CJK font with independent weights.
+fn resolve_typography(preset: UiFontPreset, cjk_weight_val: u16) -> Typography {
+    let probe = font_probe();
+    let primary = resolve_ui_font(preset);
+    let cjk_family = match preset {
+        UiFontPreset::NotoSansSC if probe.has_noto_sc => "Noto Sans SC",
+        UiFontPreset::System => {
+            if probe.has_misans {
+                "MiSans"
+            } else {
+                "Microsoft YaHei UI"
+            }
+        }
+        _ => {
+            if probe.has_misans {
+                "MiSans"
+            } else if probe.has_noto_sc {
+                "Noto Sans SC"
+            } else {
+                "Microsoft YaHei UI"
+            }
+        }
+    };
+    let mut cjk = font(cjk_family);
+    cjk.weight = FontWeight((cjk_weight_val as f32).clamp(300.0, 700.0));
+    Typography { primary, cjk }
+}
+
+fn build_script_runs(text: &str, color: Hsla, typo: &Typography) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut cur_ascii: Option<bool> = None;
+
+    for (idx, ch) in text.char_indices() {
+        let is_ascii = ch.is_ascii();
+        match cur_ascii {
+            Some(prev) if prev != is_ascii => {
+                runs.push(TextRun {
+                    len: idx - start,
+                    font: if prev {
+                        typo.primary.clone()
+                    } else {
+                        typo.cjk.clone()
+                    },
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+                start = idx;
+                cur_ascii = Some(is_ascii);
+            }
+            None => cur_ascii = Some(is_ascii),
+            _ => {}
+        }
+    }
+
+    if start < text.len() {
+        let is_ascii = cur_ascii.unwrap_or(true);
+        runs.push(TextRun {
+            len: text.len() - start,
+            font: if is_ascii {
+                typo.primary.clone()
+            } else {
+                typo.cjk.clone()
+            },
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+
+    runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_presets_resolve_uniform_family_and_valid_weight() {
+        let sys_font = resolve_ui_font(UiFontPreset::System);
+        assert_eq!(sys_font.family.as_ref(), "Segoe UI Variable Text");
+        assert_eq!(sys_font.weight, FontWeight::SEMIBOLD);
+
+        let auto_font = resolve_ui_font(UiFontPreset::Auto);
+        assert!(!auto_font.family.is_empty());
+        assert!(auto_weight_ok(auto_font.weight));
+
+        let gs_typo = resolve_typography(UiFontPreset::GoogleSans, 400);
+        assert_eq!(gs_typo.cjk.weight, FontWeight(400.0));
+
+        let color: Hsla = rgba(palette::TEXT_PRIMARY).into();
+        let sample = "设置 - Google Chrome";
+        let runs = build_script_runs(sample, color, &gs_typo);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), sample.len());
+    }
+
+    fn auto_weight_ok(w: FontWeight) -> bool {
+        w.0 >= 400.0 && w.0 <= 700.0
     }
 }

@@ -50,7 +50,7 @@ use windows::{
 
 use crate::config::{
     BarConfig, CombineMode, InactiveCardStyle, ResolvedAlignment, ResolvedCombineMode,
-    SystemTaskbarSettings, TaskbarAlignment,
+    SystemTaskbarSettings, TaskbarAlignment, UiFontPreset,
 };
 
 static LAST_EXTERNAL_FG: AtomicIsize = AtomicIsize::new(0);
@@ -604,6 +604,15 @@ pub fn request_bar_settings_menu(
     const CMD_COMBINE_NEVER: usize = 23;
     const CMD_STYLE_CHARCOAL: usize = 30;
     const CMD_STYLE_MIST: usize = 31;
+    const CMD_FONT_AUTO: usize = 35;
+    const CMD_FONT_GOOGLE_SANS: usize = 34;
+    const CMD_FONT_INTER: usize = 39;
+    const CMD_FONT_MISANS: usize = 36;
+    const CMD_FONT_NOTO: usize = 37;
+    const CMD_FONT_SYSTEM: usize = 38;
+    const CMD_CJK_W_400: usize = 45;
+    const CMD_CJK_W_450: usize = 46;
+    const CMD_CJK_W_500: usize = 47;
     const CMD_TOGGLE_TAKEOVER: usize = 40;
     const CMD_QUIT_BAR: usize = 41;
 
@@ -694,6 +703,72 @@ pub fn request_bar_settings_menu(
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             }
 
+            append_menu_text(menu, MF_STRING | MF_GRAYED, 0, "界面字体");
+            append_menu_text(
+                menu,
+                checked(build_cfg.font_preset == UiFontPreset::Auto),
+                CMD_FONT_AUTO,
+                "自动探测 (优先 MiSans)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.font_preset == UiFontPreset::GoogleSans),
+                CMD_FONT_GOOGLE_SANS,
+                "Google Sans Flex (英文 + MiSans 中文)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.font_preset == UiFontPreset::Inter),
+                CMD_FONT_INTER,
+                "Inter (开源现代英文 + MiSans 中文)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.font_preset == UiFontPreset::MiSans),
+                CMD_FONT_MISANS,
+                "MiSans (中英统一)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.font_preset == UiFontPreset::NotoSansSC),
+                CMD_FONT_NOTO,
+                "Noto Sans SC (中英统一)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.font_preset == UiFontPreset::System),
+                CMD_FONT_SYSTEM,
+                "系统原生 (Segoe UI Variable)",
+            );
+
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+
+            append_menu_text(menu, MF_STRING | MF_GRAYED, 0, "中文字重 (CJK Weight)");
+            append_menu_text(
+                menu,
+                checked(build_cfg.cjk_font_weight <= 425),
+                CMD_CJK_W_400,
+                "较轻 400 (-100 / Regular)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.cjk_font_weight > 425 && build_cfg.cjk_font_weight < 475),
+                CMD_CJK_W_450,
+                "适中 450 (MiSans Medium)",
+            );
+            append_menu_text(
+                menu,
+                checked(build_cfg.cjk_font_weight >= 475),
+                CMD_CJK_W_500,
+                "同英文 500",
+            );
+
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+
             let takeover_label = if takeover_active {
                 "切换显示原生任务栏"
             } else {
@@ -715,6 +790,15 @@ pub fn request_bar_settings_menu(
                 CMD_COMBINE_NEVER => next.combine_mode = CombineMode::Never,
                 CMD_STYLE_CHARCOAL => next.inactive_card_style = InactiveCardStyle::SoftCharcoal,
                 CMD_STYLE_MIST => next.inactive_card_style = InactiveCardStyle::ClearMist,
+                CMD_FONT_AUTO => next.font_preset = UiFontPreset::Auto,
+                CMD_FONT_GOOGLE_SANS => next.font_preset = UiFontPreset::GoogleSans,
+                CMD_FONT_INTER => next.font_preset = UiFontPreset::Inter,
+                CMD_FONT_MISANS => next.font_preset = UiFontPreset::MiSans,
+                CMD_FONT_NOTO => next.font_preset = UiFontPreset::NotoSansSC,
+                CMD_FONT_SYSTEM => next.font_preset = UiFontPreset::System,
+                CMD_CJK_W_400 => next.cjk_font_weight = 400,
+                CMD_CJK_W_450 => next.cjk_font_weight = 450,
+                CMD_CJK_W_500 => next.cjk_font_weight = 500,
                 CMD_TOGGLE_TAKEOVER => {
                     BAR_TOGGLE_TAKEOVER_REQUESTED.store(true, Ordering::Release);
                     return;

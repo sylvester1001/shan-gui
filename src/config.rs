@@ -42,6 +42,21 @@ pub enum InactiveCardStyle {
     ClearMist,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontPreset {
+    #[default]
+    Auto,
+    #[serde(rename = "google_sans")]
+    GoogleSans,
+    Inter,
+    #[serde(rename = "misans")]
+    MiSans,
+    #[serde(rename = "noto_sans_sc")]
+    NotoSansSC,
+    System,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedAlignment {
     Left,
@@ -78,6 +93,8 @@ pub struct BarConfig {
     pub alignment: TaskbarAlignment,
     pub combine_mode: CombineMode,
     pub inactive_card_style: InactiveCardStyle,
+    pub font_preset: UiFontPreset,
+    pub cjk_font_weight: u16,
     pub edge_margin_x: f32,
     pub edge_margin_bottom: f32,
     pub workarea_gap: f32,
@@ -92,6 +109,8 @@ impl Default for BarConfig {
             alignment: TaskbarAlignment::Inherit,
             combine_mode: CombineMode::Inherit,
             inactive_card_style: InactiveCardStyle::SoftCharcoal,
+            font_preset: UiFontPreset::Auto,
+            cjk_font_weight: 400,
             edge_margin_x: 12.0,
             edge_margin_bottom: 8.0,
             workarea_gap: 0.0,
