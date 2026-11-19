@@ -6,7 +6,7 @@ use windows::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, IsIconic, IsWindow, SW_MINIMIZE,
-        SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+        SW_RESTORE, SetForegroundWindow, ShowWindow, ShowWindowAsync,
     },
 };
 
@@ -30,12 +30,25 @@ fn window_state_reached(hwnd: HWND, expected: ExpectedState) -> bool {
     }
 }
 
+/// Synchronous restore + focus. Unlike `ShowWindowAsync` (a posted message that UIPI drops for
+/// elevated windows), the synchronous `ShowWindow(SW_RESTORE)` was observed to restore minimized
+/// elevated windows, so elevated windows can still be brought to the front without a broker.
+/// (Synchronous *minimize* was verified NOT to work across integrity levels.)
+fn restore_and_focus_sync(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 /// Windows UIPI silently rejects `ShowWindowAsync` from a normal-integrity process against
-/// elevated (High) or SYSTEM windows (synchronous `ShowWindow` / `CloseWindow` and native taskbar
-/// UIA clicks were verified to be rejected too for elevated app windows). Verify shortly after
-/// the direct attempt and, if the window did not reach the expected state, delegate the click to
-/// the native taskbar button — this reliably raises the dimmed Secure Desktop UAC prompt.
-/// Reliable control of elevated app windows requires running this bar elevated as well.
+/// elevated (High) or SYSTEM windows. Verify shortly after the direct attempt and escalate:
+/// 1) (activate only) synchronous restore + focus, 2) delegate the click to the native taskbar
+/// button — this reliably raises the dimmed Secure Desktop UAC prompt.
+/// Minimizing elevated app windows requires an equally privileged helper (see the broker).
 fn spawn_uipi_fallback(hwnd_raw: isize, expected: ExpectedState) {
     let _ = std::thread::Builder::new()
         .name("uipi-fallback".into())
@@ -46,6 +59,14 @@ fn spawn_uipi_fallback(hwnd_raw: isize, expected: ExpectedState) {
                 return;
             }
             let target = build_native_target(hwnd);
+            if expected == ExpectedState::Foreground && !target.is_uac {
+                restore_and_focus_sync(hwnd);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                if window_state_reached(hwnd, expected) {
+                    log::info!("[uipi-fallback] sync restore+focus succeeded");
+                    return;
+                }
+            }
             log::info!("[uipi-fallback] delegating to native taskbar: {target:?}");
             crate::taskbar::tray_probe::invoke_native_taskbar_window(target);
         });
