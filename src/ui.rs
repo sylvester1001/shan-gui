@@ -58,6 +58,10 @@ mod palette {
     pub const INDICATOR_ACTIVE: u32 = 0x60a5faff;
     pub const INDICATOR_OPEN: u32 = 0xffffffbd;
     pub const BADGE_BG: u32 = 0x0f172a7a;
+
+    pub const UAC_URGENT_BG: u32 = 0xf59e0b30;
+    pub const UAC_URGENT_BORDER: u32 = 0xf59e0b70;
+    pub const INDICATOR_UAC: u32 = 0xf59e0bff;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +87,7 @@ pub struct IslandUiView {
     icon_cache: IconCache,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
-    last_snapshot: Vec<(isize, String, String, bool, bool, bool)>,
+    last_snapshot: WindowSnapshot,
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
 }
@@ -408,8 +412,10 @@ impl IslandUiView {
         }
     }
 
-    fn render_window_indicator(&self, is_active: bool, compact_dot: bool) -> AnyElement {
-        let (w, h, color) = if is_active {
+    fn render_window_indicator(&self, is_active: bool, is_uac: bool, compact_dot: bool) -> AnyElement {
+        let (w, h, color) = if is_uac {
+            (px(14.0), px(2.5), palette::INDICATOR_UAC)
+        } else if is_active {
             (px(14.0), px(2.5), palette::INDICATOR_ACTIVE)
         } else if compact_dot {
             (px(4.0), px(4.0), palette::INDICATOR_OPEN)
@@ -462,7 +468,12 @@ impl IslandUiView {
                 .flex_1()
         };
 
-        let styled = if is_active {
+        let styled = if item.is_uac {
+            sized
+                .bg(rgba(palette::UAC_URGENT_BG))
+                .border_1()
+                .border_color(rgba(palette::UAC_URGENT_BORDER))
+        } else if is_active {
             sized
                 .bg(active_bg)
                 .border_1()
@@ -502,7 +513,7 @@ impl IslandUiView {
                         typo,
                     )),
             )
-            .child(self.render_window_indicator(is_active, false))
+            .child(self.render_window_indicator(is_active, item.is_uac, false))
             .on_click(cx.listener(move |view, _, _, cx| {
                 let outcome = activate_or_toggle_minimize(hwnd_raw);
                 if view.apply_click_optimistic(hwnd_raw, outcome) {
@@ -551,7 +562,11 @@ impl IslandUiView {
 
         let side = self.card_height();
         let base = div().id(("app-group", group_elem_id));
-        let mut btn = if is_active {
+        let mut btn = if group.has_uac {
+            base.bg(rgba(palette::UAC_URGENT_BG))
+                .border_1()
+                .border_color(rgba(palette::UAC_URGENT_BORDER))
+        } else if is_active {
             base.bg(active_bg)
                 .border_1()
                 .border_color(rgba(palette::PILL_ACTIVE_BORDER))
@@ -572,7 +587,7 @@ impl IslandUiView {
         .justify_center()
         .flex_shrink_0()
         .child(icon_el)
-        .child(self.render_window_indicator(is_active, true))
+        .child(self.render_window_indicator(is_active, group.has_uac, true))
         .on_hover(cx.listener(move |view, hovered, _, _| {
             hover_tip::set_hovered(*hovered, &group_tip, view.bar_top_phys);
         }))
@@ -1183,7 +1198,9 @@ fn build_script_runs(text: &str, color: Hsla, typo: &Typography) -> Vec<TextRun>
     runs
 }
 
-fn snapshot_windows(items: &[TaskWindowItem]) -> Vec<(isize, String, String, bool, bool, bool)> {
+type WindowSnapshot = Vec<(isize, String, String, bool, bool, bool, bool)>;
+
+fn snapshot_windows(items: &[TaskWindowItem]) -> WindowSnapshot {
     items
         .iter()
         .map(|w| {
@@ -1193,6 +1210,7 @@ fn snapshot_windows(items: &[TaskWindowItem]) -> Vec<(isize, String, String, boo
                 w.title.clone(),
                 w.is_active,
                 w.is_minimized,
+                w.is_uac,
                 w.icon.is_some(),
             )
         })
@@ -1245,6 +1263,7 @@ mod tests {
             title: format!("win-{hwnd_raw}"),
             is_active,
             is_minimized,
+            is_uac: false,
             icon: None,
         }
     }

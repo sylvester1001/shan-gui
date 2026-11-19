@@ -23,7 +23,11 @@ use windows::{
     core::w,
 };
 
-use crate::taskbar::{flyout, pinned::dismiss_active_flyout};
+use crate::taskbar::{
+    flyout,
+    pinned::dismiss_active_flyout,
+    win_list::{NativeButtonTarget, native_button_matches},
+};
 use crate::win32::{FLYOUT_NONE, current_foreground_flyout};
 
 pub fn spawn_tray_probe_once() {
@@ -143,6 +147,65 @@ pub fn invoke_tray_overflow(bar_top: Option<i32>) {
             }
         })
         .ok();
+}
+
+/// Delegates a click to the matching native `Taskbar.TaskListButton` on `Shell_TrayWnd` via UIA
+/// `InvokePattern`. Used when UIPI blocks direct activation of elevated / SYSTEM (UAC) windows:
+/// Explorer then performs the activation itself, including raising the dimmed UAC prompt.
+pub fn invoke_native_taskbar_window(target: NativeButtonTarget) {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _guard = ComUninit(hr.is_ok());
+
+    let Ok(uia) =
+        (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return;
+    };
+    let Ok(tray_hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
+        return;
+    };
+    if tray_hwnd.is_invalid() {
+        return;
+    }
+    let Ok(root) = (unsafe { uia.ElementFromHandle(tray_hwnd) }) else {
+        return;
+    };
+    let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
+        return;
+    };
+    let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+        return;
+    };
+
+    let count = unsafe { arr.Length().unwrap_or(0) };
+    for i in 0..count {
+        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let class_name = unsafe { el.CurrentClassName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        if !class_name.contains("TaskListButton") {
+            continue;
+        }
+        let name = unsafe { el.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let auto_id = unsafe { el.CurrentAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        if !native_button_matches(&name, &auto_id, &target) {
+            continue;
+        }
+        if let Ok(pat) =
+            unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+        {
+            let res = unsafe { pat.Invoke() };
+            log::info!("[native-taskbar] Invoke(\"{name}\") -> {res:?}");
+            return;
+        }
+    }
+    log::warn!("[native-taskbar] no matching TaskListButton for {target:?}");
 }
 
 fn probe_native_tray_uia() {

@@ -101,6 +101,8 @@ pub struct TaskWindowItem {
     pub title: String,
     pub is_active: bool,
     pub is_minimized: bool,
+    /// `consent.exe` UAC prompt waiting for confirmation (SYSTEM integrity).
+    pub is_uac: bool,
     pub icon: Option<Arc<RenderImage>>,
 }
 
@@ -111,6 +113,7 @@ pub struct TaskAppGroup {
     pub is_active: bool,
     pub any_minimized: bool,
     pub all_minimized: bool,
+    pub has_uac: bool,
     pub icon: Option<Arc<RenderImage>>,
     pub windows: Vec<TaskWindowItem>,
 }
@@ -134,6 +137,7 @@ pub fn group_windows_by_app(items: &[TaskWindowItem]) -> Vec<TaskAppGroup> {
             }
             group.any_minimized |= item.is_minimized;
             group.all_minimized &= item.is_minimized;
+            group.has_uac |= item.is_uac;
             group.windows.push(item.clone());
         } else {
             let idx = groups.len();
@@ -144,6 +148,7 @@ pub fn group_windows_by_app(items: &[TaskWindowItem]) -> Vec<TaskAppGroup> {
                 is_active: item.is_active,
                 any_minimized: item.is_minimized,
                 all_minimized: item.is_minimized,
+                has_uac: item.is_uac,
                 icon: item.icon.clone(),
                 windows: vec![item.clone()],
             });
@@ -511,12 +516,17 @@ pub fn enumerate_taskbar_windows(
             let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
             let is_active = hwnd_raw == active_hwnd_raw && !is_minimized;
             let (app_key, icon) = cache.resolve_app_key_and_icon(hwnd, &class_name, &live_set);
+            let exe_path = cache
+                .resolve_identity(hwnd, &class_name, &live_set)
+                .exe_path;
+            let is_uac = is_uac_window(exe_path.as_deref(), &class_name, &title);
             TaskWindowItem {
                 hwnd_raw,
                 app_key,
                 title,
                 is_active,
                 is_minimized,
+                is_uac,
                 icon,
             }
         })
@@ -530,12 +540,113 @@ pub enum ClickOutcome {
     Ignored,
 }
 
+/// Detects the UAC consent prompt (`consent.exe`, SYSTEM integrity). When the process path is
+/// unreadable we fall back to the dialog class + localized title.
+fn is_uac_window(exe_path: Option<&str>, class_name: &str, title: &str) -> bool {
+    if let Some(path) = exe_path {
+        return path.to_ascii_lowercase().ends_with("\\consent.exe");
+    }
+    let uac_title = UAC_TITLES.iter().any(|t| title.contains(t));
+    uac_title && matches!(class_name, "#32770" | "Credential Dialog Xaml Host")
+}
+
+const UAC_TITLES: [&str; 2] = ["用户帐户控制", "User Account Control"];
+
+/// Target description used to find the matching button on the native `Shell_TrayWnd`.
+#[derive(Clone, Debug)]
+pub struct NativeButtonTarget {
+    pub title: String,
+    pub exe_file_name: Option<String>,
+    pub aumid: Option<String>,
+    pub is_uac: bool,
+}
+
+/// Decide whether a native taskbar button (UIA `Name` / `AutomationId`) belongs to `target`.
+pub fn native_button_matches(name: &str, auto_id: &str, target: &NativeButtonTarget) -> bool {
+    let name_l = name.to_lowercase();
+    let id_l = auto_id.to_lowercase();
+    if target.is_uac {
+        return UAC_TITLES.iter().any(|t| name_l.contains(&t.to_lowercase()))
+            || id_l.contains("consent");
+    }
+    let title_l = target.title.to_lowercase();
+    if !title_l.is_empty() && name_l.contains(&title_l) {
+        return true;
+    }
+    if let Some(aumid) = target.aumid.as_deref() {
+        if !aumid.is_empty() && id_l.contains(&aumid.to_lowercase()) {
+            return true;
+        }
+    }
+    if let Some(file) = target.exe_file_name.as_deref() {
+        if !file.is_empty() && id_l.contains(&file.to_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedState {
+    Foreground,
+    Minimized,
+}
+
+fn build_native_target(hwnd: HWND) -> NativeButtonTarget {
+    let class_name = get_window_class(hwnd);
+    let title = get_window_title(hwnd);
+    let ident = query_window_identity(hwnd, &class_name);
+    let exe_file_name = ident
+        .exe_path
+        .as_deref()
+        .and_then(|p| p.rsplit('\\').next())
+        .map(str::to_string);
+    let is_uac = is_uac_window(ident.exe_path.as_deref(), &class_name, &title);
+    NativeButtonTarget {
+        title,
+        exe_file_name,
+        aumid: ident.aumid,
+        is_uac,
+    }
+}
+
+/// Windows UIPI silently rejects `ShowWindowAsync` / `SetForegroundWindow` from a normal-integrity
+/// process against elevated (High) or SYSTEM windows. Verify shortly after our direct attempt and,
+/// if the window did not reach the expected state, delegate the click to the native taskbar
+/// button (Explorer holds UIAccess), which also raises the dimmed Secure Desktop UAC prompt.
+fn spawn_uipi_fallback(hwnd_raw: isize, expected: ExpectedState) {
+    let _ = std::thread::Builder::new()
+        .name("uipi-fallback".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            let hwnd = HWND(hwnd_raw as *mut _);
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    return;
+                }
+                let reached = match expected {
+                    ExpectedState::Foreground => {
+                        !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd
+                    }
+                    ExpectedState::Minimized => IsIconic(hwnd).as_bool(),
+                };
+                if reached {
+                    return;
+                }
+            }
+            let target = build_native_target(hwnd);
+            log::info!("[uipi-fallback] delegating to native taskbar: {target:?}");
+            crate::taskbar::tray_probe::invoke_native_taskbar_window(target);
+        });
+}
+
 pub fn activate_or_toggle_minimize(hwnd_raw: isize) -> ClickOutcome {
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return ClickOutcome::Ignored;
         }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
         let last_ext = LAST_EXTERNAL_FG.load(Ordering::Relaxed);
         let was_foreground = (fg.0 as isize == hwnd_raw)
@@ -544,6 +655,7 @@ pub fn activate_or_toggle_minimize(hwnd_raw: isize) -> ClickOutcome {
         if was_foreground && !IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
+            spawn_uipi_fallback(hwnd_raw, ExpectedState::Minimized);
             return ClickOutcome::Minimized;
         }
 
@@ -552,6 +664,7 @@ pub fn activate_or_toggle_minimize(hwnd_raw: isize) -> ClickOutcome {
         }
         let _ = SetForegroundWindow(hwnd);
         LAST_EXTERNAL_FG.store(hwnd_raw, Ordering::Relaxed);
+        spawn_uipi_fallback(hwnd_raw, ExpectedState::Foreground);
         ClickOutcome::Activated
     }
 }
@@ -681,6 +794,7 @@ pub fn activate_window_foreground(hwnd_raw: isize) {
         let _ = SetForegroundWindow(hwnd);
         LAST_EXTERNAL_FG.store(hwnd_raw, Ordering::Relaxed);
     }
+    spawn_uipi_fallback(hwnd_raw, ExpectedState::Foreground);
 }
 
 pub fn request_window_context_menu(_owner_ui_hwnd_raw: isize, target_hwnd_raw: isize) {
@@ -1091,8 +1205,12 @@ fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
             return false;
         }
 
+        // Minimized windows may report degenerate rects; only filter zero-size visible ones.
         let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_ok() && ((rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0) {
+        if !IsIconic(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rc).is_ok()
+            && ((rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0)
+        {
             return false;
         }
 
@@ -1436,8 +1554,40 @@ mod tests {
             title: title.to_string(),
             is_active: active,
             is_minimized: minimized,
+            is_uac: false,
             icon: None,
         }
+    }
+
+    #[test]
+    fn uac_window_detection_by_exe_or_dialog_title() {
+        assert!(is_uac_window(Some(r"C:\Windows\System32\consent.exe"), "", ""));
+        assert!(!is_uac_window(Some(r"C:\Windows\System32\taskmgr.exe"), "#32770", "用户帐户控制"));
+        assert!(is_uac_window(None, "Credential Dialog Xaml Host", "用户帐户控制"));
+        assert!(is_uac_window(None, "#32770", "User Account Control"));
+        assert!(!is_uac_window(None, "#32770", "Properties"));
+    }
+
+    #[test]
+    fn native_button_matching_prefers_uac_then_title_then_exe() {
+        let uac = NativeButtonTarget {
+            title: "用户帐户控制".into(),
+            exe_file_name: Some("consent.exe".into()),
+            aumid: None,
+            is_uac: true,
+        };
+        assert!(native_button_matches("用户帐户控制 - 1 个运行窗口", "Appid: x", &uac));
+        assert!(!native_button_matches("Firefox", "Appid: firefox.exe", &uac));
+
+        let tm = NativeButtonTarget {
+            title: "Task Manager".into(),
+            exe_file_name: Some("Taskmgr.exe".into()),
+            aumid: None,
+            is_uac: false,
+        };
+        assert!(native_button_matches("Task Manager - 1 running window", "", &tm));
+        assert!(native_button_matches("任务管理器", "Appid: C:\\Windows\\System32\\taskmgr.exe", &tm));
+        assert!(!native_button_matches("Firefox", "Appid: firefox.exe", &tm));
     }
 
     #[test]
