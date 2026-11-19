@@ -28,7 +28,7 @@ use windows::{
 use crate::taskbar::{
     flyout,
     pinned::dismiss_active_flyout,
-    win_list::{NativeButtonTarget, native_button_exact, native_button_matches},
+    tasks::{NativeButtonTarget, native_button_exact, native_button_matches},
 };
 use crate::win32::{FLYOUT_NONE, current_foreground_flyout};
 

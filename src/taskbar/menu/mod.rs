@@ -1,0 +1,8 @@
+//! Native Win32 popup menus opened from the bar.
+
+mod bar_menu;
+mod popup;
+mod window_menu;
+
+pub use bar_menu::{request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions};
+pub use window_menu::{request_group_window_picker, request_window_context_menu};

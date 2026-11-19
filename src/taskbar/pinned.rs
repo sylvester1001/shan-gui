@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_ESCAPE, VK_LWIN, VK_S,
 };
 
-use super::win_list::extract_file_icon;
+use super::tasks::extract_file_icon;
 
 #[derive(Clone, Debug)]
 pub enum PinnedAction {

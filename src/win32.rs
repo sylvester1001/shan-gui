@@ -163,7 +163,7 @@ unsafe extern "system" fn ui_subclass_proc(
         WM_ACTIVATE => {
             // Capture the previously active external window before our bar took focus.
             if (wparam.0 & 0xFFFF) != 0 && lparam.0 != 0 {
-                crate::taskbar::win_list::record_external_foreground(lparam.0);
+                crate::taskbar::tasks::record_external_foreground(lparam.0);
             }
         }
         WM_MOUSELEAVE => {

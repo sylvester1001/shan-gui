@@ -1,9 +1,10 @@
 pub mod flyout;
 pub mod fullscreen;
 pub mod hover_tip;
+pub mod menu;
 pub mod pinned;
 pub mod plugin;
 pub mod shell_bar;
 pub mod sys_controls;
+pub mod tasks;
 pub mod tray_probe;
-pub mod win_list;
