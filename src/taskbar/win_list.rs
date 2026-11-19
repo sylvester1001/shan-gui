@@ -555,13 +555,20 @@ const UAC_TITLES: [&str; 2] = ["用户帐户控制", "User Account Control"];
 /// Target description used to find the matching button on the native `Shell_TrayWnd`.
 #[derive(Clone, Debug)]
 pub struct NativeButtonTarget {
+    pub hwnd_raw: isize,
     pub title: String,
     pub exe_file_name: Option<String>,
     pub aumid: Option<String>,
     pub is_uac: bool,
 }
 
-/// Decide whether a native taskbar button (UIA `Name` / `AutomationId`) belongs to `target`.
+/// Win11 native per-window task buttons expose `AutomationId = "Window: 0x<hwnd>"`.
+pub fn native_button_exact(auto_id: &str, target: &NativeButtonTarget) -> bool {
+    auto_id.eq_ignore_ascii_case(&format!("Window: 0x{:x}", target.hwnd_raw))
+}
+
+/// Fuzzy fallback: decide whether a native taskbar button (UIA `Name` / `AutomationId`)
+/// belongs to `target` when the exact window id is not exposed (e.g. grouped buttons).
 pub fn native_button_matches(name: &str, auto_id: &str, target: &NativeButtonTarget) -> bool {
     let name_l = name.to_lowercase();
     let id_l = auto_id.to_lowercase();
@@ -570,7 +577,9 @@ pub fn native_button_matches(name: &str, auto_id: &str, target: &NativeButtonTar
             || id_l.contains("consent");
     }
     let title_l = target.title.to_lowercase();
-    if !title_l.is_empty() && name_l.contains(&title_l) {
+    if !title_l.is_empty()
+        && (name_l == title_l || name_l.starts_with(&format!("{title_l} - ")))
+    {
         return true;
     }
     if let Some(aumid) = target.aumid.as_deref() {
@@ -603,6 +612,7 @@ fn build_native_target(hwnd: HWND) -> NativeButtonTarget {
         .map(str::to_string);
     let is_uac = is_uac_window(ident.exe_path.as_deref(), &class_name, &title);
     NativeButtonTarget {
+        hwnd_raw: hwnd.0 as isize,
         title,
         exe_file_name,
         aumid: ident.aumid,
@@ -610,29 +620,29 @@ fn build_native_target(hwnd: HWND) -> NativeButtonTarget {
     }
 }
 
-/// Windows UIPI silently rejects `ShowWindowAsync` / `SetForegroundWindow` from a normal-integrity
-/// process against elevated (High) or SYSTEM windows. Verify shortly after our direct attempt and,
-/// if the window did not reach the expected state, delegate the click to the native taskbar
-/// button (Explorer holds UIAccess), which also raises the dimmed Secure Desktop UAC prompt.
+fn window_state_reached(hwnd: HWND, expected: ExpectedState) -> bool {
+    unsafe {
+        match expected {
+            ExpectedState::Foreground => !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd,
+            ExpectedState::Minimized => IsIconic(hwnd).as_bool(),
+        }
+    }
+}
+
+/// Windows UIPI silently rejects `ShowWindowAsync` from a normal-integrity process against
+/// elevated (High) or SYSTEM windows (synchronous `ShowWindow` / `CloseWindow` and native taskbar
+/// UIA clicks were verified to be rejected too for elevated app windows). Verify shortly after
+/// the direct attempt and, if the window did not reach the expected state, delegate the click to
+/// the native taskbar button — this reliably raises the dimmed Secure Desktop UAC prompt.
+/// Reliable control of elevated app windows requires running this bar elevated as well.
 fn spawn_uipi_fallback(hwnd_raw: isize, expected: ExpectedState) {
     let _ = std::thread::Builder::new()
         .name("uipi-fallback".into())
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(180));
             let hwnd = HWND(hwnd_raw as *mut _);
-            unsafe {
-                if !IsWindow(Some(hwnd)).as_bool() {
-                    return;
-                }
-                let reached = match expected {
-                    ExpectedState::Foreground => {
-                        !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd
-                    }
-                    ExpectedState::Minimized => IsIconic(hwnd).as_bool(),
-                };
-                if reached {
-                    return;
-                }
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || window_state_reached(hwnd, expected) {
+                return;
             }
             let target = build_native_target(hwnd);
             log::info!("[uipi-fallback] delegating to native taskbar: {target:?}");
@@ -1571,6 +1581,7 @@ mod tests {
     #[test]
     fn native_button_matching_prefers_uac_then_title_then_exe() {
         let uac = NativeButtonTarget {
+            hwnd_raw: 0x1,
             title: "用户帐户控制".into(),
             exe_file_name: Some("consent.exe".into()),
             aumid: None,
@@ -1580,14 +1591,28 @@ mod tests {
         assert!(!native_button_matches("Firefox", "Appid: firefox.exe", &uac));
 
         let tm = NativeButtonTarget {
+            hwnd_raw: 0x110886,
             title: "Task Manager".into(),
             exe_file_name: Some("Taskmgr.exe".into()),
             aumid: None,
             is_uac: false,
         };
+        assert!(native_button_exact("Window: 0x110886", &tm));
+        assert!(!native_button_exact("Window: 0x30c12", &tm));
         assert!(native_button_matches("Task Manager - 1 running window", "", &tm));
         assert!(native_button_matches("任务管理器", "Appid: C:\\Windows\\System32\\taskmgr.exe", &tm));
         assert!(!native_button_matches("Firefox", "Appid: firefox.exe", &tm));
+
+        // "PowerShell" must not fuzzy-match the elevated "管理员:PowerShell" button.
+        let ps = NativeButtonTarget {
+            hwnd_raw: 0x30c12,
+            title: "PowerShell".into(),
+            exe_file_name: None,
+            aumid: None,
+            is_uac: false,
+        };
+        assert!(native_button_matches("PowerShell - 2 个运行窗口", "Window: 0x30c12", &ps));
+        assert!(!native_button_matches("管理员:PowerShell - 2 个运行窗口", "Window: 0xa12ea", &ps));
     }
 
     #[test]

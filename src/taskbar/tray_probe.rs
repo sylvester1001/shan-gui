@@ -14,8 +14,10 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
-                UIA_InvokePatternId,
+                CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+                IUIAutomationLegacyIAccessiblePattern, TreeScope_Descendants,
+                UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+                UIA_SelectionItemPatternId, UIA_TogglePatternId,
             },
             WindowsAndMessaging::{FindWindowW, IsWindowVisible},
         },
@@ -26,7 +28,7 @@ use windows::{
 use crate::taskbar::{
     flyout,
     pinned::dismiss_active_flyout,
-    win_list::{NativeButtonTarget, native_button_matches},
+    win_list::{NativeButtonTarget, native_button_exact, native_button_matches},
 };
 use crate::win32::{FLYOUT_NONE, current_foreground_flyout};
 
@@ -178,6 +180,9 @@ pub fn invoke_native_taskbar_window(target: NativeButtonTarget) {
     };
 
     let count = unsafe { arr.Length().unwrap_or(0) };
+    let mut dump: Vec<String> = Vec::new();
+    let mut exact: Option<(IUIAutomationElement, String, String)> = None;
+    let mut fuzzy: Option<(IUIAutomationElement, String, String)> = None;
     for i in 0..count {
         let Ok(el) = (unsafe { arr.GetElement(i) }) else {
             continue;
@@ -185,27 +190,64 @@ pub fn invoke_native_taskbar_window(target: NativeButtonTarget) {
         let class_name = unsafe { el.CurrentClassName() }
             .map(|b| b.to_string())
             .unwrap_or_default();
-        if !class_name.contains("TaskListButton") {
-            continue;
-        }
         let name = unsafe { el.CurrentName() }
             .map(|b| b.to_string())
             .unwrap_or_default();
         let auto_id = unsafe { el.CurrentAutomationId() }
             .map(|b| b.to_string())
             .unwrap_or_default();
-        if !native_button_matches(&name, &auto_id, &target) {
+        if !name.is_empty() || !auto_id.is_empty() {
+            dump.push(format!("{class_name} | {auto_id} | {name}"));
+        }
+        if !class_name.contains("TaskListButton") {
             continue;
         }
-        if let Ok(pat) =
-            unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-        {
-            let res = unsafe { pat.Invoke() };
-            log::info!("[native-taskbar] Invoke(\"{name}\") -> {res:?}");
-            return;
+        if native_button_exact(&auto_id, &target) {
+            exact = Some((el, auto_id, name));
+            break;
+        }
+        if fuzzy.is_none() && native_button_matches(&name, &auto_id, &target) {
+            fuzzy = Some((el, auto_id, name));
         }
     }
-    log::warn!("[native-taskbar] no matching TaskListButton for {target:?}");
+
+    if let Some((el, auto_id, name)) = exact.or(fuzzy) {
+        let how = activate_uia_element(&el);
+        log::info!("[native-taskbar] id=\"{auto_id}\" name=\"{name}\" -> {how}");
+        return;
+    }
+    log::warn!(
+        "[native-taskbar] no matching button for {target:?}; UIA descendants={count}, named={}:\n{}",
+        dump.len(),
+        dump.iter().take(120).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Activates a native taskbar button: `InvokePattern` first, then `LegacyIAccessible`'s
+/// default action. Returns a human-readable outcome (including supported patterns on failure).
+fn activate_uia_element(el: &IUIAutomationElement) -> String {
+    if let Ok(pat) =
+        unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+    {
+        return format!("Invoke {:?}", unsafe { pat.Invoke() });
+    }
+    if let Ok(pat) = unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        )
+    } {
+        return format!("Legacy DoDefaultAction {:?}", unsafe { pat.DoDefaultAction() });
+    }
+    let supported: Vec<&str> = [
+        ("Toggle", UIA_TogglePatternId),
+        ("ExpandCollapse", UIA_ExpandCollapsePatternId),
+        ("SelectionItem", UIA_SelectionItemPatternId),
+    ]
+    .into_iter()
+    .filter(|(_, id)| unsafe { el.GetCurrentPattern(*id) }.is_ok())
+    .map(|(n, _)| n)
+    .collect();
+    format!("no Invoke/Legacy pattern; supported={supported:?}")
 }
 
 fn probe_native_tray_uia() {
