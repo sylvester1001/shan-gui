@@ -1,6 +1,6 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, Font, FontFallbacks, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -25,7 +25,7 @@ use crate::{
             toggle_quick_settings,
         },
         win_list::{
-            IconCache, TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize,
+            ClickOutcome, IconCache, TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize,
             enumerate_taskbar_windows, group_windows_by_app_ordered, request_bar_settings_menu,
             request_group_window_picker, request_window_context_menu, stabilize_window_order,
             take_bar_config_dirty, take_bar_menu_actions,
@@ -36,13 +36,14 @@ use crate::{
 mod palette {
     pub const TEXT_PRIMARY: u32 = 0xf8fafcff;
     pub const TEXT_SECONDARY: u32 = 0xffffffc8;
-    pub const TEXT_MUTED: u32 = 0xffffffa2;
 
     pub const ICON_HOVER_BG: u32 = 0x0f172a19;
+    pub const ICON_ACTIVE_HOVER_BG: u32 = 0x0f172a2f;
     pub const ICON_PRESSED_BG: u32 = 0x0f172a30;
     pub const ICON_ACTIVE_BG: u32 = 0x0f172a29;
 
     pub const PILL_ACTIVE_BG: u32 = 0x0f172a2e;
+    pub const PILL_ACTIVE_HOVER_BG: u32 = 0x0f172a34;
     pub const PILL_ACTIVE_BORDER: u32 = 0xffffff18;
     pub const PILL_HOVER_BG: u32 = 0x0f172a21;
     pub const PILL_PRESSED_BG: u32 = 0x0f172a38;
@@ -59,6 +60,13 @@ mod palette {
     pub const BADGE_BG: u32 = 0x0f172a7a;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingFocus {
+    hwnd_raw: isize,
+    expect_active: bool,
+    deadline: Instant,
+}
+
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
@@ -71,6 +79,7 @@ pub struct IslandUiView {
     windows: Vec<TaskWindowItem>,
     window_order: Vec<isize>,
     app_order: Vec<String>,
+    pending_focus: Option<PendingFocus>,
     icon_cache: IconCache,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
@@ -177,6 +186,7 @@ impl IslandUiView {
             windows: Vec::new(),
             window_order: Vec::new(),
             app_order: Vec::new(),
+            pending_focus: None,
             icon_cache: IconCache::default(),
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
@@ -214,22 +224,31 @@ impl IslandUiView {
         }
     }
 
+    fn apply_click_optimistic(&mut self, hwnd_raw: isize, outcome: ClickOutcome) -> bool {
+        let expect_active = match outcome {
+            ClickOutcome::Activated => true,
+            ClickOutcome::Minimized => false,
+            ClickOutcome::Ignored => return false,
+        };
+        self.pending_focus = Some(PendingFocus {
+            hwnd_raw,
+            expect_active,
+            deadline: Instant::now() + Duration::from_millis(260),
+        });
+        apply_focus_override(&mut self.windows, hwnd_raw, expect_active);
+        let next_snap = snapshot_windows(&self.windows);
+        let changed = next_snap != self.last_snapshot;
+        if changed {
+            self.last_snapshot = next_snap;
+        }
+        changed
+    }
+
     fn refresh_windows(&mut self) -> bool {
         let raw = enumerate_taskbar_windows(self.ui_hwnd_raw, &mut self.icon_cache);
-        let items = stabilize_window_order(&mut self.window_order, raw);
-        let next_snap: Vec<(isize, String, String, bool, bool, bool)> = items
-            .iter()
-            .map(|w| {
-                (
-                    w.hwnd_raw,
-                    w.app_key.clone(),
-                    w.title.clone(),
-                    w.is_active,
-                    w.is_minimized,
-                    w.icon.is_some(),
-                )
-            })
-            .collect();
+        let mut items = stabilize_window_order(&mut self.window_order, raw);
+        reconcile_pending_focus(&mut self.pending_focus, &mut items, Instant::now());
+        let next_snap = snapshot_windows(&items);
 
         let changed = next_snap != self.last_snapshot;
         if changed {
@@ -416,19 +435,17 @@ impl IslandUiView {
         typo: &Typography,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover_bg: Hsla = rgba(palette::PILL_HOVER_BG).into();
-        let pressed_bg: Hsla = rgba(palette::PILL_PRESSED_BG).into();
-        let active_bg: Hsla = rgba(palette::PILL_ACTIVE_BG).into();
-
         let hwnd_raw = item.hwnd_raw;
         let is_active = item.is_active;
-        let is_min = item.is_minimized;
 
-        let text_color = if is_active || !is_min {
-            palette::TEXT_PRIMARY
+        let hover_bg: Hsla = rgba(if is_active {
+            palette::PILL_ACTIVE_HOVER_BG
         } else {
-            palette::TEXT_MUTED
-        };
+            palette::PILL_HOVER_BG
+        })
+        .into();
+        let pressed_bg: Hsla = rgba(palette::PILL_PRESSED_BG).into();
+        let active_bg: Hsla = rgba(palette::PILL_ACTIVE_BG).into();
 
         let icon_el = self.render_app_icon(&item.icon, &item.title, 24.0);
         let sized = if centered {
@@ -481,14 +498,14 @@ impl IslandUiView {
                     .overflow_hidden()
                     .child(self.crisp_label(
                         SharedString::from(item.title.clone()),
-                        text_color,
+                        palette::TEXT_PRIMARY,
                         typo,
                     )),
             )
             .child(self.render_window_indicator(is_active, false))
             .on_click(cx.listener(move |view, _, _, cx| {
-                activate_or_toggle_minimize(hwnd_raw);
-                if view.refresh_windows() {
+                let outcome = activate_or_toggle_minimize(hwnd_raw);
+                if view.apply_click_optimistic(hwnd_raw, outcome) {
                     cx.notify();
                 }
             }))
@@ -506,14 +523,19 @@ impl IslandUiView {
         group: &TaskAppGroup,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
-        let pressed_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
-        let active_bg: Hsla = rgba(palette::ICON_ACTIVE_BG).into();
-
         let primary_hwnd = group.windows[0].hwnd_raw;
         let is_multi = group.windows.len() > 1;
         let win_count = group.windows.len();
         let is_active = group.is_active;
+
+        let hover_bg: Hsla = rgba(if is_active {
+            palette::ICON_ACTIVE_HOVER_BG
+        } else {
+            palette::ICON_HOVER_BG
+        })
+        .into();
+        let pressed_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
+        let active_bg: Hsla = rgba(palette::ICON_ACTIVE_BG).into();
         let entries_left: Vec<(isize, String, bool)> = group
             .windows
             .iter()
@@ -557,8 +579,8 @@ impl IslandUiView {
         .on_click(cx.listener(move |view, _, _, cx| {
             hover_tip::hide_now();
             if entries_left.len() <= 1 {
-                activate_or_toggle_minimize(primary_hwnd);
-                if view.refresh_windows() {
+                let outcome = activate_or_toggle_minimize(primary_hwnd);
+                if view.apply_click_optimistic(primary_hwnd, outcome) {
                     cx.notify();
                 }
             } else {
@@ -1161,9 +1183,105 @@ fn build_script_runs(text: &str, color: Hsla, typo: &Typography) -> Vec<TextRun>
     runs
 }
 
+fn snapshot_windows(items: &[TaskWindowItem]) -> Vec<(isize, String, String, bool, bool, bool)> {
+    items
+        .iter()
+        .map(|w| {
+            (
+                w.hwnd_raw,
+                w.app_key.clone(),
+                w.title.clone(),
+                w.is_active,
+                w.is_minimized,
+                w.icon.is_some(),
+            )
+        })
+        .collect()
+}
+
+fn apply_focus_override(items: &mut [TaskWindowItem], hwnd_raw: isize, expect_active: bool) {
+    for w in items.iter_mut() {
+        if expect_active {
+            w.is_active = w.hwnd_raw == hwnd_raw;
+            if w.is_active {
+                w.is_minimized = false;
+            }
+        } else if w.hwnd_raw == hwnd_raw {
+            w.is_active = false;
+            w.is_minimized = true;
+        }
+    }
+}
+
+/// Suppress stale foreground/iconic snapshots briefly after async click activation/minimize.
+fn reconcile_pending_focus(
+    pending: &mut Option<PendingFocus>,
+    items: &mut [TaskWindowItem],
+    now: Instant,
+) {
+    let Some(p) = *pending else {
+        return;
+    };
+    let settled = items
+        .iter()
+        .find(|w| w.hwnd_raw == p.hwnd_raw)
+        .map(|w| w.is_active == p.expect_active)
+        .unwrap_or(true);
+    if settled || now >= p.deadline {
+        *pending = None;
+        return;
+    }
+    apply_focus_override(items, p.hwnd_raw, p.expect_active);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_item(hwnd_raw: isize, is_active: bool, is_minimized: bool) -> TaskWindowItem {
+        TaskWindowItem {
+            hwnd_raw,
+            app_key: format!("app-{hwnd_raw}"),
+            title: format!("win-{hwnd_raw}"),
+            is_active,
+            is_minimized,
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn pending_focus_suppresses_stale_poll_until_settled_or_expired() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(260);
+        let mut pending = Some(PendingFocus {
+            hwnd_raw: 2,
+            expect_active: true,
+            deadline,
+        });
+
+        // Stale poll still shows window 1 active and window 2 minimized: hold optimistic state.
+        let mut stale = vec![fake_item(1, true, false), fake_item(2, false, true)];
+        reconcile_pending_focus(&mut pending, &mut stale, now + Duration::from_millis(50));
+        assert!(pending.is_some());
+        assert!(!stale[0].is_active);
+        assert!(stale[1].is_active && !stale[1].is_minimized);
+
+        // Once OS poll reflects window 2 active, pending focus clears cleanly.
+        let mut settled = vec![fake_item(1, false, false), fake_item(2, true, false)];
+        reconcile_pending_focus(&mut pending, &mut settled, now + Duration::from_millis(120));
+        assert!(pending.is_none());
+
+        // Expired pending focus also clears cleanly without forcing stale state.
+        let mut expired_pending = Some(PendingFocus {
+            hwnd_raw: 2,
+            expect_active: true,
+            deadline,
+        });
+        let mut still_old = vec![fake_item(1, true, false), fake_item(2, false, true)];
+        reconcile_pending_focus(&mut expired_pending, &mut still_old, deadline);
+        assert!(expired_pending.is_none());
+        assert!(still_old[0].is_active);
+    }
 
     #[test]
     fn font_presets_resolve_uniform_family_and_valid_weight() {

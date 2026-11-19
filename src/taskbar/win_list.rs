@@ -523,11 +523,18 @@ pub fn enumerate_taskbar_windows(
         .collect()
 }
 
-pub fn activate_or_toggle_minimize(hwnd_raw: isize) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickOutcome {
+    Activated,
+    Minimized,
+    Ignored,
+}
+
+pub fn activate_or_toggle_minimize(hwnd_raw: isize) -> ClickOutcome {
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
-            return;
+            return ClickOutcome::Ignored;
         }
         let fg = GetForegroundWindow();
         let last_ext = LAST_EXTERNAL_FG.load(Ordering::Relaxed);
@@ -537,7 +544,7 @@ pub fn activate_or_toggle_minimize(hwnd_raw: isize) {
         if was_foreground && !IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
-            return;
+            return ClickOutcome::Minimized;
         }
 
         if IsIconic(hwnd).as_bool() {
@@ -545,6 +552,7 @@ pub fn activate_or_toggle_minimize(hwnd_raw: isize) {
         }
         let _ = SetForegroundWindow(hwnd);
         LAST_EXTERNAL_FG.store(hwnd_raw, Ordering::Relaxed);
+        ClickOutcome::Activated
     }
 }
 
