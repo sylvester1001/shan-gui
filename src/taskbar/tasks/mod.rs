@@ -3,6 +3,7 @@
 //! Layers (low → high): `win_util` → `identity` / `icons` → `uac` → `enumerate`;
 //! `model` is pure data; `control` performs activation / minimize.
 
+mod action;
 mod control;
 mod enumerate;
 mod foreground;
@@ -12,7 +13,8 @@ mod model;
 mod uac;
 mod win_util;
 
-pub use control::{activate_or_toggle_minimize, activate_window_foreground};
+pub use action::WindowAction;
+pub use control::{activate_or_toggle_minimize, activate_window_foreground, perform_action};
 pub use enumerate::enumerate_taskbar_windows;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
 pub use icons::{IconCache, extract_file_icon};

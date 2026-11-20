@@ -2,22 +2,14 @@
 
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, IsIconic, IsWindow, SW_MINIMIZE,
-        SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
-    },
+    UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow},
 };
 
+use super::action::{DirectController, ExpectedState, WindowAction, WindowController};
 use super::foreground::{clear_last_external_fg, last_external_fg, set_last_external_fg};
 use super::model::ClickOutcome;
 use super::uac::build_native_target;
 use super::win_util::is_own_process_window;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExpectedState {
-    Foreground,
-    Minimized,
-}
 
 fn window_state_reached(hwnd: HWND, expected: ExpectedState) -> bool {
     unsafe {
@@ -48,32 +40,48 @@ fn spawn_uipi_fallback(hwnd_raw: isize, expected: ExpectedState) {
         });
 }
 
+/// Click on an already-foreground, restored window minimizes it. Every other click activates.
+pub fn decide_action(was_foreground: bool, is_iconic: bool) -> WindowAction {
+    if was_foreground && !is_iconic {
+        WindowAction::Minimize
+    } else {
+        WindowAction::Activate
+    }
+}
+
+/// Single entry for window mutations. Menu items and task buttons both come through here.
+pub fn perform_action(hwnd_raw: isize, action: WindowAction) {
+    if !DirectController.perform(hwnd_raw, action) {
+        return;
+    }
+    if let Some(expected) = action.expected_state() {
+        spawn_uipi_fallback(hwnd_raw, expected);
+    }
+}
+
 pub fn activate_or_toggle_minimize(hwnd_raw: isize) -> ClickOutcome {
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return ClickOutcome::Ignored;
         }
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
         let last_ext = last_external_fg();
         let was_foreground =
             (fg.0 as isize == hwnd_raw) || (is_own_process_window(fg) && last_ext == hwnd_raw);
-
-        if was_foreground && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
-            clear_last_external_fg();
-            spawn_uipi_fallback(hwnd_raw, ExpectedState::Minimized);
-            return ClickOutcome::Minimized;
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let action = decide_action(was_foreground, is_iconic);
+        perform_action(hwnd_raw, action);
+        match action {
+            WindowAction::Minimize => {
+                clear_last_external_fg();
+                ClickOutcome::Minimized
+            }
+            _ => {
+                set_last_external_fg(hwnd_raw);
+                ClickOutcome::Activated
+            }
         }
-
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
-        set_last_external_fg(hwnd_raw);
-        spawn_uipi_fallback(hwnd_raw, ExpectedState::Foreground);
-        ClickOutcome::Activated
     }
 }
 
@@ -82,16 +90,32 @@ pub fn activate_window_foreground(hwnd_raw: isize) {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return;
-        }
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
-        set_last_external_fg(hwnd_raw);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
     }
-    spawn_uipi_fallback(hwnd_raw, ExpectedState::Foreground);
+    perform_action(hwnd_raw, WindowAction::Activate);
+    set_last_external_fg(hwnd_raw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decide_action;
+    use crate::taskbar::tasks::WindowAction;
+
+    #[test]
+    fn decide_action_truth_table() {
+        let cases = [
+            (true, false, WindowAction::Minimize),
+            (true, true, WindowAction::Activate),
+            (false, false, WindowAction::Activate),
+            (false, true, WindowAction::Activate),
+        ];
+        for (was_foreground, is_iconic, expected) in cases {
+            assert_eq!(
+                decide_action(was_foreground, is_iconic),
+                expected,
+                "was_foreground={was_foreground} is_iconic={is_iconic}"
+            );
+        }
+    }
 }
