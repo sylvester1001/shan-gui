@@ -51,6 +51,60 @@ impl IslandUiView {
             )
     }
 
+    pub(super) fn search_logo(&self) -> impl IntoElement {
+        let ink = rgba(palette::TEXT_PRIMARY);
+        let handle = |top: f32, left: f32| {
+            div()
+                .absolute()
+                .top(px(top))
+                .left(px(left))
+                .w(px(2.5))
+                .h(px(2.5))
+                .rounded(px(1.0))
+                .bg(ink)
+        };
+        div()
+            .relative()
+            .w(px(24.0))
+            .h(px(24.0))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .left(px(1.0))
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .rounded(px(7.0))
+                    .border(px(2.0))
+                    .border_color(ink),
+            )
+            .child(handle(13.0, 13.0))
+            .child(handle(16.0, 16.0))
+            .child(handle(19.0, 19.0))
+    }
+
+    pub(super) fn task_view_logo(&self) -> impl IntoElement {
+        let ink = rgba(palette::TEXT_PRIMARY);
+        let pane = |top: f32, left: f32| {
+            div()
+                .absolute()
+                .top(px(top))
+                .left(px(left))
+                .w(px(13.0))
+                .h(px(9.0))
+                .rounded(px(2.0))
+                .border(px(1.5))
+                .border_color(ink)
+                .bg(rgba(0xffffff18))
+        };
+        div()
+            .relative()
+            .w(px(24.0))
+            .h(px(24.0))
+            .child(pane(2.0, 1.0))
+            .child(pane(11.0, 8.0))
+    }
+
     pub(super) fn render_pinned_button(
         &self,
         item: &PinnedItem,
@@ -68,11 +122,8 @@ impl IslandUiView {
                 .w(px(24.0))
                 .h(px(24.0))
                 .into_any_element(),
-            (PinnedAction::Search, None) => div()
-                .text_size(px(20.0))
-                .text_color(rgba(palette::TEXT_PRIMARY))
-                .child("🔍")
-                .into_any_element(),
+            (PinnedAction::Search, None) => self.search_logo().into_any_element(),
+            (PinnedAction::TaskView, _) => self.task_view_logo().into_any_element(),
             _ => div()
                 .text_size(px(20.0))
                 .text_color(rgba(palette::TEXT_PRIMARY))

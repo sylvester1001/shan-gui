@@ -128,6 +128,9 @@ impl IslandUiView {
                         if toggle_takeover_req {
                             crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
                         }
+                        if cfg_changed {
+                            view.pinned = items_for_config(view.config_watcher.config());
+                        }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
                         if fs_resumed

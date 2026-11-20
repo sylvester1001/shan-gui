@@ -5,7 +5,7 @@ use gpui::RenderImage;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_ESCAPE, VK_LWIN, VK_S,
+    VIRTUAL_KEY, VK_ESCAPE, VK_LWIN, VK_S, VK_TAB,
 };
 
 use super::tasks::{extract_aumid_icon, extract_file_icon};
@@ -15,6 +15,7 @@ use crate::config::{BarConfig, PinnedAppConfig};
 pub enum PinnedAction {
     StartMenu,
     Search,
+    TaskView,
     LaunchPin(PinnedAppConfig),
 }
 
@@ -26,22 +27,31 @@ pub struct PinnedItem {
     pub icon: Option<Arc<RenderImage>>,
 }
 
-/// Start and Search, then the imported pins. Running windows stay in the task zone.
+/// Start stays. Search and task view follow `BarConfig` so a later settings window
+/// can hide them by saving those two flags. Running windows stay in the task zone.
 pub fn items_for_config(cfg: &BarConfig) -> Vec<PinnedItem> {
-    let mut items = vec![
-        PinnedItem {
-            id: "pin-start".to_string(),
-            label: "开始".to_string(),
-            action: PinnedAction::StartMenu,
-            icon: None,
-        },
-        PinnedItem {
+    let mut items = vec![PinnedItem {
+        id: "pin-start".to_string(),
+        label: "开始".to_string(),
+        action: PinnedAction::StartMenu,
+        icon: None,
+    }];
+    if cfg.show_search_button {
+        items.push(PinnedItem {
             id: "pin-search".to_string(),
             label: "搜索".to_string(),
             action: PinnedAction::Search,
             icon: None,
-        },
-    ];
+        });
+    }
+    if cfg.show_task_view_button {
+        items.push(PinnedItem {
+            id: "pin-task-view".to_string(),
+            label: "任务视图".to_string(),
+            action: PinnedAction::TaskView,
+            icon: None,
+        });
+    }
     for app in &cfg.pinned_apps {
         items.push(item_from_pin(app));
     }
@@ -111,6 +121,7 @@ pub fn execute_pinned_action(action: &PinnedAction) {
                 trigger_search();
             }
         }
+        PinnedAction::TaskView => trigger_task_view(),
         PinnedAction::LaunchPin(app) => crate::taskbar::launch::launch(app),
     }
 }
@@ -162,6 +173,11 @@ pub fn trigger_search() {
 }
 
 #[cfg(target_os = "windows")]
+pub fn trigger_task_view() {
+    send_key_chord(&[VK_LWIN, VK_TAB]);
+}
+
+#[cfg(target_os = "windows")]
 pub fn dismiss_active_flyout() {
     send_key_chord(&[VK_ESCAPE]);
 }
@@ -171,6 +187,9 @@ pub fn trigger_start_menu() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn trigger_search() {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trigger_task_view() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn dismiss_active_flyout() {}
