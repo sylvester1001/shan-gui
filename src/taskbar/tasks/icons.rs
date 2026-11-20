@@ -295,7 +295,7 @@ fn query_window_hicon(hwnd: HWND) -> Option<HICON> {
     None
 }
 
-fn bgra_to_render_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+pub(crate) fn bgra_to_render_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(
         Frame::new(buf),

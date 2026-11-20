@@ -333,9 +333,17 @@ pub(crate) fn is_window_covering_monitor_relaxed(win_rect: PhysRect, mon_rect: P
 }
 
 pub(crate) fn is_excluded_fullscreen_window(class_name: &str, exe_name: &str) -> bool {
+    // Task View covers the monitor but the native taskbar stays on top of it.
+    // Windows 11 hosts it as `XamlExplorerHostIslandWindow`; older builds use
+    // `MultitaskingViewFrame`.
     matches!(
         class_name,
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "MultitaskingViewFrame"
+            | "XamlExplorerHostIslandWindow"
     ) || matches!(
         exe_name,
         "startmenuexperiencehost.exe"
@@ -614,6 +622,14 @@ mod tests {
         assert!(is_excluded_fullscreen_window(
             "ControlCenterWindow",
             "shellhost.exe"
+        ));
+        assert!(is_excluded_fullscreen_window(
+            "XamlExplorerHostIslandWindow",
+            "explorer.exe"
+        ));
+        assert!(is_excluded_fullscreen_window(
+            "MultitaskingViewFrame",
+            "explorer.exe"
         ));
         assert!(!is_excluded_fullscreen_window("MozillaWindowClass", "firefox.exe"));
     }

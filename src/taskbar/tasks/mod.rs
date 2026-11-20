@@ -10,6 +10,7 @@ mod enumerate;
 mod foreground;
 mod icons;
 mod identity;
+mod shell_glyphs;
 mod model;
 mod route;
 mod uac;
@@ -22,6 +23,7 @@ pub use enumerate::enumerate_taskbar_windows;
 pub(crate) use enumerate::is_valid_task_window;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
 pub use icons::{IconCache, extract_aumid_icon, extract_file_icon};
+pub use shell_glyphs::{extract_search_glyph, extract_task_view_glyph, extract_windows_logo};
 pub use model::{
     ClickOutcome, TaskAppGroup, TaskWindowItem, group_windows_by_app_ordered,
     stabilize_window_order,

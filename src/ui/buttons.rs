@@ -116,19 +116,22 @@ impl IslandUiView {
         let tip_label = item.label.clone();
         let elem_id = SharedString::new(item.id.clone());
 
-        let icon_el: AnyElement = match (&item.action, &item.icon) {
-            (PinnedAction::StartMenu, _) => self.start_logo().into_any_element(),
-            (_, Some(render_img)) => img(render_img.clone())
+        let icon_el: AnyElement = if let Some(render_img) = &item.icon {
+            img(render_img.clone())
                 .w(px(24.0))
                 .h(px(24.0))
-                .into_any_element(),
-            (PinnedAction::Search, None) => self.search_logo().into_any_element(),
-            (PinnedAction::TaskView, _) => self.task_view_logo().into_any_element(),
-            _ => div()
-                .text_size(px(20.0))
-                .text_color(rgba(palette::TEXT_PRIMARY))
-                .child("📁")
-                .into_any_element(),
+                .into_any_element()
+        } else {
+            match &item.action {
+                PinnedAction::StartMenu => self.start_logo().into_any_element(),
+                PinnedAction::Search => self.search_logo().into_any_element(),
+                PinnedAction::TaskView => self.task_view_logo().into_any_element(),
+                PinnedAction::LaunchPin(_) => div()
+                    .text_size(px(20.0))
+                    .text_color(rgba(palette::TEXT_PRIMARY))
+                    .child("📁")
+                    .into_any_element(),
+            }
         };
 
         let side = self.card_height();
