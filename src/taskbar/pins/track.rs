@@ -1,0 +1,275 @@
+//! Merge pinned apps with the running app groups.
+//!
+//! Pinned slots stay in their saved order and light up in place. A running app
+//! that is not pinned is appended after them.
+//!
+//! The app row does not read this track yet.
+#![allow(dead_code)]
+
+use crate::config::PinnedAppConfig;
+use crate::taskbar::tasks::{TaskAppGroup, TaskWindowItem};
+
+#[derive(Clone)]
+pub struct TrackEntry {
+    pub key: String,
+    pub pinned: Option<PinnedAppConfig>,
+    pub windows: Vec<TaskWindowItem>,
+}
+
+pub fn merge_pinned_and_running(
+    pinned: &[PinnedAppConfig],
+    groups: &[TaskAppGroup],
+) -> Vec<TrackEntry> {
+    let mut claimed = vec![None; pinned.len()];
+    let mut used = vec![false; groups.len()];
+
+    for (pin_idx, pin) in pinned.iter().enumerate() {
+        let Some(aumid) = pin.aumid.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(group_idx) = groups.iter().enumerate().position(|(idx, group)| {
+            !used[idx]
+                && group
+                    .aumid
+                    .as_deref()
+                    .is_some_and(|group_aumid| same_aumid(group_aumid, aumid))
+        }) else {
+            continue;
+        };
+        used[group_idx] = true;
+        claimed[pin_idx] = Some(group_idx);
+    }
+
+    for (pin_idx, pin) in pinned.iter().enumerate() {
+        if claimed[pin_idx].is_some() {
+            continue;
+        }
+        let Some(exe) = pin.exe_path.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let want = normalize_exe_path(exe);
+        let Some(group_idx) = groups.iter().enumerate().position(|(idx, group)| {
+            !used[idx]
+                && group
+                    .exe_path
+                    .as_deref()
+                    .is_some_and(|group_exe| normalize_exe_path(group_exe) == want)
+        }) else {
+            continue;
+        };
+        used[group_idx] = true;
+        claimed[pin_idx] = Some(group_idx);
+    }
+
+    let mut entries = Vec::with_capacity(pinned.len() + groups.len());
+    for (pin_idx, pin) in pinned.iter().enumerate() {
+        let windows = claimed[pin_idx]
+            .map(|group_idx| groups[group_idx].windows.clone())
+            .unwrap_or_default();
+        entries.push(TrackEntry {
+            key: pin.id.clone(),
+            pinned: Some(pin.clone()),
+            windows,
+        });
+    }
+    for (group_idx, group) in groups.iter().enumerate() {
+        if used[group_idx] {
+            continue;
+        }
+        entries.push(TrackEntry {
+            key: group.app_key.clone(),
+            pinned: None,
+            windows: group.windows.clone(),
+        });
+    }
+    entries
+}
+
+fn same_aumid(left: &str, right: &str) -> bool {
+    !left.is_empty() && left.eq_ignore_ascii_case(right)
+}
+
+fn normalize_exe_path(path: &str) -> String {
+    let mut text = path.replace('/', "\\");
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    }
+    let unc = text.starts_with(r"\\");
+    let mut parts = Vec::new();
+    for part in text.split('\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(part);
+    }
+    let mut joined = parts.join("\\").to_ascii_lowercase();
+    if unc {
+        joined.insert_str(0, "\\\\");
+    }
+    joined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pin(id: &str, aumid: Option<&str>, exe: Option<&str>) -> PinnedAppConfig {
+        PinnedAppConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            aumid: aumid.map(str::to_string),
+            exe_path: exe.map(str::to_string),
+            args: None,
+        }
+    }
+
+    fn running(app_key: &str, aumid: Option<&str>, exe: Option<&str>, hwnd: isize) -> TaskAppGroup {
+        let window = TaskWindowItem {
+            hwnd_raw: hwnd,
+            app_key: app_key.to_string(),
+            aumid: aumid.map(str::to_string),
+            exe_path: exe.map(str::to_string),
+            title: app_key.to_string(),
+            is_active: false,
+            is_minimized: false,
+            is_uac: false,
+            icon: None,
+        };
+        TaskAppGroup {
+            app_key: app_key.to_string(),
+            aumid: aumid.map(str::to_string),
+            exe_path: exe.map(str::to_string),
+            label: app_key.to_string(),
+            is_active: false,
+            any_minimized: false,
+            all_minimized: false,
+            has_uac: false,
+            icon: None,
+            windows: vec![window],
+        }
+    }
+
+    #[test]
+    fn pinned_app_lights_its_slot_and_unpinned_apps_append() {
+        let pinned = vec![
+            pin(
+                "explorer",
+                Some("Microsoft.Windows.Explorer"),
+                Some(r"C:\Windows\explorer.exe"),
+            ),
+            pin(
+                "terminal",
+                Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+                None,
+            ),
+            pin(
+                "firefox",
+                None,
+                Some(r"C:\Program Files\Mozilla Firefox\..\Mozilla Firefox\firefox.exe"),
+            ),
+        ];
+        let groups = vec![
+            running(
+                r"c:\program files\mozilla firefox\firefox.exe",
+                None,
+                Some(r"C:/Program Files/Mozilla Firefox/firefox.exe"),
+                3,
+            ),
+            running(
+                r"c:\windows\system32\notepad.exe",
+                None,
+                Some(r"C:\Windows\System32\notepad.exe"),
+                4,
+            ),
+            running(
+                "microsoft.windows.explorer",
+                Some("microsoft.windows.explorer"),
+                Some(r"\\?\C:\Windows\Explorer.exe"),
+                1,
+            ),
+        ];
+
+        let track = merge_pinned_and_running(&pinned, &groups);
+        let keys: Vec<&str> = track.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "explorer",
+                "terminal",
+                "firefox",
+                r"c:\windows\system32\notepad.exe"
+            ]
+        );
+        assert_eq!(track[0].windows[0].hwnd_raw, 1);
+        assert!(track[1].windows.is_empty());
+        assert_eq!(track[2].windows[0].hwnd_raw, 3);
+        assert_eq!(track[3].windows[0].hwnd_raw, 4);
+        assert!(track[3].pinned.is_none());
+        assert!(track.iter().filter(|entry| entry.key == "explorer").count() == 1);
+    }
+
+    #[test]
+    fn unpinned_running_app_stays_until_its_windows_close() {
+        let explorer = pin(
+            "explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+        );
+        let group = running(
+            "microsoft.windows.explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+            9,
+        );
+
+        let lit = merge_pinned_and_running(&[explorer], &[group.clone()]);
+        assert_eq!(lit.len(), 1);
+        assert!(lit[0].pinned.is_some());
+        assert_eq!(lit[0].windows[0].hwnd_raw, 9);
+
+        let still_open = merge_pinned_and_running(&[], &[group]);
+        assert_eq!(still_open.len(), 1);
+        assert!(still_open[0].pinned.is_none());
+        assert_eq!(still_open[0].windows[0].hwnd_raw, 9);
+
+        assert!(merge_pinned_and_running(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn aumid_match_beats_an_exe_match() {
+        let host = pin("host", None, Some(r"C:\Windows\explorer.exe"));
+        let explorer = pin(
+            "explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+        );
+        let group = running(
+            "microsoft.windows.explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+            7,
+        );
+
+        let track = merge_pinned_and_running(&[host, explorer], &[group]);
+        assert_eq!(track.len(), 2);
+        assert!(track[0].windows.is_empty());
+        assert_eq!(track[1].key, "explorer");
+        assert_eq!(track[1].windows[0].hwnd_raw, 7);
+    }
+
+    #[test]
+    fn blank_identity_does_not_match_every_pin() {
+        let pinned = pin("blank", Some(""), Some(""));
+        let group = running("class:cabinet", Some(""), Some(""), 1);
+        let track = merge_pinned_and_running(&[pinned], &[group]);
+        assert!(track[0].windows.is_empty());
+        assert_eq!(track.len(), 2);
+        assert!(track[1].pinned.is_none());
+    }
+}

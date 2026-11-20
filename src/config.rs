@@ -85,6 +85,21 @@ impl Default for SystemTaskbarSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// A user-pinned app. `id` is the stable slot key: lowercase AUMID when present,
+/// otherwise the lowercase exe path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PinnedAppConfig {
+    pub id: String,
+    pub name: String,
+    pub aumid: Option<String>,
+    pub exe_path: Option<String>,
+    pub args: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
@@ -99,6 +114,15 @@ pub struct BarConfig {
     pub edge_margin_bottom: f32,
     pub workarea_gap: f32,
     pub flush_bottom_left: bool,
+    /// Search stays visible until the bar menu hides it. Missing keys in old files stay on.
+    #[serde(default = "default_true")]
+    pub show_search_button: bool,
+    /// Task view stays visible until the bar menu hides it.
+    #[serde(default = "default_true")]
+    pub show_task_view_button: bool,
+    /// Set after the first import of the Windows taskbar pins. Stays false until that import runs.
+    pub pinned_apps_initialized: bool,
+    pub pinned_apps: Vec<PinnedAppConfig>,
 }
 
 impl Default for BarConfig {
@@ -115,6 +139,10 @@ impl Default for BarConfig {
             edge_margin_bottom: 8.0,
             workarea_gap: 0.0,
             flush_bottom_left: false,
+            show_search_button: true,
+            show_task_view_button: true,
+            pinned_apps_initialized: false,
+            pinned_apps: Vec::new(),
         }
     }
 }
@@ -230,12 +258,16 @@ impl BarConfigWatcher {
         let config = BarConfig::load_or_default(&path);
         let sys_settings = read_system_taskbar_settings();
         log::info!(
-            "Loaded {:?} (alignment={:?}, combine={:?}, sys_al={:?}, sys_combine={:?})",
+            "Loaded {:?} (alignment={:?}, combine={:?}, sys_al={:?}, sys_combine={:?}, search={}, task_view={}, pins={} initialized={})",
             path,
             config.alignment,
             config.combine_mode,
             sys_settings.alignment,
-            sys_settings.combine_mode
+            sys_settings.combine_mode,
+            config.show_search_button,
+            config.show_task_view_button,
+            config.pinned_apps.len(),
+            config.pinned_apps_initialized
         );
         Self {
             watcher: FileMtimeWatcher::new(path, true),
@@ -338,12 +370,67 @@ mod tests {
 
         let mut cfg = BarConfig::default();
         assert_eq!(cfg.resolve_alignment(custom_sys), ResolvedAlignment::Left);
-        assert_eq!(cfg.resolve_combine_mode(custom_sys), ResolvedCombineMode::Never);
+        assert_eq!(
+            cfg.resolve_combine_mode(custom_sys),
+            ResolvedCombineMode::Never
+        );
 
         // Explicit bar config overrides system settings cleanly
         cfg.alignment = TaskbarAlignment::Center;
         cfg.combine_mode = CombineMode::WhenFull;
         assert_eq!(cfg.resolve_alignment(custom_sys), ResolvedAlignment::Center);
-        assert_eq!(cfg.resolve_combine_mode(custom_sys), ResolvedCombineMode::WhenFull);
+        assert_eq!(
+            cfg.resolve_combine_mode(custom_sys),
+            ResolvedCombineMode::WhenFull
+        );
+    }
+
+    #[test]
+    fn legacy_bar_config_keeps_new_pin_defaults() {
+        let text = r#"
+replace_taskbar = true
+bar_mode = "full_width"
+alignment = "inherit"
+combine_mode = "when_full"
+inactive_card_style = "soft_charcoal"
+font_preset = "google_sans"
+cjk_font_weight = 400
+edge_margin_x = 12.0
+edge_margin_bottom = 8.0
+workarea_gap = 0.0
+flush_bottom_left = false
+"#;
+        let cfg: BarConfig = toml::from_str(text).unwrap();
+        assert!(cfg.show_search_button);
+        assert!(cfg.show_task_view_button);
+        assert!(!cfg.pinned_apps_initialized);
+        assert!(cfg.pinned_apps.is_empty());
+        assert_eq!(cfg.combine_mode, CombineMode::WhenFull);
+        assert_eq!(cfg.font_preset, UiFontPreset::GoogleSans);
+    }
+
+    #[test]
+    fn pinned_apps_round_trip_through_toml() {
+        let mut cfg = BarConfig::default();
+        cfg.show_search_button = false;
+        cfg.show_task_view_button = true;
+        cfg.pinned_apps_initialized = true;
+        cfg.pinned_apps.push(PinnedAppConfig {
+            id: "microsoft.windowsterminal_8wekyb3d8bbwe!app".into(),
+            name: "终端".into(),
+            aumid: Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()),
+            exe_path: None,
+            args: None,
+        });
+        cfg.pinned_apps.push(PinnedAppConfig {
+            id: r"c:\program files\mozilla firefox\firefox.exe".into(),
+            name: "Firefox".into(),
+            aumid: None,
+            exe_path: Some(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()),
+            args: Some("-private-window".into()),
+        });
+        let text = toml::to_string(&cfg).unwrap();
+        let back: BarConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, cfg);
     }
 }

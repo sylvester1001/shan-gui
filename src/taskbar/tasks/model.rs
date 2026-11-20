@@ -9,6 +9,8 @@ use gpui::RenderImage;
 pub struct TaskWindowItem {
     pub hwnd_raw: isize,
     pub app_key: String,
+    pub aumid: Option<String>,
+    pub exe_path: Option<String>,
     pub title: String,
     pub is_active: bool,
     pub is_minimized: bool,
@@ -20,6 +22,8 @@ pub struct TaskWindowItem {
 #[derive(Clone)]
 pub struct TaskAppGroup {
     pub app_key: String,
+    pub aumid: Option<String>,
+    pub exe_path: Option<String>,
     pub label: String,
     pub is_active: bool,
     pub any_minimized: bool,
@@ -49,12 +53,20 @@ pub fn group_windows_by_app(items: &[TaskWindowItem]) -> Vec<TaskAppGroup> {
             group.any_minimized |= item.is_minimized;
             group.all_minimized &= item.is_minimized;
             group.has_uac |= item.is_uac;
+            if group.aumid.is_none() {
+                group.aumid.clone_from(&item.aumid);
+            }
+            if group.exe_path.is_none() {
+                group.exe_path.clone_from(&item.exe_path);
+            }
             group.windows.push(item.clone());
         } else {
             let idx = groups.len();
             index_by_key.insert(item.app_key.as_str(), idx);
             groups.push(TaskAppGroup {
                 app_key: item.app_key.clone(),
+                aumid: item.aumid.clone(),
+                exe_path: item.exe_path.clone(),
                 label: item.title.clone(),
                 is_active: item.is_active,
                 any_minimized: item.is_minimized,
@@ -138,6 +150,8 @@ mod tests {
         TaskWindowItem {
             hwnd_raw: hwnd,
             app_key: app_key.to_string(),
+            aumid: None,
+            exe_path: None,
             title: title.to_string(),
             is_active: active,
             is_minimized: minimized,
@@ -148,14 +162,22 @@ mod tests {
 
     #[test]
     fn groups_preserve_first_seen_order_and_track_state() {
+        let mut first = fake_win(1, "c:\\app\\code.exe", "repo-a", false, true);
+        first.exe_path = Some(r"C:\App\Code.exe".to_string());
         let items = vec![
-            fake_win(1, "c:\\app\\code.exe", "repo-a", false, true),
+            first,
             fake_win(2, "c:\\app\\chrome.exe", "Docs", false, false),
-            fake_win(3, "c:\\app\\code.exe", "repo-b", true, false),
+            {
+                let mut active = fake_win(3, "c:\\app\\code.exe", "repo-b", true, false);
+                active.aumid = Some("Code.Aumid".to_string());
+                active
+            },
         ];
         let groups = group_windows_by_app(&items);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].app_key, "c:\\app\\code.exe");
+        assert_eq!(groups[0].aumid.as_deref(), Some("Code.Aumid"));
+        assert_eq!(groups[0].exe_path.as_deref(), Some(r"C:\App\Code.exe"));
         assert_eq!(groups[0].windows.len(), 2);
         assert!(groups[0].is_active);
         assert_eq!(groups[0].label, "repo-b");

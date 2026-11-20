@@ -86,13 +86,13 @@ pub fn enumerate_taskbar_windows(
             let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
             let is_active = hwnd_raw == active_hwnd_raw && !is_minimized;
             let (app_key, icon) = cache.resolve_app_key_and_icon(hwnd, &class_name, &live_set);
-            let exe_path = cache
-                .resolve_identity(hwnd, &class_name, &live_set)
-                .exe_path;
-            let is_uac = is_uac_window(exe_path.as_deref(), &class_name, &title);
+            let ident = cache.resolve_identity(hwnd, &class_name, &live_set);
+            let is_uac = is_uac_window(ident.exe_path.as_deref(), &class_name, &title);
             TaskWindowItem {
                 hwnd_raw,
                 app_key,
+                aumid: ident.aumid,
+                exe_path: ident.exe_path,
                 title,
                 is_active,
                 is_minimized,

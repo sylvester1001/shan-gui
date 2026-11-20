@@ -3,6 +3,7 @@ pub mod fullscreen;
 pub mod hover_tip;
 pub mod menu;
 pub mod pinned;
+pub mod pins;
 pub mod plugin;
 pub mod shell_bar;
 pub mod sys_controls;

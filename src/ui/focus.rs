@@ -78,6 +78,8 @@ mod tests {
         TaskWindowItem {
             hwnd_raw,
             app_key: format!("app-{hwnd_raw}"),
+            aumid: None,
+            exe_path: None,
             title: format!("win-{hwnd_raw}"),
             is_active,
             is_minimized,
