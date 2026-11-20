@@ -6,7 +6,19 @@ use windows::Win32::Foundation::HWND;
 
 use super::win_util::is_own_process_window;
 
-pub(crate) static LAST_EXTERNAL_FG: AtomicIsize = AtomicIsize::new(0);
+static LAST_EXTERNAL_FG: AtomicIsize = AtomicIsize::new(0);
+
+pub fn last_external_fg() -> isize {
+    LAST_EXTERNAL_FG.load(Ordering::Relaxed)
+}
+
+pub fn set_last_external_fg(hwnd_raw: isize) {
+    LAST_EXTERNAL_FG.store(hwnd_raw, Ordering::Relaxed);
+}
+
+pub fn clear_last_external_fg() {
+    LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
+}
 
 pub fn record_external_foreground(hwnd_raw: isize) {
     if hwnd_raw == 0 {
@@ -16,5 +28,5 @@ pub fn record_external_foreground(hwnd_raw: isize) {
     if is_own_process_window(hwnd) {
         return;
     }
-    LAST_EXTERNAL_FG.store(hwnd_raw, Ordering::Relaxed);
+    set_last_external_fg(hwnd_raw);
 }

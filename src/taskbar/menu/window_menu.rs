@@ -1,7 +1,5 @@
 //! Per-window context menu and grouped-window picker.
 
-use std::sync::atomic::Ordering;
-
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
@@ -12,7 +10,9 @@ use windows::Win32::{
 };
 
 use super::popup::{append_menu_text, spawn_isolated_popup_menu, truncate_menu_label};
-use crate::taskbar::tasks::{LAST_EXTERNAL_FG, activate_window_foreground};
+use crate::taskbar::tasks::{
+    activate_window_foreground, clear_last_external_fg, set_last_external_fg,
+};
 
 pub fn request_window_context_menu(_owner_ui_hwnd_raw: isize, target_hwnd_raw: isize) {
     if target_hwnd_raw == 0 {
@@ -63,11 +63,11 @@ pub fn request_window_context_menu(_owner_ui_hwnd_raw: isize, target_hwnd_raw: i
                             let _ = ShowWindowAsync(target, SW_MAXIMIZE);
                         }
                         let _ = SetForegroundWindow(target);
-                        LAST_EXTERNAL_FG.store(target_hwnd_raw, Ordering::Relaxed);
+                        set_last_external_fg(target_hwnd_raw);
                     }
                     CMD_MINIMIZE => {
                         let _ = ShowWindowAsync(target, SW_MINIMIZE);
-                        LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
+                        clear_last_external_fg();
                     }
                     CMD_CLOSE => {
                         let _ = PostMessageW(
@@ -124,7 +124,7 @@ pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>) {
                         }
                     }
                 }
-                LAST_EXTERNAL_FG.store(0, Ordering::Relaxed);
+                clear_last_external_fg();
             }
             CMD_CLOSE_ALL => unsafe {
                 for (hwnd_raw, _, _) in &cmd_entries {

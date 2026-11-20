@@ -1,7 +1,6 @@
 //! Enumerates top-level windows that should appear as taskbar entries.
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 
 use windows::{
     Win32::{
@@ -17,7 +16,7 @@ use windows::{
     core::BOOL,
 };
 
-use super::foreground::LAST_EXTERNAL_FG;
+use super::foreground::{last_external_fg, set_last_external_fg};
 use super::icons::IconCache;
 use super::model::TaskWindowItem;
 use super::uac::is_uac_window;
@@ -31,13 +30,13 @@ pub fn enumerate_taskbar_windows(
     let fg = unsafe { GetForegroundWindow() };
 
     if !fg.is_invalid() && !is_own_process_window(fg) {
-        LAST_EXTERNAL_FG.store(fg.0 as isize, Ordering::Relaxed);
+        set_last_external_fg(fg.0 as isize);
     }
 
     // Only highlight a window as active if it is currently foreground, OR our own bar
-    // momentarily took focus while clicking and `LAST_EXTERNAL_FG` points to it.
+    // momentarily took focus while clicking and the last external foreground points to it.
     let active_hwnd_raw = if !fg.is_invalid() && (fg.0 as isize) == self_ui_hwnd_raw {
-        let last = LAST_EXTERNAL_FG.load(Ordering::Relaxed);
+        let last = last_external_fg();
         let last_hwnd = HWND(last as *mut _);
         if last != 0 && unsafe { IsWindow(Some(last_hwnd)) }.as_bool() {
             last

@@ -14,8 +14,7 @@ mod win_util;
 
 pub use control::{activate_or_toggle_minimize, activate_window_foreground};
 pub use enumerate::enumerate_taskbar_windows;
-pub(crate) use foreground::LAST_EXTERNAL_FG;
-pub use foreground::record_external_foreground;
+pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
 pub use icons::{IconCache, extract_file_icon};
 pub use model::{
     ClickOutcome, TaskAppGroup, TaskWindowItem, group_windows_by_app_ordered,
