@@ -1,13 +1,24 @@
-//! Activate / minimize task windows, with UIPI fallback for elevated windows.
+//! Activate / minimize task windows.
+//!
+//! Elevated windows go through the broker when it is listening. UAC stays on the
+//! native taskbar button: the helper cannot drive a SYSTEM window. The UI calls
+//! `AllowSetForegroundWindow(ASFW_ANY)` before a broker request so the helper is
+//! allowed to take the foreground.
+
+use std::time::Duration;
 
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow},
+    UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, IsIconic, IsWindow,
+    },
 };
 
 use super::action::{DirectController, ExpectedState, WindowAction, WindowController};
+use super::elevation::window_needs_broker;
 use super::foreground::{clear_last_external_fg, last_external_fg, set_last_external_fg};
 use super::model::ClickOutcome;
+use super::route::{FallbackRoute, ImmediateRoute, fallback_route, has_fallback, immediate_route};
 use super::uac::build_native_target;
 use super::win_util::is_own_process_window;
 
@@ -20,23 +31,52 @@ fn window_state_reached(hwnd: HWND, expected: ExpectedState) -> bool {
     }
 }
 
-/// Windows UIPI silently rejects `ShowWindowAsync` from a normal-integrity process against
-/// elevated (High) or SYSTEM windows. Verify shortly after the direct attempt and, if the
-/// window did not move, delegate the click to the native taskbar button — this reliably
-/// raises the dimmed Secure Desktop UAC prompt.
-/// Minimizing elevated app windows requires an equally privileged helper (see the broker).
-fn spawn_uipi_fallback(hwnd_raw: isize, expected: ExpectedState) {
+fn direct_and_fallback(hwnd_raw: isize, action: WindowAction) {
+    let accepted = DirectController.perform(hwnd_raw, action);
+    log::info!("[broker-client] direct {action:?} hwnd={hwnd_raw:#x} accepted={accepted}");
+    if accepted && has_fallback(action) {
+        spawn_uipi_fallback(hwnd_raw, action);
+    }
+}
+
+fn spawn_uipi_fallback(hwnd_raw: isize, action: WindowAction) {
+    let Some(expected) = action.expected_state() else {
+        return;
+    };
     let _ = std::thread::Builder::new()
         .name("uipi-fallback".into())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(180));
+            std::thread::sleep(Duration::from_millis(180));
             let hwnd = HWND(hwnd_raw as *mut _);
             if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || window_state_reached(hwnd, expected) {
                 return;
             }
             let target = build_native_target(hwnd);
-            log::info!("[uipi-fallback] delegating to native taskbar: {target:?}");
-            crate::taskbar::tray_probe::invoke_native_taskbar_window(target);
+            let available = crate::broker::is_available();
+            log::info!(
+                "[uipi-fallback] hwnd={hwnd_raw:#x} action={action:?} expected={expected:?} uac={} broker={available}",
+                target.is_uac
+            );
+            match fallback_route(target.is_uac, available) {
+                FallbackRoute::Broker => {
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    }
+                    match crate::broker::send(action, hwnd_raw) {
+                        Ok(()) => log::info!("[uipi-fallback] broker recovered hwnd={hwnd_raw:#x}"),
+                        Err(err) => {
+                            log::warn!("[uipi-fallback] broker miss ({err}) hwnd={hwnd_raw:#x}")
+                        }
+                    }
+                }
+                FallbackRoute::Uac => {
+                    log::info!("[uipi-fallback] delegating to native taskbar: {target:?}");
+                    crate::taskbar::tray_probe::invoke_native_taskbar_window(target);
+                }
+                FallbackRoute::None => {
+                    log::info!("[uipi-fallback] giving up hwnd={hwnd_raw:#x} action={action:?}");
+                }
+            }
         });
 }
 
@@ -51,11 +91,48 @@ pub fn decide_action(was_foreground: bool, is_iconic: bool) -> WindowAction {
 
 /// Single entry for window mutations. Menu items and task buttons both come through here.
 pub fn perform_action(hwnd_raw: isize, action: WindowAction) {
-    if !DirectController.perform(hwnd_raw, action) {
+    if hwnd_raw == 0 {
         return;
     }
-    if let Some(expected) = action.expected_state() {
-        spawn_uipi_fallback(hwnd_raw, expected);
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        log::info!("[broker-client] skip dead hwnd={hwnd_raw:#x} action={action:?}");
+        return;
+    }
+    if matches!(
+        action,
+        WindowAction::Activate | WindowAction::Restore | WindowAction::Maximize
+    ) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+    }
+
+    let is_uac = build_native_target(hwnd).is_uac;
+    let needs_broker = !is_uac && window_needs_broker(hwnd_raw);
+    let available = crate::broker::is_available();
+    let route = immediate_route(is_uac, needs_broker, available);
+    log::info!(
+        "[broker-client] hwnd={hwnd_raw:#x} action={action:?} uac={is_uac} needs_broker={needs_broker} broker={available} route={route:?}"
+    );
+
+    match route {
+        ImmediateRoute::BrokerFirst => {
+            let _ = std::thread::Builder::new()
+                .name("broker-route".into())
+                .spawn(move || match crate::broker::send(action, hwnd_raw) {
+                    Ok(()) => {
+                        log::info!("[broker-client] delivered {action:?} hwnd={hwnd_raw:#x}")
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "[broker-client] {err}; direct fallback hwnd={hwnd_raw:#x} action={action:?}"
+                        );
+                        direct_and_fallback(hwnd_raw, action);
+                    }
+                });
+        }
+        ImmediateRoute::Direct => direct_and_fallback(hwnd_raw, action),
     }
 }
 
@@ -90,7 +167,7 @@ pub fn activate_window_foreground(hwnd_raw: isize) {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
     }
     perform_action(hwnd_raw, WindowAction::Activate);

@@ -9,10 +9,6 @@
 //! The whole line, including the trailing newline, is at most [`MAX_LINE`] bytes.
 //! Actions and error codes are case-sensitive and uppercase. `HWND` is an unsigned decimal
 //! and must not be zero.
-//!
-//! `encode_request` and `parse_response` belong to the UI client, wired in the next step.
-
-#![allow(dead_code)]
 
 use crate::taskbar::tasks::WindowAction;
 

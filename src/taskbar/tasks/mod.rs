@@ -5,11 +5,13 @@
 
 mod action;
 mod control;
+mod elevation;
 mod enumerate;
 mod foreground;
 mod icons;
 mod identity;
 mod model;
+mod route;
 mod uac;
 mod win_util;
 
