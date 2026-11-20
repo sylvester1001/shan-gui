@@ -16,6 +16,21 @@ use windows::{
 use crate::config::PinnedAppConfig;
 
 pub fn launch(app: &PinnedAppConfig) {
+    let name = app.name.clone();
+    let app = app.clone();
+    // ShellExecute pumps window messages. Calling it inside a click handler
+    // re-enters GPUI while the UI lock is held and panics with
+    // "RefCell already borrowed".
+    let spawned = std::thread::Builder::new()
+        .name("pin-launch".into())
+        .spawn(move || launch_blocking(&app));
+    if spawned.is_err() {
+        log::warn!("[pins] failed to start launch thread for {name}");
+    }
+}
+
+fn launch_blocking(app: &PinnedAppConfig) {
+    let _com = com_apartment();
     if let Some(aumid) = nonempty(app.aumid.as_deref()) {
         let target = format!(r"shell:AppsFolder\{aumid}");
         shell_open(&target, None, None);
@@ -27,6 +42,21 @@ pub fn launch(app: &PinnedAppConfig) {
         return;
     }
     log::warn!("[pins] {} has no launch target", app.name);
+}
+
+fn com_apartment() -> impl Drop {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    Guard(hr.is_ok())
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
