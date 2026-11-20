@@ -8,45 +8,64 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_ESCAPE, VK_LWIN, VK_S,
 };
 
-use super::tasks::extract_file_icon;
+use super::tasks::{extract_aumid_icon, extract_file_icon};
+use crate::config::{BarConfig, PinnedAppConfig};
 
 #[derive(Clone, Debug)]
 pub enum PinnedAction {
     StartMenu,
     Search,
-    LaunchExe(String),
+    LaunchPin(PinnedAppConfig),
 }
 
 #[derive(Clone)]
 pub struct PinnedItem {
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: String,
+    pub label: String,
     pub action: PinnedAction,
     pub icon: Option<Arc<RenderImage>>,
 }
 
-pub fn default_pinned_items() -> Vec<PinnedItem> {
-    let explorer_icon = extract_file_icon(r"C:\Windows\explorer.exe");
-    vec![
+/// Start and Search, then the imported pins. Running windows stay in the task zone.
+pub fn items_for_config(cfg: &BarConfig) -> Vec<PinnedItem> {
+    let mut items = vec![
         PinnedItem {
-            id: "pin-start",
-            label: "Start",
+            id: "pin-start".to_string(),
+            label: "开始".to_string(),
             action: PinnedAction::StartMenu,
             icon: None,
         },
         PinnedItem {
-            id: "pin-search",
-            label: "Search",
+            id: "pin-search".to_string(),
+            label: "搜索".to_string(),
             action: PinnedAction::Search,
             icon: None,
         },
-        PinnedItem {
-            id: "pin-files",
-            label: "Files",
-            action: PinnedAction::LaunchExe("explorer.exe".to_string()),
-            icon: explorer_icon,
-        },
-    ]
+    ];
+    for app in &cfg.pinned_apps {
+        items.push(item_from_pin(app));
+    }
+    items
+}
+
+fn item_from_pin(app: &PinnedAppConfig) -> PinnedItem {
+    let icon = app
+        .aumid
+        .as_deref()
+        .filter(|aumid| !aumid.is_empty())
+        .and_then(extract_aumid_icon)
+        .or_else(|| {
+            app.exe_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .and_then(extract_file_icon)
+        });
+    PinnedItem {
+        id: format!("pin-{}", app.id),
+        label: app.name.clone(),
+        action: PinnedAction::LaunchPin(app.clone()),
+        icon,
+    }
 }
 
 pub fn execute_pinned_action(action: &PinnedAction) {
@@ -92,11 +111,7 @@ pub fn execute_pinned_action(action: &PinnedAction) {
                 trigger_search();
             }
         }
-        PinnedAction::LaunchExe(cmd) => {
-            if let Err(err) = std::process::Command::new(cmd).spawn() {
-                log::warn!("Failed to launch {cmd}: {err}");
-            }
-        }
+        PinnedAction::LaunchPin(app) => crate::taskbar::launch::launch(app),
     }
 }
 

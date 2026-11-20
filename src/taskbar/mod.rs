@@ -1,4 +1,5 @@
 pub mod flyout;
+pub mod launch;
 pub mod fullscreen;
 pub mod hover_tip;
 pub mod menu;

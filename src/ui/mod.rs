@@ -14,7 +14,7 @@ use crate::{
         fullscreen::FullscreenDetector,
         hover_tip,
         menu::{request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions},
-        pinned::{PinnedItem, default_pinned_items},
+        pinned::{PinnedItem, items_for_config},
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{SystemStatus, current_system_status, start_status_sampler, toggle_ime},
         tasks::{
@@ -147,6 +147,10 @@ impl IslandUiView {
         })
         .detach();
 
+        let mut config_watcher = BarConfigWatcher::new("bar_config.toml");
+        crate::taskbar::pins::import_native_pins_if_needed(&mut config_watcher);
+        let pinned = items_for_config(config_watcher.config());
+
         Self {
             ui_hwnd_raw,
             target_workarea: geom.target_workarea,
@@ -154,8 +158,8 @@ impl IslandUiView {
             bar_top_phys: geom.bar_phys.top,
             bar_height: layout.height,
             bar_corner_radius: layout.corner_radius,
-            config_watcher: BarConfigWatcher::new("bar_config.toml"),
-            pinned: default_pinned_items(),
+            config_watcher,
+            pinned,
             windows: Vec::new(),
             window_order: Vec::new(),
             app_order: Vec::new(),

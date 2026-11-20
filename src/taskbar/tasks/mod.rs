@@ -21,7 +21,7 @@ pub use control::{activate_or_toggle_minimize, activate_window_foreground, perfo
 pub use enumerate::enumerate_taskbar_windows;
 pub(crate) use enumerate::is_valid_task_window;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
-pub use icons::{IconCache, extract_file_icon};
+pub use icons::{IconCache, extract_aumid_icon, extract_file_icon};
 pub use model::{
     ClickOutcome, TaskAppGroup, TaskWindowItem, group_windows_by_app_ordered,
     stabilize_window_order,

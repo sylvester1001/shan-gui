@@ -59,7 +59,8 @@ impl IslandUiView {
         let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
         let active_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
         let action = item.action.clone();
-        let tip_label = item.label;
+        let tip_label = item.label.clone();
+        let elem_id = SharedString::new(item.id.clone());
 
         let icon_el: AnyElement = match (&item.action, &item.icon) {
             (PinnedAction::StartMenu, _) => self.start_logo().into_any_element(),
@@ -81,7 +82,7 @@ impl IslandUiView {
 
         let side = self.card_height();
         div()
-            .id(item.id)
+            .id(elem_id)
             .w(px(side))
             .h(px(side))
             .rounded(px(self.card_radius()))
@@ -94,7 +95,7 @@ impl IslandUiView {
             .flex_shrink_0()
             .child(icon_el)
             .on_hover(cx.listener(move |view, hovered, _, _| {
-                hover_tip::set_hovered(*hovered, tip_label, view.bar_top_phys);
+                hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
             }))
             .on_click(cx.listener(move |_, _, _, _| {
                 hover_tip::hide_now();

@@ -289,8 +289,7 @@ impl BarConfigWatcher {
         self.sys_settings
     }
 
-    /// Updates config in-memory and writes it back to disk cleanly (for Settings UI).
-    #[allow(dead_code)]
+    /// Updates config in-memory and writes it back to disk.
     pub fn update_and_save(&mut self, next: BarConfig) {
         self.config = next;
         if let Err(err) = self.config.save(self.watcher.path()) {
