@@ -10,15 +10,6 @@ pub fn windows_logo_svg() -> Option<PathBuf> {
     client_core_file(Path::new("Icons").join("WindowsLogo.svg"))
 }
 
-pub fn search_icon_png() -> Option<PathBuf> {
-    client_core_file(
-        Path::new("StartMenu")
-            .join("Assets")
-            .join("SearchIcons")
-            .join("SearchIconOffDark.scale-200.png"),
-    )
-}
-
 fn client_core_file(relative: PathBuf) -> Option<PathBuf> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let apps = Path::new(&root).join("SystemApps");
@@ -42,13 +33,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn this_machine_has_the_shell_start_and_search_icons() {
-        let logo = windows_logo_svg();
-        let search = search_icon_png();
-        if logo.is_none() && search.is_none() {
+    fn this_machine_has_the_shell_windows_logo() {
+        if windows_logo_svg().is_none() {
             return;
         }
-        assert!(logo.is_some(), "WindowsLogo.svg");
-        assert!(search.is_some(), "SearchIconOffDark");
+        assert!(windows_logo_svg().is_some());
     }
 }

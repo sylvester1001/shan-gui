@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod broker;
 mod config;
 mod glass;
@@ -34,7 +35,9 @@ fn main() {
     let geom = resolve_geometry(&bar_layout, &bar_config);
     let _takeover_guard = ShellTakeoverGuard;
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(assets::ShellIcons)
+        .run(move |cx: &mut App| {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(geom.bar_logical)),

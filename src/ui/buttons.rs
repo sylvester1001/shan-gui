@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, font, img,
-    px, rgba,
+    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, img, px,
+    rgba, svg,
 };
 
 use super::{IslandUiView, palette, typography::Typography};
@@ -16,71 +16,43 @@ use crate::{
         hover_tip,
         menu::{request_group_window_picker, request_window_context_menu},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
-        tasks::{TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, search_icon_png, windows_logo_svg},
+        tasks::{TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, windows_logo_svg},
     },
 };
 
 impl IslandUiView {
     pub(super) fn start_logo(&self) -> impl IntoElement {
-        let pane = |color: u32| {
-            div()
-                .w(px(11.0))
-                .h(px(11.0))
-                .rounded(px(2.0))
-                .bg(rgba(color))
-        };
+        let ink = rgba(palette::TEXT_PRIMARY);
+        let pane = || div().w(px(6.6)).h(px(6.6)).rounded(px(0.8)).bg(ink);
         div()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(0.8))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(2.0))
-                    .child(pane(0x60a5faff))
-                    .child(pane(0x38bdf8ff)),
+                    .gap(px(0.8))
+                    .child(pane())
+                    .child(pane()),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(2.0))
-                    .child(pane(0x3b82f6ff))
-                    .child(pane(0x0ea5e9ff)),
+                    .gap(px(0.8))
+                    .child(pane())
+                    .child(pane()),
             )
     }
 
-    pub(super) fn search_logo(&self) -> impl IntoElement {
-        let ink = rgba(palette::TEXT_PRIMARY);
-        let handle = |top: f32, left: f32| {
-            div()
-                .absolute()
-                .top(px(top))
-                .left(px(left))
-                .w(px(2.5))
-                .h(px(2.5))
-                .rounded(px(1.0))
-                .bg(ink)
-        };
-        div()
-            .relative()
-            .w(px(24.0))
-            .h(px(24.0))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(1.0))
-                    .left(px(1.0))
-                    .w(px(13.0))
-                    .h(px(13.0))
-                    .rounded(px(7.0))
-                    .border(px(2.0))
-                    .border_color(ink),
-            )
-            .child(handle(13.0, 13.0))
-            .child(handle(16.0, 16.0))
-            .child(handle(19.0, 19.0))
+    fn shell_glyph(&self, path: impl Into<SharedString>, size: f32) -> AnyElement {
+        svg()
+            .path(path)
+            .w(px(size))
+            .h(px(size))
+            .text_color(rgba(palette::TEXT_PRIMARY))
+            .into_any_element()
     }
 
     pub(super) fn render_pinned_button(
@@ -103,24 +75,13 @@ impl IslandUiView {
             match &item.action {
                 PinnedAction::StartMenu => {
                     if let Some(path) = windows_logo_svg() {
-                        img(path).w(px(20.0)).h(px(20.0)).into_any_element()
+                        self.shell_glyph(path.to_string_lossy().into_owned(), 15.0)
                     } else {
                         self.start_logo().into_any_element()
                     }
                 }
-                PinnedAction::Search => {
-                    if let Some(path) = search_icon_png() {
-                        img(path).w(px(20.0)).h(px(20.0)).into_any_element()
-                    } else {
-                        self.search_logo().into_any_element()
-                    }
-                }
-                PinnedAction::TaskView => div()
-                    .font(font("Segoe Fluent Icons"))
-                    .text_size(px(18.0))
-                    .text_color(rgba(palette::TEXT_PRIMARY))
-                    .child("\u{E7C4}")
-                    .into_any_element(),
+                PinnedAction::Search => self.shell_glyph("shell/search.svg", 17.0),
+                PinnedAction::TaskView => self.shell_glyph("shell/taskview.svg", 17.0),
                 PinnedAction::LaunchPin(_) => div()
                     .text_size(px(20.0))
                     .text_color(rgba(palette::TEXT_PRIMARY))
