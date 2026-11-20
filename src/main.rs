@@ -1,3 +1,4 @@
+mod broker;
 mod config;
 mod glass;
 mod layout;
