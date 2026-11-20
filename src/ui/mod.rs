@@ -51,6 +51,8 @@ pub struct IslandUiView {
     icon_cache: IconCache,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
+    search_open: bool,
+    light_theme: bool,
     last_snapshot: WindowSnapshot,
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
@@ -133,11 +135,24 @@ impl IslandUiView {
                         }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
+                        let search_open = crate::win32::current_foreground_flyout()
+                            == crate::win32::FLYOUT_SEARCH;
+                        let search_changed = search_open != view.search_open;
+                        if search_changed {
+                            view.search_open = search_open;
+                        }
+                        let light_theme = crate::taskbar::tasks::system_uses_light_theme();
+                        let theme_changed = light_theme != view.light_theme;
+                        if theme_changed {
+                            view.light_theme = light_theme;
+                        }
                         if fs_resumed
                             || cfg_changed
                             || toggle_takeover_req
                             || sys_changed
                             || win_changed
+                            || search_changed
+                            || theme_changed
                         {
                             cx.notify();
                         }
@@ -170,6 +185,8 @@ impl IslandUiView {
             icon_cache: IconCache::default(),
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
+            search_open: false,
+            light_theme: crate::taskbar::tasks::system_uses_light_theme(),
             last_snapshot: Vec::new(),
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
@@ -337,8 +354,7 @@ impl Render for IslandUiView {
             .flex_shrink_0()
             .child(self.render_utility_button(
                 "btn-tray-overflow",
-                "⌃",
-                &typo,
+                self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 12.0),
                 |view, _, _| {
                     crate::taskbar::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
@@ -348,15 +364,14 @@ impl Render for IslandUiView {
             ))
             .child(self.render_utility_button(
                 "btn-ime",
-                self.sys_status.ime_label,
-                &typo,
+                self.crisp_label(self.sys_status.ime_label.into(), palette::TEXT_PRIMARY, &typo),
                 |_, _, _| {
                     toggle_ime();
                 },
                 cx,
             ))
             .child(capsule_divider())
-            .child(self.render_quick_settings_button(&typo, cx))
+            .child(self.render_quick_settings_button(cx))
             .child(capsule_divider())
             .child(self.render_clock_button(font_weight, cx));
 

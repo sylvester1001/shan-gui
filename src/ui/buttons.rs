@@ -1,12 +1,13 @@
 //! Pinned, per-window and grouped taskbar button rendering.
 
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, img, px,
-    rgba, svg,
+    rgba,
 };
 
 use super::{IslandUiView, palette, typography::Typography};
@@ -16,7 +17,10 @@ use crate::{
         hover_tip,
         menu::{request_group_window_picker, request_window_context_menu},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
-        tasks::{TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, windows_logo_svg},
+        tasks::{
+            TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, bundled_icon,
+            load_picture, search_icon_png,
+        },
     },
 };
 
@@ -46,13 +50,11 @@ impl IslandUiView {
             )
     }
 
-    fn shell_glyph(&self, path: impl Into<SharedString>, size: f32) -> AnyElement {
-        svg()
-            .path(path)
-            .w(px(size))
-            .h(px(size))
-            .text_color(rgba(palette::TEXT_PRIMARY))
-            .into_any_element()
+    fn file_icon(&self, path: &Path, size: f32) -> AnyElement {
+        match load_picture(path) {
+            Some(image) => img(image).w(px(size)).h(px(size)).into_any_element(),
+            None => div().w(px(size)).h(px(size)).into_any_element(),
+        }
     }
 
     pub(super) fn render_pinned_button(
@@ -74,14 +76,28 @@ impl IslandUiView {
         } else {
             match &item.action {
                 PinnedAction::StartMenu => {
-                    if let Some(path) = windows_logo_svg() {
-                        self.shell_glyph(path.to_string_lossy().into_owned(), 15.0)
+                    let path = bundled_icon("Windows_11_start_button_icon.svg");
+                    if path.is_file() {
+                        self.file_icon(&path, 24.0)
                     } else {
                         self.start_logo().into_any_element()
                     }
                 }
-                PinnedAction::Search => self.shell_glyph("shell/search.svg", 17.0),
-                PinnedAction::TaskView => self.shell_glyph("shell/taskview.svg", 17.0),
+                PinnedAction::Search => {
+                    if let Some(path) = search_icon_png(self.search_open, self.light_theme) {
+                        self.file_icon(&path, 20.0)
+                    } else {
+                        self.fluent_glyph('\u{E721}', 16.0)
+                    }
+                }
+                PinnedAction::TaskView => {
+                    let path = bundled_icon("icons8-task-view-96.png");
+                    if path.is_file() {
+                        self.file_icon(&path, 24.0)
+                    } else {
+                        self.fluent_glyph('\u{E7C4}', 16.0)
+                    }
+                }
                 PinnedAction::LaunchPin(_) => div()
                     .text_size(px(20.0))
                     .text_color(rgba(palette::TEXT_PRIMARY))

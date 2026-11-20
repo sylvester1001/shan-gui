@@ -1,23 +1,35 @@
 //! Right-hand utility capsule: tray overflow, IME, quick settings and clock.
 
 use gpui::{
-    Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px, rgba,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, font, px, rgba,
 };
 
-use super::{IslandUiView, palette, typography::Typography};
-use crate::taskbar::sys_controls::{
-    NetworkState, adjust_volume_steps, toggle_mute, toggle_notification_center,
-    toggle_quick_settings,
+use super::{IslandUiView, palette};
+use crate::taskbar::{
+    status_glyphs::{battery_glyph, network_glyph, volume_glyph},
+    sys_controls::{
+        adjust_volume_steps, toggle_mute, toggle_notification_center, toggle_quick_settings,
+    },
 };
 
 impl IslandUiView {
+    pub(super) fn fluent_glyph(&self, glyph: char, size: f32) -> AnyElement {
+        div()
+            .font(font("Segoe Fluent Icons"))
+            .text_size(px(size))
+            .line_height(px(size))
+            .text_color(rgba(palette::TEXT_PRIMARY))
+            .flex_shrink_0()
+            .child(SharedString::from(glyph.to_string()))
+            .into_any_element()
+    }
+
     pub(super) fn render_utility_button(
         &self,
         id: &'static str,
-        label: impl Into<SharedString>,
-        typo: &Typography,
+        child: impl IntoElement,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -35,7 +47,7 @@ impl IslandUiView {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, typo))
+            .child(child)
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
             }))
@@ -43,33 +55,18 @@ impl IslandUiView {
 
     pub(super) fn render_quick_settings_button(
         &self,
-        typo: &Typography,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
         let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
-        let net_part = match self.sys_status.network {
-            NetworkState::Wifi => "📶",
-            NetworkState::Ethernet => "🌐",
-            NetworkState::Limited => "⚠",
-            NetworkState::Offline => "离线",
-        };
-        let vol_part = if self.sys_status.muted || self.sys_status.volume_pct == 0 {
-            "🔇".to_string()
-        } else {
-            format!("🔊 {}%", self.sys_status.volume_pct)
-        };
-        let label = match self.sys_status.battery_pct {
-            Some(pct) => {
-                let icon = if self.sys_status.charging {
-                    "⚡"
-                } else {
-                    "🔋"
-                };
-                format!("{net_part}  {vol_part}  {icon}{pct}%")
-            }
-            None => format!("{net_part}  {vol_part}"),
-        };
+        let net = self.fluent_glyph(network_glyph(self.sys_status.network), 16.0);
+        let vol = self.fluent_glyph(
+            volume_glyph(self.sys_status.muted, self.sys_status.volume_pct),
+            16.0,
+        );
+        let battery = self.sys_status.battery_pct.map(|pct| {
+            self.fluent_glyph(battery_glyph(pct, self.sys_status.charging), 16.0)
+        });
 
         div()
             .id("btn-quick-settings")
@@ -80,10 +77,14 @@ impl IslandUiView {
             .active(move |s| s.bg(active_bg))
             .cursor_pointer()
             .flex()
+            .flex_row()
             .items_center()
             .justify_center()
+            .gap(px(10.0))
             .flex_shrink_0()
-            .child(self.crisp_label(label.into(), palette::TEXT_PRIMARY, typo))
+            .child(net)
+            .child(vol)
+            .children(battery)
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_quick_settings();
             }))

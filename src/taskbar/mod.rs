@@ -7,6 +7,7 @@ pub mod pinned;
 pub mod pins;
 pub mod plugin;
 pub mod shell_bar;
+pub mod status_glyphs;
 pub mod sys_controls;
 pub mod tasks;
 pub mod tray_probe;
