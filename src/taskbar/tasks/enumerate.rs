@@ -103,6 +103,18 @@ pub fn enumerate_taskbar_windows(
         .collect()
 }
 
+/// A window the broker may act on: visible taskbar entry, non-empty title,
+/// not this process, and not a shell desktop window.
+pub(crate) fn is_valid_task_window(hwnd: HWND, self_pid: u32) -> bool {
+    if !is_taskbar_window(hwnd, self_pid) {
+        return false;
+    }
+    if get_window_title(hwnd).is_empty() {
+        return false;
+    }
+    !is_ignored_shell_window(&get_window_class(hwnd))
+}
+
 fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {

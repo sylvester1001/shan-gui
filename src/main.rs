@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod broker;
 mod config;
 mod glass;
@@ -17,6 +19,15 @@ use crate::{
 
 fn main() {
     env_logger::init();
+
+    // The helper must not touch GPUI, the glass renderer, or the native taskbar.
+    if std::env::args().any(|arg| arg == "--broker") {
+        if let Err(err) = broker::run_broker_process() {
+            log::error!("[broker] stopped: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let bar_config = BarConfig::load_or_default("bar_config.toml");
     let bar_layout = BarLayout::from_config(&bar_config);
