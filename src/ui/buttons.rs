@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, img, px,
-    rgba,
+    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, font, img,
+    px, rgba,
 };
 
 use super::{IslandUiView, palette, typography::Typography};
@@ -16,7 +16,7 @@ use crate::{
         hover_tip,
         menu::{request_group_window_picker, request_window_context_menu},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
-        tasks::{TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize},
+        tasks::{TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, search_icon_png, windows_logo_svg},
     },
 };
 
@@ -83,28 +83,6 @@ impl IslandUiView {
             .child(handle(19.0, 19.0))
     }
 
-    pub(super) fn task_view_logo(&self) -> impl IntoElement {
-        let ink = rgba(palette::TEXT_PRIMARY);
-        let pane = |top: f32, left: f32| {
-            div()
-                .absolute()
-                .top(px(top))
-                .left(px(left))
-                .w(px(13.0))
-                .h(px(9.0))
-                .rounded(px(2.0))
-                .border(px(1.5))
-                .border_color(ink)
-                .bg(rgba(0xffffff18))
-        };
-        div()
-            .relative()
-            .w(px(24.0))
-            .h(px(24.0))
-            .child(pane(2.0, 1.0))
-            .child(pane(11.0, 8.0))
-    }
-
     pub(super) fn render_pinned_button(
         &self,
         item: &PinnedItem,
@@ -123,9 +101,26 @@ impl IslandUiView {
                 .into_any_element()
         } else {
             match &item.action {
-                PinnedAction::StartMenu => self.start_logo().into_any_element(),
-                PinnedAction::Search => self.search_logo().into_any_element(),
-                PinnedAction::TaskView => self.task_view_logo().into_any_element(),
+                PinnedAction::StartMenu => {
+                    if let Some(path) = windows_logo_svg() {
+                        img(path).w(px(20.0)).h(px(20.0)).into_any_element()
+                    } else {
+                        self.start_logo().into_any_element()
+                    }
+                }
+                PinnedAction::Search => {
+                    if let Some(path) = search_icon_png() {
+                        img(path).w(px(20.0)).h(px(20.0)).into_any_element()
+                    } else {
+                        self.search_logo().into_any_element()
+                    }
+                }
+                PinnedAction::TaskView => div()
+                    .font(font("Segoe Fluent Icons"))
+                    .text_size(px(18.0))
+                    .text_color(rgba(palette::TEXT_PRIMARY))
+                    .child("\u{E7C4}")
+                    .into_any_element(),
                 PinnedAction::LaunchPin(_) => div()
                     .text_size(px(20.0))
                     .text_color(rgba(palette::TEXT_PRIMARY))

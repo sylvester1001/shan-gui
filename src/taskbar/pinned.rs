@@ -8,10 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_ESCAPE, VK_LWIN, VK_S, VK_TAB,
 };
 
-use super::tasks::{
-    extract_aumid_icon, extract_file_icon, extract_search_glyph, extract_task_view_glyph,
-    extract_windows_logo,
-};
+use super::tasks::{extract_aumid_icon, extract_file_icon};
 use crate::config::{BarConfig, PinnedAppConfig};
 
 #[derive(Clone, Debug)]
@@ -37,20 +34,14 @@ pub fn items_for_config(cfg: &BarConfig) -> Vec<PinnedItem> {
         id: "pin-start".to_string(),
         label: "开始".to_string(),
         action: PinnedAction::StartMenu,
-        icon: extract_windows_logo().or_else(|| {
-            log::warn!("[shell-icon] Windows logo unavailable, using drawn fallback");
-            None
-        }),
+        icon: None,
     }];
     if cfg.show_search_button {
         items.push(PinnedItem {
             id: "pin-search".to_string(),
             label: "搜索".to_string(),
             action: PinnedAction::Search,
-            icon: extract_search_glyph().or_else(|| {
-                log::warn!("[shell-icon] search glyph unavailable, using drawn fallback");
-                None
-            }),
+            icon: None,
         });
     }
     if cfg.show_task_view_button {
@@ -58,10 +49,7 @@ pub fn items_for_config(cfg: &BarConfig) -> Vec<PinnedItem> {
             id: "pin-task-view".to_string(),
             label: "任务视图".to_string(),
             action: PinnedAction::TaskView,
-            icon: extract_task_view_glyph().or_else(|| {
-                log::warn!("[shell-icon] task view glyph unavailable, using drawn fallback");
-                None
-            }),
+            icon: None,
         });
     }
     for app in &cfg.pinned_apps {
