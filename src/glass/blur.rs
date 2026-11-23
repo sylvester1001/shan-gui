@@ -1,20 +1,18 @@
-use anyhow::{Context, Result, anyhow};
 use crate::glass::params::FileMtimeWatcher;
+use anyhow::{Context, Result, anyhow};
 use windows::{
     Win32::Graphics::{
-        Direct3D::{
-            D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
-        },
         Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob},
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
             D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
             D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D,
             D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
             D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-            ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-            ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
-            ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+            ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+            ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+            ID3D11VertexShader,
         },
         Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
     },
@@ -127,6 +125,14 @@ pub struct DualKawaseBlur {
 }
 
 impl DualKawaseBlur {
+    pub fn matches(&self, width: u32, height: u32) -> bool {
+        self.width == width && self.height == height
+    }
+
+    pub fn output_srv(&self) -> &ID3D11ShaderResourceView {
+        &self.output.srv
+    }
+
     pub fn new(
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -171,10 +177,6 @@ impl DualKawaseBlur {
             half_b,
             output,
         })
-    }
-
-    pub fn output_srv(&self) -> &ID3D11ShaderResourceView {
-        &self.output.srv
     }
 
     /// Checks `shaders/blur.hlsl` mtime every 500ms; keeps previous shaders on compile error.
@@ -299,7 +301,11 @@ impl DualKawaseBlur {
             self.context
                 .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                 .context("Map blur CB")?;
-            std::ptr::copy_nonoverlapping(&cb_data as *const BlurCb, mapped.pData as *mut BlurCb, 1);
+            std::ptr::copy_nonoverlapping(
+                &cb_data as *const BlurCb,
+                mapped.pData as *mut BlurCb,
+                1,
+            );
             self.context.Unmap(&self.cb, 0);
 
             self.context.PSSetShaderResources(0, Some(&[None]));
@@ -330,7 +336,12 @@ fn create_targets(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-) -> Result<(RenderTargetTex, RenderTargetTex, RenderTargetTex, RenderTargetTex)> {
+) -> Result<(
+    RenderTargetTex,
+    RenderTargetTex,
+    RenderTargetTex,
+    RenderTargetTex,
+)> {
     let half_w = (width / 2).max(1);
     let half_h = (height / 2).max(1);
 
@@ -368,7 +379,11 @@ fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
                     String::from_utf8_lossy(slice).into_owned()
                 })
                 .unwrap_or_else(|| format!("{e:?}"));
-            return Err(anyhow!("Blur HLSL compile error ({}): {}", entry.display(), msg));
+            return Err(anyhow!(
+                "Blur HLSL compile error ({}): {}",
+                entry.display(),
+                msg
+            ));
         }
         code.ok_or_else(|| anyhow!("D3DCompile returned null blob"))
     }

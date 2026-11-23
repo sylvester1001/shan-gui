@@ -14,7 +14,10 @@ use windows::{
                 DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
                 DwmSetWindowAttribute,
             },
-            Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+            Gdi::{
+                ClientToScreen, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SetWindowRgn,
+            },
         },
         System::{
             SystemInformation::GetTickCount64,
@@ -397,5 +400,30 @@ pub fn set_bar_capture_exclusion(exclude: bool) {
     };
     for hwnd in bar_hwnds() {
         let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+    }
+}
+
+/// Work area of the monitor that contains `(x, y)`, in physical pixels.
+#[cfg(target_os = "windows")]
+pub fn work_area_at(x: i32, y: i32) -> Option<PhysRect> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let work = info.rcWork;
+        Some(PhysRect {
+            left: work.left,
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
+        })
     }
 }

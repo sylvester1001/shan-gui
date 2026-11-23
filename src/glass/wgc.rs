@@ -27,7 +27,7 @@ use windows::{
             Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
         },
         System::{
-            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+            Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
             WinRT::{
                 Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
                 Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -185,6 +185,23 @@ impl WgcSession {
         self.session.is_some() && self.pool.is_some()
     }
 
+    /// The exclusion list is snapshotted at start. A popup HWND registered
+    /// later is invisible to capture only after this runs again.
+    pub fn refresh_exclusion(&mut self) -> Result<()> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let display = session
+            .cast::<IDisplayGraphicsCaptureSession>()
+            .context("IDisplayGraphicsCaptureSession is missing")?;
+        let exclusion = exclusion_list()?;
+        display
+            .SetWindowExclusionList(&exclusion)
+            .context("SetWindowExclusionList failed")?;
+        self._exclusion = Some(exclusion);
+        Ok(())
+    }
+
     pub fn restart(&mut self, device: &ID3D11Device, mon_rect: PhysRect) -> Result<()> {
         if self.is_running() {
             return Ok(());
@@ -229,7 +246,17 @@ impl WgcSession {
         let Some(event) = self.frame_event else {
             return 258;
         };
-        unsafe { WaitForSingleObject(HANDLE(event as *mut core::ffi::c_void), timeout_ms).0 }
+        let menu = super::bridge::menu_event_raw();
+        unsafe {
+            if menu == 0 {
+                return WaitForSingleObject(HANDLE(event as *mut core::ffi::c_void), timeout_ms).0;
+            }
+            let handles = [
+                HANDLE(event as *mut core::ffi::c_void),
+                HANDLE(menu as *mut core::ffi::c_void),
+            ];
+            WaitForMultipleObjects(&handles, false, timeout_ms).0
+        }
     }
 
     pub fn pause(&mut self) {

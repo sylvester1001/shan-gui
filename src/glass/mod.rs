@@ -1,8 +1,11 @@
+pub(crate) mod anim;
 mod blur;
+pub(crate) mod bridge;
 mod capture;
 mod d3d;
 mod latency;
 pub mod params;
+mod plate;
 mod wgc;
 mod window;
 
@@ -29,6 +32,7 @@ use crate::{
         capture::{CaptureUpdate, DesktopCapture},
         d3d::{D3DGlassRenderer, GlassParamsCb},
         params::{GlassParams, GlassStyle, ParamsWatcher},
+        plate::GlassPlate,
         window::create_glass_window,
     },
     layout::{BarLayout, PhysRect, ResolvedGeometry},
@@ -103,7 +107,8 @@ fn build_glass_cb(
         sheen_alpha: 0.0,
         corner_power: 0.0,
         style_clear: 0.0,
-        _pad: [0.0; 3],
+        opacity: 1.0,
+        _pad: [0.0; 2],
     };
     apply_params_to_cb(&mut cb, p, scale, false);
     cb
@@ -440,6 +445,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
     let mut rendered_initial = false;
+    let mut menu_plate = GlassPlate::new();
 
     while yield_ctrl.pump_messages(glass_hwnd, ui_hwnd) {
         if yield_ctrl.sync_phase(
@@ -458,16 +464,24 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         yield_ctrl.maintain_zorder(glass_hwnd, ui_hwnd);
 
+        menu_plate.begin_frame(&renderer, &mut capture);
+        let menu_fading = menu_plate.is_fading();
+        capture.set_idle_wait(if menu_fading { 8 } else { 200 });
+
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
         let blur_shader_changed = blur.poll_hot_reload();
-        let cap = capture.update(16);
+        let cap = capture.update(if menu_fading { 8 } else { 16 });
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
         // immediately without rendering.
         if fullscreen::is_fullscreen_hidden()
             || (cap.updated && fullscreen::sync_with_detector(&fs_detector))
         {
+            if fullscreen::is_fullscreen_hidden() {
+                bridge::publish_close();
+                menu_plate.conceal(&mut capture);
+            }
             continue;
         }
 
@@ -507,9 +521,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     freshly_rendered = cap.has_frame;
                 }
             }
-        } else if !cap.available {
+        } else if !cap.available && !menu_fading {
             latency::record_unavailable_sleep();
             std::thread::sleep(Duration::from_millis(16));
+        }
+
+        if menu_fading || cap.updated {
+            menu_plate.draw(&renderer, &capture, &cb);
         }
 
         latency::maybe_log();

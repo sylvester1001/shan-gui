@@ -32,8 +32,13 @@ cbuffer GlassParamsCB : register(b0) {
     float sheen_alpha;
     float corner_power;
     float style_clear;
-    float3 _pad;
+    float opacity;
+    float2 _pad;
 };
+
+float4 fade(float4 c) {
+    return c * saturate(opacity);
+}
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -117,9 +122,9 @@ float4 ps_main(VSOut inp) : SV_Target {
     if (cov <= 0.0) {
         // Pure shadow outside the bar (debug_view 1-5 omit shadow for inspection)
         if (debug_view != 0u || has_capture < 0.5) {
-            return float4(0.0, 0.0, 0.0, 0.0);
+            return fade(float4(0.0, 0.0, 0.0, 0.0));
         }
-        return float4(0.0, 0.0, 0.0, shadow_a);
+        return fade(float4(0.0, 0.0, 0.0, shadow_a));
     }
 
     // 1. Depth inside boundary & normalized bezel parameter t in [0, 1]
@@ -159,7 +164,7 @@ float4 ps_main(VSOut inp) : SV_Target {
     // Debug View 3: Normal map
     if (debug_view == 3u) {
         float3 vis_n = n * 0.5 + 0.5;
-        return float4(vis_n * cov, cov);
+        return fade(float4(vis_n * cov, cov));
     }
 
     // Debug View 4: Displacement vector visualization
@@ -171,7 +176,7 @@ float4 ps_main(VSOut inp) : SV_Target {
             0.5 + norm_off.y * 0.5,
             saturate(length(offset) / scale)
         );
-        return float4(vis_off * cov, cov);
+        return fade(float4(vis_off * cov, cov));
     }
 
     // 5. Specular rim & inner glow (switches cleanly between Volume and Clear styles)
@@ -198,25 +203,25 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     // Debug View 5: Specular highlight only
     if (debug_view == 5u) {
-        return float4(saturate(spec_rgb) * cov, cov);
+        return fade(float4(saturate(spec_rgb) * cov, cov));
     }
 
     if (has_capture < 0.5) {
-        return float4(0.0, 0.0, 0.0, 0.0);
+        return fade(float4(0.0, 0.0, 0.0, 0.0));
     }
 
     // Debug View 1: Raw sharp capture (1:1 aligned)
     if (debug_view == 1u) {
         float2 uv = (cap_origin + p) / max(cap_size, float2(1.0, 1.0));
         float3 raw_col = backdrop_sharp.SampleLevel(linear_clamp, uv, 0).rgb;
-        return float4(raw_col * cov, cov);
+        return fade(float4(raw_col * cov, cov));
     }
 
     // Debug View 2: Pure blurred backdrop (no refraction)
     if (debug_view == 2u) {
         float2 uv = (cap_origin + p) / max(cap_size, float2(1.0, 1.0));
         float3 blur_col = backdrop_blur.SampleLevel(linear_clamp, uv, 0).rgb;
-        return float4(blur_col * cov, cov);
+        return fade(float4(blur_col * cov, cov));
     }
 
     // 6. Final Liquid Glass:
@@ -259,5 +264,5 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     // Composite premultiplied glass over outer shadow cleanly at the anti-aliased edge
     float out_a = cov + shadow_a * (1.0 - cov);
-    return float4(col * cov, out_a);
+    return fade(float4(col * cov, out_a));
 }

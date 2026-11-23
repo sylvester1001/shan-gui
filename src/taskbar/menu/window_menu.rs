@@ -4,14 +4,13 @@ use std::path::PathBuf;
 
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{
-        AppendMenuW, IsIconic, IsWindow, IsZoomed, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-        MF_UNCHECKED,
-    },
+    UI::WindowsAndMessaging::{IsIconic, IsWindow, IsZoomed},
 };
 
 use super::bar_menu::mark_bar_config_dirty;
-use super::popup::{append_menu_text, spawn_isolated_popup_menu, truncate_menu_label};
+use super::glass_menu::{self, GlassRow};
+use super::place::MenuAnchor;
+use super::popup::truncate_menu_label;
 use crate::config::{BarConfig, PinnedAppConfig};
 use crate::taskbar::pins::{
     TrackMenuAction, apply_pin, apply_unpin, can_launch, track_menu_actions,
@@ -34,7 +33,7 @@ pub struct AppContextMenu {
 ///
 /// Window rows call `perform_action`. Pin and unpin write `pinned_apps` and
 /// mark the bar config dirty so the island hot-reloads.
-pub fn request_app_context_menu(request: AppContextMenu) {
+pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor) {
     let can_launch_app = request.launch.as_ref().is_some_and(can_launch);
     let pinned = request.pinned_id.is_some();
     let plan = track_menu_actions(pinned, can_launch_app, request.windows.len());
@@ -55,92 +54,72 @@ pub fn request_app_context_menu(request: AppContextMenu) {
         windows,
     } = request;
     let commands_for_run = commands;
-    let windows_for_build = windows.clone();
-    let windows_for_run = windows;
+    let windows_for_run = windows.clone();
+    let mut rows = Vec::new();
+    let mut command_index = 0usize;
+    for action in plan {
+        if action == TrackMenuAction::Separator {
+            rows.push(GlassRow::separator());
+            continue;
+        }
+        if let Some(row) = planned_row(command_index, action, &windows) {
+            rows.push(row);
+            command_index += 1;
+        }
+    }
 
-    spawn_isolated_popup_menu(
-        "taskbar-app-menu",
-        move |menu| {
-            let mut cursor = 0usize;
-            for action in plan {
-                if action == TrackMenuAction::Separator {
-                    unsafe {
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                    }
-                    continue;
-                }
-                let id = cursor + 1;
-                cursor += 1;
-                append_planned_item(menu, id, action, &windows_for_build);
-            }
-            cursor != 0
-        },
-        move |cmd| {
-            let Some(action) = commands_for_run.get(cmd.wrapping_sub(1)).copied() else {
-                return;
-            };
-            run_menu_action(
-                action,
-                &windows_for_run,
-                &config_path,
-                config,
-                pinned_id,
-                launch,
-            );
-        },
-    );
+    glass_menu::open_glass_menu(rows, anchor, move |id| {
+        let Some(action) = commands_for_run.get(id).copied() else {
+            return;
+        };
+        run_menu_action(
+            action,
+            &windows_for_run,
+            &config_path,
+            config,
+            pinned_id,
+            launch,
+        );
+    });
 }
 
-fn append_planned_item(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+fn planned_row(
     id: usize,
     action: TrackMenuAction,
     windows: &[(isize, String, bool)],
-) {
-    match action {
+) -> Option<GlassRow> {
+    let row = match action {
         TrackMenuAction::RestoreOrMaximize => {
             let label = match windows.first().and_then(|window| window_chrome(window.0)) {
                 Some((iconic, zoomed)) if iconic || zoomed => "还原 (Restore)",
                 _ => "最大化 (Maximize)",
             };
-            append_menu_text(menu, MF_STRING, id, label);
+            GlassRow::item(id, label, true, false)
         }
         TrackMenuAction::Minimize => {
             let iconic = windows
                 .first()
                 .and_then(|window| window_chrome(window.0))
                 .is_some_and(|(iconic, _)| iconic);
-            let flags = if iconic {
-                MF_STRING | MF_GRAYED
-            } else {
-                MF_STRING
-            };
-            append_menu_text(menu, flags, id, "最小化 (Minimize)");
+            GlassRow::item(id, "最小化 (Minimize)", !iconic, false)
         }
-        TrackMenuAction::Close => append_menu_text(menu, MF_STRING, id, "关闭窗口 (Close)"),
-        TrackMenuAction::OpenNew => {
-            append_menu_text(menu, MF_STRING, id, "打开新窗口 (New window)")
-        }
-        TrackMenuAction::Pin => {
-            append_menu_text(menu, MF_STRING, id, "固定到任务栏 (Pin to taskbar)")
-        }
+        TrackMenuAction::Close => GlassRow::item(id, "关闭窗口 (Close)", true, false),
+        TrackMenuAction::OpenNew => GlassRow::item(id, "打开新窗口 (New window)", true, false),
+        TrackMenuAction::Pin => GlassRow::item(id, "固定到任务栏 (Pin to taskbar)", true, false),
         TrackMenuAction::Unpin => {
-            append_menu_text(menu, MF_STRING, id, "从任务栏取消固定 (Unpin from taskbar)")
+            GlassRow::item(id, "从任务栏取消固定 (Unpin from taskbar)", true, false)
         }
         TrackMenuAction::MinimizeAll => {
-            append_menu_text(menu, MF_STRING, id, "全部最小化 (Minimize all)")
+            GlassRow::item(id, "全部最小化 (Minimize all)", true, false)
         }
-        TrackMenuAction::CloseAll => append_menu_text(menu, MF_STRING, id, "全部关闭 (Close all)"),
+        TrackMenuAction::CloseAll => GlassRow::item(id, "全部关闭 (Close all)", true, false),
         TrackMenuAction::ActivateWindow(index) => {
-            let Some((_, title, is_active)) = windows.get(index) else {
-                return;
-            };
-            let flags = MF_STRING | if *is_active { MF_CHECKED } else { MF_UNCHECKED };
-            let label = truncate_menu_label(title, 52);
-            append_menu_text(menu, flags, id, &label);
+            let (_, title, is_active) = windows.get(index)?;
+            GlassRow::item(id, truncate_menu_label(title, 52), true, *is_active)
         }
-        TrackMenuAction::Separator => {}
-    }
+        TrackMenuAction::Separator => GlassRow::separator(),
+    };
+    Some(row)
 }
 
 fn run_menu_action(
@@ -261,7 +240,7 @@ fn window_chrome(hwnd_raw: isize) -> Option<(bool, bool)> {
 }
 
 /// Show a window switcher menu when clicking a grouped taskbar button with multiple windows.
-pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>) {
+pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>, anchor: MenuAnchor) {
     if entries.is_empty() {
         return;
     }
@@ -269,45 +248,47 @@ pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>) {
     const CMD_MINIMIZE_ALL: usize = 2;
     const CMD_CLOSE_ALL: usize = 3;
 
-    let cmd_entries = entries.clone();
-    spawn_isolated_popup_menu(
-        "taskbar-group-picker",
-        move |menu| {
-            for (idx, (_, title, is_active)) in entries.iter().enumerate() {
-                let flags = MF_STRING | if *is_active { MF_CHECKED } else { MF_UNCHECKED };
-                let label = truncate_menu_label(title, 52);
-                append_menu_text(menu, flags, CMD_WINDOW_BASE + idx, &label);
+    let mut rows = Vec::with_capacity(entries.len() + 3);
+    for (idx, (_, title, is_active)) in entries.iter().enumerate() {
+        rows.push(GlassRow::item(
+            CMD_WINDOW_BASE + idx,
+            truncate_menu_label(title, 52),
+            true,
+            *is_active,
+        ));
+    }
+    rows.push(GlassRow::separator());
+    rows.push(GlassRow::item(
+        CMD_MINIMIZE_ALL,
+        "全部最小化 (Minimize all)",
+        true,
+        false,
+    ));
+    rows.push(GlassRow::item(
+        CMD_CLOSE_ALL,
+        "全部关闭 (Close all)",
+        true,
+        false,
+    ));
+
+    let cmd_entries = entries;
+    glass_menu::open_glass_menu(rows, anchor, move |cmd| match cmd {
+        CMD_MINIMIZE_ALL => {
+            for (hwnd_raw, _, _) in &cmd_entries {
+                perform_action(*hwnd_raw, WindowAction::Minimize);
             }
-            unsafe {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            clear_last_external_fg();
+        }
+        CMD_CLOSE_ALL => {
+            for (hwnd_raw, _, _) in &cmd_entries {
+                perform_action(*hwnd_raw, WindowAction::Close);
             }
-            append_menu_text(
-                menu,
-                MF_STRING,
-                CMD_MINIMIZE_ALL,
-                "全部最小化 (Minimize all)",
-            );
-            append_menu_text(menu, MF_STRING, CMD_CLOSE_ALL, "全部关闭 (Close all)");
-            true
-        },
-        move |cmd| match cmd {
-            CMD_MINIMIZE_ALL => {
-                for (hwnd_raw, _, _) in &cmd_entries {
-                    perform_action(*hwnd_raw, WindowAction::Minimize);
-                }
-                clear_last_external_fg();
+        }
+        id if id >= CMD_WINDOW_BASE => {
+            if let Some((hwnd_raw, _, _)) = cmd_entries.get(id - CMD_WINDOW_BASE) {
+                activate_window_foreground(*hwnd_raw);
             }
-            CMD_CLOSE_ALL => {
-                for (hwnd_raw, _, _) in &cmd_entries {
-                    perform_action(*hwnd_raw, WindowAction::Close);
-                }
-            }
-            id if id >= CMD_WINDOW_BASE => {
-                if let Some((hwnd_raw, _, _)) = cmd_entries.get(id - CMD_WINDOW_BASE) {
-                    activate_window_foreground(*hwnd_raw);
-                }
-            }
-            _ => {}
-        },
-    );
+        }
+        _ => {}
+    });
 }

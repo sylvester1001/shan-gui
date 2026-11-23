@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, img,
-    prelude::FluentBuilder, px, rgba,
+    MouseUpEvent, ParentElement, Pixels, Point, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, rgba,
 };
 
 use super::{IslandUiView, SlotAction, SlotPress, palette, typography::Typography};
@@ -149,10 +149,10 @@ impl IslandUiView {
             button
                 .on_mouse_up(
                     MouseButton::Right,
-                    cx.listener(move |view, _, _, cx| {
+                    cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                         cx.stop_propagation();
                         hover_tip::hide_now();
-                        view.open_track_menu(Some(app.clone()), &[]);
+                        view.open_track_menu(Some(app.clone()), &[], ev.position);
                     }),
                 )
                 .into_any_element()
@@ -302,22 +302,30 @@ impl IslandUiView {
         })
     }
 
-    fn open_track_menu(&self, pinned: Option<PinnedAppConfig>, windows: &[TaskWindowItem]) {
+    fn open_track_menu(
+        &self,
+        pinned: Option<PinnedAppConfig>,
+        windows: &[TaskWindowItem],
+        at: Point<Pixels>,
+    ) {
         let launch = match &pinned {
             Some(app) if can_launch(app) => Some(app.clone()),
             Some(_) => None,
             None => launch_config_from_windows(windows),
         };
-        request_app_context_menu(AppContextMenu {
-            config_path: self.config_watcher.config_path(),
-            config: self.config_watcher.config().clone(),
-            pinned_id: pinned.map(|app| app.id),
-            launch,
-            windows: windows
-                .iter()
-                .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
-                .collect(),
-        });
+        request_app_context_menu(
+            AppContextMenu {
+                config_path: self.config_watcher.config_path(),
+                config: self.config_watcher.config().clone(),
+                pinned_id: pinned.map(|app| app.id),
+                launch,
+                windows: windows
+                    .iter()
+                    .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
+                    .collect(),
+            },
+            self.menu_anchor_at(at),
+        );
     }
 
     pub(super) fn render_app_icon(
@@ -471,9 +479,13 @@ impl IslandUiView {
             })
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(move |view, _, _, cx| {
+                cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                     cx.stop_propagation();
-                    view.open_track_menu(menu_pin.clone(), std::slice::from_ref(&menu_window));
+                    view.open_track_menu(
+                        menu_pin.clone(),
+                        std::slice::from_ref(&menu_window),
+                        ev.position,
+                    );
                 }),
             )
     }
@@ -542,10 +554,10 @@ impl IslandUiView {
         })
         .on_mouse_up(
             MouseButton::Right,
-            cx.listener(move |view, _, _, cx| {
+            cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                 cx.stop_propagation();
                 hover_tip::hide_now();
-                view.open_track_menu(menu_pin.clone(), &menu_windows);
+                view.open_track_menu(menu_pin.clone(), &menu_windows, ev.position);
             }),
         );
 

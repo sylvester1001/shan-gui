@@ -16,8 +16,8 @@ use crate::{
         fullscreen::FullscreenDetector,
         hover_tip,
         menu::{
-            mark_bar_config_dirty, request_bar_settings_menu, request_group_window_picker,
-            take_bar_config_dirty, take_bar_menu_actions,
+            MenuAnchor, mark_bar_config_dirty, request_bar_settings_menu,
+            request_group_window_picker, take_bar_config_dirty, take_bar_menu_actions,
         },
         pinned::{PinnedAction, PinnedItem, items_for_config},
         pins::{
@@ -78,7 +78,9 @@ pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
     bar_logical_w: f32,
+    bar_left_phys: i32,
     bar_top_phys: i32,
+    scale_factor: f32,
     bar_height: f32,
     bar_corner_radius: f32,
     config_watcher: BarConfigWatcher,
@@ -216,7 +218,9 @@ impl IslandUiView {
             ui_hwnd_raw,
             target_workarea: geom.target_workarea,
             bar_logical_w: f32::from(geom.bar_logical.size.width),
+            bar_left_phys: geom.bar_phys.left,
             bar_top_phys: geom.bar_phys.top,
+            scale_factor: geom.scale_factor,
             bar_height: layout.height,
             bar_corner_radius: layout.corner_radius,
             config_watcher,
@@ -479,7 +483,10 @@ impl IslandUiView {
         };
         if !drag.dragging {
             let action = drag.action;
-            cx.defer_in(window, move |view, _, cx| view.run_slot_action(action, cx));
+            let anchor = self.menu_anchor_for_index(drag.index);
+            cx.defer_in(window, move |view, _, cx| {
+                view.run_slot_action(action, anchor, cx)
+            });
             return;
         }
         if drag.outside || !inside_bar {
@@ -497,7 +504,7 @@ impl IslandUiView {
         }
     }
 
-    fn run_slot_action(&mut self, action: SlotAction, cx: &mut Context<Self>) {
+    fn run_slot_action(&mut self, action: SlotAction, anchor: MenuAnchor, cx: &mut Context<Self>) {
         match action {
             SlotAction::Launch(app) => crate::taskbar::launch::launch(&app),
             SlotAction::Activate(hwnd) => {
@@ -506,7 +513,59 @@ impl IslandUiView {
                     cx.notify();
                 }
             }
-            SlotAction::Picker(entries) => request_group_window_picker(entries),
+            SlotAction::Picker(entries) => request_group_window_picker(entries, anchor),
+        }
+    }
+
+    pub(super) fn menu_anchor_at(&self, at: Point<Pixels>) -> MenuAnchor {
+        let button = self
+            .slot_bounds
+            .lock()
+            .ok()
+            .and_then(|bounds| bounds.iter().find(|slot| slot.contains(&at)).copied())
+            .map(|bounds| self.bounds_to_phys(bounds))
+            .unwrap_or_else(|| self.fallback_button());
+        MenuAnchor {
+            button,
+            bar_top: self.bar_top_phys,
+            scale: self.scale_factor.max(1.0),
+        }
+    }
+
+    fn menu_anchor_for_index(&self, index: usize) -> MenuAnchor {
+        let button = self
+            .slot_bounds
+            .lock()
+            .ok()
+            .and_then(|bounds| bounds.get(index).copied())
+            .map(|bounds| self.bounds_to_phys(bounds))
+            .unwrap_or_else(|| self.fallback_button());
+        MenuAnchor {
+            button,
+            bar_top: self.bar_top_phys,
+            scale: self.scale_factor.max(1.0),
+        }
+    }
+
+    fn bounds_to_phys(&self, bounds: Bounds<Pixels>) -> PhysRect {
+        let scale = self.scale_factor.max(1.0);
+        let left = self.bar_left_phys + (f32::from(bounds.origin.x) * scale).round() as i32;
+        let top = self.bar_top_phys + (f32::from(bounds.origin.y) * scale).round() as i32;
+        PhysRect {
+            left,
+            top,
+            right: left + (f32::from(bounds.size.width) * scale).round() as i32,
+            bottom: top + (f32::from(bounds.size.height) * scale).round() as i32,
+        }
+    }
+
+    fn fallback_button(&self) -> PhysRect {
+        let side = (self.bar_height * self.scale_factor.max(1.0)).round() as i32;
+        PhysRect {
+            left: self.bar_left_phys,
+            top: self.bar_top_phys,
+            right: self.bar_left_phys + side.max(1),
+            bottom: self.bar_top_phys + side.max(1),
         }
     }
 

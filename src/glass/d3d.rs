@@ -73,7 +73,9 @@ pub struct GlassParamsCb {
     pub sheen_alpha: f32,
     pub corner_power: f32,
     pub style_clear: f32,
-    pub _pad: [f32; 3],
+    /// 1 is fully shown. The bar passes 1. A popup fades this and nothing else.
+    pub opacity: f32,
+    pub _pad: [f32; 2],
 }
 
 pub struct D3DGlassRenderer {

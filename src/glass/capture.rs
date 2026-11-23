@@ -61,6 +61,13 @@ pub struct DesktopCapture {
     has_frame: bool,
     use_wgc: bool,
     wgc: Option<super::wgc::WgcSession>,
+    /// How long WGC waits for a frame when none is queued. The glass loop
+    /// shortens this while a popup fade is running so the clock can redraw.
+    idle_wait_ms: u32,
+    plate_region: Option<PhysRect>,
+    plate_tex: Option<ID3D11Texture2D>,
+    plate_srv: Option<ID3D11ShaderResourceView>,
+    plate_size: (u32, u32),
 }
 
 impl DesktopCapture {
@@ -141,7 +148,42 @@ impl DesktopCapture {
             has_frame: false,
             use_wgc,
             wgc,
+            idle_wait_ms: 200,
+            plate_region: None,
+            plate_tex: None,
+            plate_srv: None,
+            plate_size: (0, 0),
         })
+    }
+
+    pub fn set_idle_wait(&mut self, wait_ms: u32) {
+        self.idle_wait_ms = wait_ms.max(1);
+    }
+
+    /// Screen rect to copy out of the same full-display frame. `None` stops the extra copy.
+    pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
+        if region.is_none() {
+            self.plate_size = (0, 0);
+        }
+        self.plate_region = region;
+    }
+
+    pub fn plate_sources(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView)> {
+        Some((self.plate_tex.as_ref()?, self.plate_srv.as_ref()?))
+    }
+
+    /// WGC: push the current HWND list again. DDA: set `WDA_EXCLUDEFROMCAPTURE`
+    /// on every registered window, including a popup that appeared after startup.
+    pub fn refresh_popup_exclusion(&mut self) {
+        if self.use_wgc {
+            if let Some(wgc) = self.wgc.as_mut() {
+                if let Err(err) = wgc.refresh_exclusion() {
+                    log::warn!("WGC exclusion refresh failed: {err:#}");
+                }
+            }
+            return;
+        }
+        crate::win32::set_bar_capture_exclusion(true);
     }
 
     pub fn capture_phys(&self) -> PhysRect {
@@ -256,7 +298,7 @@ impl DesktopCapture {
         let wake = self
             .wgc
             .as_ref()
-            .map(|wgc| wgc.wait_frame(200))
+            .map(|wgc| wgc.wait_frame(self.idle_wait_ms))
             .unwrap_or(258);
         super::latency::record_idle_wait(waited.elapsed(), wake);
         match self.take_wgc_frame() {
@@ -355,6 +397,7 @@ impl DesktopCapture {
             );
         }
         self.has_frame = true;
+        self.copy_plate(latest.texture(), desc.Width, desc.Height);
         if let Some(stamp) = latest.system_relative_ticks() {
             super::latency::observe_frame(stamp);
         }
@@ -416,6 +459,7 @@ impl DesktopCapture {
         let res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) };
 
         let mut updated = false;
+        let mut plate_copy: Option<(ID3D11Texture2D, u32, u32)> = None;
 
         match res {
             Ok(()) => {
@@ -486,6 +530,8 @@ impl DesktopCapture {
                                     }
                                     self.has_frame = true;
                                     updated = true;
+                                    plate_copy =
+                                        Some((src_tex.clone(), src_desc.Width, src_desc.Height));
                                 }
                             }
                             Err(err) => {
@@ -511,11 +557,68 @@ impl DesktopCapture {
             }
         }
 
+        if let Some((tex, width, height)) = plate_copy {
+            self.copy_plate(&tex, width, height);
+        }
+
         CaptureUpdate {
             has_frame: self.has_frame,
             updated,
             available: self.duplication.is_some(),
         }
+    }
+}
+
+fn copy_plate_from(capture: &mut DesktopCapture, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
+    let Some(region) = capture.plate_region else {
+        return;
+    };
+    let width = region.width().max(1) as u32;
+    let height = region.height().max(1) as u32;
+    if capture.plate_size != (width, height) || capture.plate_tex.is_none() {
+        match create_backdrop_texture(&capture.device, width, height, capture.tex_format) {
+            Ok((tex, srv)) => {
+                capture.plate_tex = Some(tex);
+                capture.plate_srv = Some(srv);
+                capture.plate_size = (width, height);
+            }
+            Err(err) => {
+                log::warn!("menu plate texture failed: {err:?}");
+                return;
+            }
+        }
+    }
+    let Some(dest) = capture.plate_tex.as_ref() else {
+        return;
+    };
+    let src_x = (region.left - capture.mon_rect.left).max(0) as u32;
+    let src_y = (region.top - capture.mon_rect.top).max(0) as u32;
+    if src_x >= tex_w || src_y >= tex_h {
+        return;
+    }
+    let copy_w = width.min(tex_w - src_x);
+    let copy_h = height.min(tex_h - src_y);
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let src_box = D3D11_BOX {
+        left: src_x,
+        top: src_y,
+        front: 0,
+        right: src_x + copy_w,
+        bottom: src_y + copy_h,
+        back: 1,
+    };
+    unsafe {
+        capture
+            .context
+            .CopySubresourceRegion(dest, 0, 0, 0, 0, src, 0, Some(&src_box));
+    }
+}
+
+impl DesktopCapture {
+    fn copy_plate(&mut self, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
+        copy_plate_from(self, src, tex_w, tex_h);
     }
 }
 

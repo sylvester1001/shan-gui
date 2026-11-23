@@ -25,7 +25,7 @@ struct MenuOpenGuard;
 
 impl Drop for MenuOpenGuard {
     fn drop(&mut self) {
-        MENU_OPEN.store(false, Ordering::Release);
+        end_menu();
     }
 }
 
@@ -50,15 +50,22 @@ pub(super) fn truncate_menu_label(label: &str, max_chars: usize) -> String {
     }
 }
 
+pub(super) fn try_begin_menu() -> bool {
+    MENU_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+pub(super) fn end_menu() {
+    MENU_OPEN.store(false, Ordering::Release);
+}
+
 pub(super) fn spawn_isolated_popup_menu<B, H>(thread_name: &str, build_menu: B, on_command: H)
 where
     B: FnOnce(HMENU) -> bool + Send + 'static,
     H: FnOnce(usize) + Send + 'static,
 {
-    if MENU_OPEN
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    if !try_begin_menu() {
         return;
     }
 
@@ -127,6 +134,6 @@ where
         })
         .is_err()
     {
-        MENU_OPEN.store(false, Ordering::Release);
+        end_menu();
     }
 }
