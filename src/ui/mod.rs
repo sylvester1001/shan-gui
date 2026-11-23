@@ -1,25 +1,34 @@
 //! Bar UI root view (`IslandUiView`): state, polling, and the top-level layout.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Timer,
-    Window, div, px, rgba,
+    Bounds, Context, DispatchPhase, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Styled, Timer, Window,
+    canvas, div, px, rgba,
 };
 
 use crate::{
-    config::{BarConfigWatcher, ResolvedAlignment, ResolvedCombineMode},
+    config::{BarConfigWatcher, PinnedAppConfig, ResolvedAlignment, ResolvedCombineMode},
     layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::{
         fullscreen::FullscreenDetector,
         hover_tip,
-        menu::{request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions},
+        menu::{
+            mark_bar_config_dirty, request_bar_settings_menu, request_group_window_picker,
+            take_bar_config_dirty, take_bar_menu_actions,
+        },
         pinned::{PinnedAction, PinnedItem, items_for_config},
+        pins::{
+            ProgramRef, TrackMode, TrackOrder, index_at_pointer, merge_pinned_and_running,
+            move_visual, order_pins, past_drag_threshold, pin_ids, prepare_drag,
+        },
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{SystemStatus, current_system_status, start_status_sampler, toggle_ime},
         tasks::{
-            ClickOutcome, IconCache, TaskWindowItem, enumerate_taskbar_windows,
-            stabilize_window_order,
+            ClickOutcome, IconCache, TaskWindowItem, activate_or_toggle_minimize,
+            enumerate_taskbar_windows, group_windows_by_app, stabilize_window_order,
         },
     },
 };
@@ -35,6 +44,36 @@ use focus::{
 };
 use typography::resolve_typography;
 
+/// What a short click on a track slot does. A drag past the threshold never runs it.
+#[derive(Clone)]
+enum SlotAction {
+    Launch(PinnedAppConfig),
+    Activate(isize),
+    Picker(Vec<(isize, String, bool)>),
+}
+
+#[derive(Clone)]
+struct SlotPress {
+    action: SlotAction,
+    /// Group-mode icons and empty pin placeholders may rewrite `pinned_apps`.
+    /// Window drags do not.
+    persist_pins: bool,
+}
+
+struct TrackDrag {
+    press_x: f32,
+    press_y: f32,
+    index: usize,
+    origin_index: usize,
+    dragging: bool,
+    prepared: bool,
+    persist_pins: bool,
+    snapshot: TrackOrder,
+    action: SlotAction,
+    outside: bool,
+    mode: TrackMode,
+}
+
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
@@ -46,7 +85,6 @@ pub struct IslandUiView {
     pinned: Vec<PinnedItem>,
     windows: Vec<TaskWindowItem>,
     window_order: Vec<isize>,
-    app_order: Vec<String>,
     pending_focus: Option<PendingFocus>,
     icon_cache: IconCache,
     plugins: PluginRegistry,
@@ -57,6 +95,10 @@ pub struct IslandUiView {
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
     last_track_summary: String,
+    track_order: TrackOrder,
+    slot_bounds: Arc<Mutex<Vec<Bounds<Pixels>>>>,
+    slot_presses: Vec<SlotPress>,
+    drag: Option<TrackDrag>,
 }
 
 impl IslandUiView {
@@ -181,7 +223,6 @@ impl IslandUiView {
             pinned,
             windows: Vec::new(),
             window_order: Vec::new(),
-            app_order: Vec::new(),
             pending_focus: None,
             icon_cache: IconCache::default(),
             plugins: PluginRegistry::new(),
@@ -192,6 +233,10 @@ impl IslandUiView {
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
             last_track_summary: String::new(),
+            track_order: TrackOrder::new(),
+            slot_bounds: Arc::new(Mutex::new(Vec::new())),
+            slot_presses: Vec::new(),
+            drag: None,
         }
     }
 
@@ -274,6 +319,215 @@ impl IslandUiView {
     fn inner_item_radius(&self) -> f32 {
         (self.card_radius() - 3.0).max(6.0)
     }
+
+    /// Programs in pin-then-unpinned order. [`TrackOrder`] places them.
+    pub(super) fn track_roster(&self) -> Vec<ProgramRef> {
+        let groups = group_windows_by_app(&self.windows);
+        merge_pinned_and_running(&self.pin_configs(), &groups)
+            .into_iter()
+            .map(|entry| ProgramRef {
+                key: entry.key,
+                app_key: entry
+                    .windows
+                    .first()
+                    .map(|window| window.app_key.clone())
+                    .unwrap_or_default(),
+                pinned: entry.pinned.is_some(),
+                hwnds: entry.windows.iter().map(|window| window.hwnd_raw).collect(),
+            })
+            .collect()
+    }
+
+    fn slot_spans(&self) -> Vec<(f32, f32)> {
+        let Ok(bounds) = self.slot_bounds.lock() else {
+            return Vec::new();
+        };
+        bounds
+            .iter()
+            .map(|slot| {
+                (
+                    f32::from(slot.origin.x),
+                    f32::from(slot.origin.x + slot.size.width),
+                )
+            })
+            .collect()
+    }
+
+    fn track_mouse_down(&mut self, ev: &MouseDownEvent, _cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Ok(bounds) = self.slot_bounds.lock() else {
+            return;
+        };
+        let Some(index) = bounds.iter().position(|slot| slot.contains(&ev.position)) else {
+            return;
+        };
+        let Some(press) = self.slot_presses.get(index).cloned() else {
+            return;
+        };
+        let mode = if self.effective_compact_icons() {
+            TrackMode::Group
+        } else {
+            TrackMode::Separate
+        };
+        self.drag = Some(TrackDrag {
+            press_x: f32::from(ev.position.x),
+            press_y: f32::from(ev.position.y),
+            index,
+            origin_index: index,
+            dragging: false,
+            prepared: false,
+            persist_pins: press.persist_pins,
+            snapshot: self.track_order.clone(),
+            action: press.action,
+            outside: false,
+            mode,
+        });
+    }
+
+    fn track_mouse_move(&mut self, ev: &MouseMoveEvent, inside_bar: bool, cx: &mut Context<Self>) {
+        if self.drag.is_none() || !ev.dragging() {
+            return;
+        }
+        if escape_down() {
+            self.cancel_drag(cx);
+            return;
+        }
+        let (press_x, press_y, already) = {
+            let drag = self.drag.as_ref().unwrap();
+            (drag.press_x, drag.press_y, drag.dragging)
+        };
+        let dx = f32::from(ev.position.x) - press_x;
+        let dy = f32::from(ev.position.y) - press_y;
+        if !already && !past_drag_threshold(dx, dy) {
+            return;
+        }
+        let mut changed = false;
+        if let Some(drag) = self.drag.as_mut() {
+            if !drag.dragging {
+                drag.dragging = true;
+                hover_tip::hide_now();
+                changed = true;
+            }
+        }
+        if !inside_bar {
+            if self.drag.as_ref().is_some_and(|drag| !drag.outside) {
+                if let Some(drag) = self.drag.as_mut() {
+                    self.track_order = drag.snapshot.clone();
+                    drag.index = drag.origin_index;
+                    drag.outside = true;
+                    drag.prepared = false;
+                }
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        if self.drag.as_ref().is_some_and(|drag| drag.outside) {
+            if let Some(drag) = self.drag.as_mut() {
+                drag.outside = false;
+                drag.prepared = false;
+            }
+            changed = true;
+        }
+        if self.drag.as_ref().is_some_and(|drag| !drag.prepared) {
+            let roster = self.track_roster();
+            if let Some(drag) = self.drag.as_mut() {
+                drag.index = prepare_drag(&mut self.track_order, drag.index, &roster);
+                drag.prepared = true;
+            }
+            changed = true;
+        }
+        let spans = self.slot_spans();
+        let Some(index) = self.drag.as_ref().map(|drag| drag.index) else {
+            return;
+        };
+        if spans.len() != self.track_order.len() {
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        let target = index_at_pointer(f32::from(ev.position.x), &spans);
+        if target != index {
+            move_visual(&mut self.track_order, index, target);
+            if let Some(drag) = self.drag.as_mut() {
+                drag.index = target;
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn track_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        inside_bar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if !drag.dragging {
+            let action = drag.action;
+            cx.defer_in(window, move |view, _, cx| view.run_slot_action(action, cx));
+            return;
+        }
+        if drag.outside || !inside_bar {
+            self.track_order = drag.snapshot;
+        } else if drag.persist_pins {
+            self.persist_pin_order();
+        }
+        cx.notify();
+    }
+
+    fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.drag.take() {
+            self.track_order = drag.snapshot;
+            cx.notify();
+        }
+    }
+
+    fn run_slot_action(&mut self, action: SlotAction, cx: &mut Context<Self>) {
+        match action {
+            SlotAction::Launch(app) => crate::taskbar::launch::launch(&app),
+            SlotAction::Activate(hwnd) => {
+                let outcome = activate_or_toggle_minimize(hwnd);
+                if self.apply_click_optimistic(hwnd, outcome) {
+                    cx.notify();
+                }
+            }
+            SlotAction::Picker(entries) => request_group_window_picker(entries),
+        }
+    }
+
+    fn persist_pin_order(&mut self) {
+        let roster = self.track_roster();
+        let ids = pin_ids(&self.track_order, &roster);
+        let current = self.config_watcher.config();
+        let unchanged = ids.len() == current.pinned_apps.len()
+            && ids
+                .iter()
+                .zip(current.pinned_apps.iter())
+                .all(|(id, pin)| id.eq_ignore_ascii_case(&pin.id));
+        if unchanged {
+            return;
+        }
+        let mut next = current.clone();
+        next.pinned_apps = order_pins(&next.pinned_apps, &ids, |pin| pin.id.as_str());
+        self.config_watcher.update_and_save(next);
+        self.pinned = items_for_config(self.config_watcher.config());
+        mark_bar_config_dirty();
+    }
 }
 
 impl Render for IslandUiView {
@@ -294,7 +548,7 @@ impl Render for IslandUiView {
             if matches!(item.action, PinnedAction::LaunchPin(_)) {
                 continue;
             }
-            system_els.push(self.render_pinned_button(item, cx));
+            system_els.push(self.render_pinned_button(item, false, false, cx));
         }
         let track_els = self.render_app_track(compact_icons, centered, idle_style, &typo, cx);
 
@@ -313,6 +567,7 @@ impl Render for IslandUiView {
             .flex_shrink_0();
 
         let task_gap = if compact_icons { px(4.0) } else { px(6.0) };
+        let bounds_slot = self.slot_bounds.clone();
         let task_zone = div()
             .min_w_0()
             .flex()
@@ -320,6 +575,11 @@ impl Render for IslandUiView {
             .items_center()
             .gap(task_gap)
             .overflow_hidden()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Ok(mut slot) = bounds_slot.lock() {
+                    *slot = bounds;
+                }
+            })
             .children(track_els);
 
         let capsule_divider = || {
@@ -426,6 +686,68 @@ impl Render for IslandUiView {
                 .child(right_zone);
         }
 
-        root
+        let entity = cx.entity();
+        root.child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    install_track_pointer(entity.clone(), window);
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+}
+
+fn install_track_pointer(entity: gpui::Entity<IslandUiView>, window: &mut Window) {
+    window.on_mouse_event({
+        let entity = entity.clone();
+        move |ev: &MouseDownEvent, phase: DispatchPhase, _, cx| {
+            if !phase.bubble() {
+                return;
+            }
+            let _ = entity.update(cx, |view, cx| view.track_mouse_down(ev, cx));
+        }
+    });
+    window.on_mouse_event({
+        let entity = entity.clone();
+        move |ev: &MouseMoveEvent, phase: DispatchPhase, window, cx| {
+            if !phase.bubble() {
+                return;
+            }
+            let inside = pointer_inside_bar(window, ev.position);
+            let _ = entity.update(cx, |view, cx| view.track_mouse_move(ev, inside, cx));
+        }
+    });
+    window.on_mouse_event({
+        let entity = entity.clone();
+        move |ev: &MouseUpEvent, phase: DispatchPhase, window, cx| {
+            if !phase.bubble() {
+                return;
+            }
+            let inside = pointer_inside_bar(window, ev.position);
+            let _ = entity.update(cx, |view, cx| view.track_mouse_up(ev, inside, window, cx));
+        }
+    });
+}
+
+fn pointer_inside_bar(window: &Window, pos: Point<Pixels>) -> bool {
+    let size = window.viewport_size();
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    x >= 0.0 && y >= 0.0 && x < f32::from(size.width) && y < f32::from(size.height)
+}
+
+/// Esc must work while the bar is `WS_EX_NOACTIVATE` and does not hold focus.
+fn escape_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }

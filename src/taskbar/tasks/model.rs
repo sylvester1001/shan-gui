@@ -115,6 +115,10 @@ pub fn stabilize_window_order(
 }
 
 /// Group windows by `app_key` while keeping compact app icon slots fixed across clicks.
+///
+/// The track no longer reads this. Session order in `pins::order` owns program
+/// positions. The helper stays because slot stability is still tested here.
+#[allow(dead_code)]
 pub fn group_windows_by_app_ordered(
     items: &[TaskWindowItem],
     known_apps: &mut Vec<String>,

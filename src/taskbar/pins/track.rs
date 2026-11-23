@@ -1,8 +1,10 @@
 //! Merge pinned apps with the running app groups.
 //!
 //! Pinned slots stay in their saved order and light up in place. A running app
-//! that is not pinned is appended after them. Pin and unpin edit `pinned_apps`
-//! only; a running app stays on the track until its windows close.
+//! that is not pinned is appended after them. That is the restart baseline.
+//! The session order, including mixed pins and per-window drags, lives in
+//! `order.rs`. Pin and unpin edit `pinned_apps` only; a running app stays on
+//! the track until its windows close.
 
 use std::path::Path;
 
@@ -434,6 +436,7 @@ mod tests {
         assert_eq!(track[3].windows[0].hwnd_raw, 4);
         assert!(track[3].pinned.is_none());
         assert!(track.iter().filter(|entry| entry.key == "explorer").count() == 1);
+        assert!(track_summary(&track).starts_with("explorer:pin:1"));
     }
 
     #[test]

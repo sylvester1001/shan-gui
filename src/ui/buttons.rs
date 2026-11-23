@@ -6,24 +6,24 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, img, px,
-    rgba,
+    ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, img,
+    prelude::FluentBuilder, px, rgba,
 };
 
-use super::{IslandUiView, palette, typography::Typography};
+use super::{IslandUiView, SlotAction, SlotPress, palette, typography::Typography};
 use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
         hover_tip,
-        menu::{AppContextMenu, request_app_context_menu, request_group_window_picker},
+        menu::{AppContextMenu, request_app_context_menu},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
         pins::{
-            TrackEntry, can_launch, launch_config_from_windows, merge_pinned_and_running,
-            track_summary,
+            TrackMode, VisualSlot, can_launch, launch_config_from_windows,
+            merge_pinned_and_running, reconcile, track_summary,
         },
         tasks::{
-            TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, bundled_icon,
-            group_windows_by_app, group_windows_by_app_ordered, load_picture, search_icon_png,
+            TaskAppGroup, TaskWindowItem, bundled_icon, group_windows_by_app, load_picture,
+            search_icon_png,
         },
     },
 };
@@ -64,6 +64,8 @@ impl IslandUiView {
     pub(super) fn render_pinned_button(
         &self,
         item: &PinnedItem,
+        gesture: bool,
+        grabbed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
@@ -128,10 +130,19 @@ impl IslandUiView {
             .on_hover(cx.listener(move |view, hovered, _, _| {
                 hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
             }))
-            .on_click(cx.listener(move |_, _, _, _| {
+            .when(grabbed, |this| {
+                this.border_1()
+                    .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+            });
+        let button = if gesture {
+            button
+        } else {
+            let action = action.clone();
+            button.on_click(cx.listener(move |_, _, _, _| {
                 hover_tip::hide_now();
                 execute_pinned_action(&action);
-            }));
+            }))
+        };
 
         // System buttons keep bubbling right-click to the bar menu. App pins do not.
         if let PinnedAction::LaunchPin(app) = menu_action {
@@ -158,71 +169,123 @@ impl IslandUiView {
         typo: &Typography,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let mode = if compact_icons {
+            TrackMode::Group
+        } else {
+            TrackMode::Separate
+        };
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.dragging && drag.mode != mode)
+        {
+            if let Some(drag) = self.drag.take() {
+                self.track_order = drag.snapshot;
+            }
+        }
+
         let pin_configs = self.pin_configs();
-        let groups = group_windows_by_app_ordered(&self.windows, &mut self.app_order);
-        let track: Vec<TrackEntry> = merge_pinned_and_running(&pin_configs, &groups);
-        let summary = track_summary(&track);
-        if summary != self.last_track_summary {
-            log::info!("[pins] track {summary}");
+        let groups = group_windows_by_app(&self.windows);
+        let merged = merge_pinned_and_running(&pin_configs, &groups);
+        let roster: Vec<_> = merged
+            .iter()
+            .map(|entry| super::ProgramRef {
+                key: entry.key.clone(),
+                app_key: entry
+                    .windows
+                    .first()
+                    .map(|window| window.app_key.clone())
+                    .unwrap_or_default(),
+                pinned: entry.pinned.is_some(),
+                hwnds: entry.windows.iter().map(|window| window.hwnd_raw).collect(),
+            })
+            .collect();
+        let visual = reconcile(&mut self.track_order, &roster, mode);
+        let summary = track_summary_from_slots(&visual);
+        if self.drag.as_ref().is_none_or(|drag| !drag.dragging)
+            && summary != self.last_track_summary
+        {
+            log::info!(
+                "[pins] track {summary} (restart baseline {})",
+                track_summary(&merged)
+            );
             self.last_track_summary = summary;
         }
 
-        let mut els = Vec::with_capacity(track.len());
-        for entry in &track {
-            let pinned = entry.pinned.clone();
-            if entry.windows.is_empty() {
-                let Some(app) = pinned else {
-                    continue;
-                };
-                let item = self.pin_item(&app.id).unwrap_or_else(|| PinnedItem {
-                    id: format!("pin-{}", app.id),
-                    label: app.name.clone(),
-                    action: PinnedAction::LaunchPin(app.clone()),
-                    icon: None,
-                });
-                els.push(self.render_pinned_button(&item, cx).into_any_element());
-                continue;
-            }
-
-            if compact_icons {
-                let Some(mut group) = group_for_windows(&entry.windows) else {
-                    continue;
-                };
-                if group.icon.is_none() {
-                    if let Some(app) = &entry.pinned {
-                        group.icon = self.pin_item(&app.id).and_then(|item| item.icon);
+        let grabbed = self
+            .drag
+            .as_ref()
+            .filter(|drag| drag.dragging && !drag.outside)
+            .map(|drag| drag.index);
+        let mut presses = Vec::with_capacity(visual.len());
+        let mut els = Vec::with_capacity(visual.len());
+        for (index, slot) in visual.iter().enumerate() {
+            let key = slot_key(slot);
+            let entry = merged.iter().find(|entry| entry.key == key);
+            let pinned = entry.and_then(|entry| entry.pinned.clone());
+            let windows = entry.map(|entry| entry.windows.clone()).unwrap_or_default();
+            let is_grabbed = grabbed == Some(index);
+            match slot {
+                VisualSlot::Group { .. } | VisualSlot::Placeholder { .. } => {
+                    if windows.is_empty() {
+                        let Some(app) = pinned.clone() else {
+                            continue;
+                        };
+                        presses.push(SlotPress {
+                            action: SlotAction::Launch(app.clone()),
+                            persist_pins: true,
+                        });
+                        let item = self.pin_item(&app.id).unwrap_or_else(|| PinnedItem {
+                            id: format!("pin-{}", app.id),
+                            label: app.name.clone(),
+                            action: PinnedAction::LaunchPin(app),
+                            icon: None,
+                        });
+                        els.push(self.render_pinned_button(&item, true, is_grabbed, cx));
+                    } else {
+                        let Some(group) = group_with_pin_icon(self, &windows, pinned.as_ref())
+                        else {
+                            continue;
+                        };
+                        presses.push(group_press(&group));
+                        els.push(
+                            self.render_group_button(&group, pinned, is_grabbed, cx)
+                                .into_any_element(),
+                        );
                     }
                 }
-                els.push(
-                    self.render_group_button(&group, pinned, cx)
-                        .into_any_element(),
-                );
-            } else {
-                for window in &entry.windows {
-                    let mut window = window.clone();
+                VisualSlot::Window { hwnd, .. } => {
+                    let Some(mut window) = self
+                        .windows
+                        .iter()
+                        .find(|window| window.hwnd_raw == *hwnd)
+                        .cloned()
+                    else {
+                        continue;
+                    };
                     if window.icon.is_none() {
                         if let Some(app) = &pinned {
                             window.icon = self.pin_item(&app.id).and_then(|item| item.icon);
                         }
                     }
+                    presses.push(SlotPress {
+                        action: SlotAction::Activate(*hwnd),
+                        persist_pins: false,
+                    });
                     els.push(
                         self.render_window_button(
-                            &window,
-                            pinned.clone(),
-                            centered,
-                            idle_style,
-                            typo,
-                            cx,
+                            &window, pinned, centered, idle_style, typo, is_grabbed, cx,
                         )
                         .into_any_element(),
                     );
                 }
             }
         }
+        self.slot_presses = presses;
         els
     }
 
-    fn pin_configs(&self) -> Vec<PinnedAppConfig> {
+    pub(super) fn pin_configs(&self) -> Vec<PinnedAppConfig> {
         self.pinned
             .iter()
             .filter_map(|item| match &item.action {
@@ -324,6 +387,7 @@ impl IslandUiView {
         centered: bool,
         idle_style: InactiveCardStyle,
         typo: &Typography,
+        grabbed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let hwnd_raw = item.hwnd_raw;
@@ -401,12 +465,10 @@ impl IslandUiView {
                     )),
             )
             .child(self.render_window_indicator(is_active, item.is_uac, false))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                let outcome = activate_or_toggle_minimize(hwnd_raw);
-                if view.apply_click_optimistic(hwnd_raw, outcome) {
-                    cx.notify();
-                }
-            }))
+            .when(grabbed, |this| {
+                this.border_2()
+                    .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+            })
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |view, _, _, cx| {
@@ -420,9 +482,9 @@ impl IslandUiView {
         &self,
         group: &TaskAppGroup,
         pinned: Option<PinnedAppConfig>,
+        grabbed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let primary_hwnd = group.windows[0].hwnd_raw;
         let is_multi = group.windows.len() > 1;
         let win_count = group.windows.len();
         let is_active = group.is_active;
@@ -437,12 +499,6 @@ impl IslandUiView {
         .into();
         let pressed_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
         let active_bg: Hsla = rgba(palette::ICON_ACTIVE_BG).into();
-        let entries_left: Vec<(isize, String, bool)> = group
-            .windows
-            .iter()
-            .map(|w| (w.hwnd_raw, w.title.clone(), w.is_active))
-            .collect();
-
         let icon_el = self.render_app_icon(&group.icon, &group.label, 24.0);
         let group_tip = group.label.clone();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -480,17 +536,10 @@ impl IslandUiView {
         .on_hover(cx.listener(move |view, hovered, _, _| {
             hover_tip::set_hovered(*hovered, &group_tip, view.bar_top_phys);
         }))
-        .on_click(cx.listener(move |view, _, _, cx| {
-            hover_tip::hide_now();
-            if entries_left.len() <= 1 {
-                let outcome = activate_or_toggle_minimize(primary_hwnd);
-                if view.apply_click_optimistic(primary_hwnd, outcome) {
-                    cx.notify();
-                }
-            } else {
-                request_group_window_picker(entries_left.clone());
-            }
-        }))
+        .when(grabbed, |this| {
+            this.border_2()
+                .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+        })
         .on_mouse_up(
             MouseButton::Right,
             cx.listener(move |view, _, _, cx| {
@@ -520,6 +569,65 @@ impl IslandUiView {
 
         btn
     }
+}
+
+fn slot_key(slot: &VisualSlot) -> &str {
+    match slot {
+        VisualSlot::Group { key }
+        | VisualSlot::Placeholder { key }
+        | VisualSlot::Window { key, .. } => key,
+    }
+}
+
+fn track_summary_from_slots(slots: &[VisualSlot]) -> String {
+    if slots.is_empty() {
+        return "(empty)".to_string();
+    }
+    slots
+        .iter()
+        .map(|slot| match slot {
+            VisualSlot::Group { key } => format!("{key}:group"),
+            VisualSlot::Placeholder { key } => format!("{key}:hold"),
+            VisualSlot::Window {
+                key,
+                hwnd,
+                on_anchor,
+            } => format!("{key}#{hwnd}:{}", if *on_anchor { "pin" } else { "win" }),
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn group_press(group: &TaskAppGroup) -> SlotPress {
+    let action = if group.windows.len() <= 1 {
+        SlotAction::Activate(group.windows[0].hwnd_raw)
+    } else {
+        SlotAction::Picker(
+            group
+                .windows
+                .iter()
+                .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
+                .collect(),
+        )
+    };
+    SlotPress {
+        action,
+        persist_pins: true,
+    }
+}
+
+fn group_with_pin_icon(
+    view: &IslandUiView,
+    windows: &[TaskWindowItem],
+    pinned: Option<&PinnedAppConfig>,
+) -> Option<TaskAppGroup> {
+    let mut group = group_for_windows(windows)?;
+    if group.icon.is_none() {
+        if let Some(app) = pinned {
+            group.icon = view.pin_item(&app.id).and_then(|item| item.icon);
+        }
+    }
+    Some(group)
 }
 
 fn group_for_windows(windows: &[TaskWindowItem]) -> Option<TaskAppGroup> {

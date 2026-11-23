@@ -4,5 +4,7 @@ mod bar_menu;
 mod popup;
 mod window_menu;
 
-pub use bar_menu::{request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions};
+pub use bar_menu::{
+    mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions,
+};
 pub use window_menu::{AppContextMenu, request_app_context_menu, request_group_window_picker};

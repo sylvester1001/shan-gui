@@ -25,8 +25,7 @@ pub(crate) use enumerate::is_valid_task_window;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
 pub use icons::{IconCache, extract_aumid_icon, extract_file_icon};
 pub use model::{
-    ClickOutcome, TaskAppGroup, TaskWindowItem, group_windows_by_app, group_windows_by_app_ordered,
-    stabilize_window_order,
+    ClickOutcome, TaskAppGroup, TaskWindowItem, group_windows_by_app, stabilize_window_order,
 };
 pub use picture::load_picture;
 pub use shell_glyphs::{bundled_icon, search_icon_png, system_uses_light_theme};
