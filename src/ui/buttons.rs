@@ -325,6 +325,7 @@ impl IslandUiView {
                     .collect(),
             },
             self.menu_anchor_at(at),
+            self.menu_look(),
         );
     }
 
@@ -439,12 +440,7 @@ impl IslandUiView {
                 .border_color(rgba(palette::PILL_ACTIVE_BORDER))
         } else {
             let idle_base = sized.border_1().border_color(gpui::transparent_black());
-            match idle_style {
-                InactiveCardStyle::SoftCharcoal => {
-                    idle_base.bg(rgba(palette::PILL_IDLE_CHARCOAL_BG))
-                }
-                InactiveCardStyle::ClearMist => idle_base.bg(rgba(palette::PILL_IDLE_MIST_BG)),
-            }
+            idle_base.bg(rgba(palette::card_background(idle_style)))
         };
 
         styled

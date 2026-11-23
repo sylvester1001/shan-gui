@@ -33,7 +33,8 @@ cbuffer GlassParamsCB : register(b0) {
     float corner_power;
     float style_clear;
     float opacity;
-    float2 _pad;
+    float noise;
+    float _pad;
 };
 
 float4 fade(float4 c) {
@@ -247,11 +248,18 @@ float4 ps_main(VSOut inp) : SV_Target {
     col = saturate(lerp(float3(luma, luma, luma), col, saturation) + adaptive_bright);
     col = lerp(col, tint.rgb, adaptive_tint_a);
 
-    // Top soft sheen
+    // Top soft sheen. The bar keeps a small value. A menu uses a little more.
     float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));
     float cur_sheen = saturate(sheen_alpha) * lerp(1.0, lerp(0.50, 1.0, bright_bg), style_clear)
         * (1.0 - smoothstep(0.0, 0.75, y_frac));
     col = lerp(col, float3(1.0, 1.0, 1.0), cur_sheen);
+
+    // Fine grain. Zero on the bar.
+    if (noise > 0.001) {
+        float2 cell = floor(p);
+        float n = frac(sin(dot(cell, float2(12.9898, 78.233))) * 43758.5453);
+        col += (n - 0.5) * noise;
+    }
 
     // Subtle white-bg contour (stronger in Clear, very delicate in Volume so bright pages stay crisp)
     float outer_contour = 1.0 - smoothstep(0.0, 2.2 * dpi_scale, depth);

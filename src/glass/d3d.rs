@@ -75,7 +75,9 @@ pub struct GlassParamsCb {
     pub style_clear: f32,
     /// 1 is fully shown. The bar passes 1. A popup fades this and nothing else.
     pub opacity: f32,
-    pub _pad: [f32; 2],
+    /// Fine grain on the frost. The bar passes 0.
+    pub noise: f32,
+    pub _pad: f32,
 }
 
 pub struct D3DGlassRenderer {

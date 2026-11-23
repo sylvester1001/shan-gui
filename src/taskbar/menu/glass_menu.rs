@@ -12,15 +12,14 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
-            BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
-            DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, FW_NORMAL, GetDC,
-            GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-            TextOutW,
+            AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            ReleaseDC, ScreenToClient, SelectObject,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
+            GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE,
+            VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
         },
         UI::WindowsAndMessaging::{
             AllowSetForegroundWindow, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
@@ -36,11 +35,17 @@ use windows::{
     core::w,
 };
 
+use super::hit::{HitRow, RowKind, hover_row};
 use super::place::{MENU_FADE_MS, MenuAnchor, gap_px, inflate, place_menu};
 use super::popup::{end_menu, try_begin_menu};
+use super::text::{self, LabelPaint};
 use crate::glass::anim::FadeClock;
 use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+use crate::theme::{Material, MenuLook};
+use crate::ui::typography::MenuFonts;
 
 const TIMER_TICK: usize = 1;
 
@@ -98,10 +103,16 @@ struct MenuState {
     pixels: Vec<u32>,
     alpha_applied: Option<u8>,
     clock: FadeClock,
+    material: Material,
+    fonts: MenuFonts,
 }
 
-pub(super) fn open_glass_menu<F>(rows: Vec<GlassRow>, anchor: MenuAnchor, on_select: F)
-where
+pub(super) fn open_glass_menu<F>(
+    rows: Vec<GlassRow>,
+    anchor: MenuAnchor,
+    look: MenuLook,
+    on_select: F,
+) where
     F: FnOnce(usize) + Send + 'static,
 {
     if !rows.iter().any(|row| !row.separator) {
@@ -121,7 +132,7 @@ where
                 }
             }
             let _release = Release;
-            if let Err(err) = show_menu(rows, anchor, on_select) {
+            if let Err(err) = show_menu(rows, anchor, look, on_select) {
                 log::warn!("glass menu failed: {err:#}");
             }
         })
@@ -131,13 +142,13 @@ where
     }
 }
 
-fn show_menu<F>(rows: Vec<GlassRow>, anchor: MenuAnchor, on_select: F) -> Result<()>
+fn show_menu<F>(rows: Vec<GlassRow>, anchor: MenuAnchor, look: MenuLook, on_select: F) -> Result<()>
 where
     F: FnOnce(usize) + Send + 'static,
 {
     crate::taskbar::hover_tip::hide_now();
     let scale = anchor.scale.max(1.0);
-    let measured = measure(&rows, scale)?;
+    let measured = measure(&rows, &look.fonts, scale)?;
     let work = work_area(&anchor);
     let content = place_menu(
         anchor.button,
@@ -147,7 +158,8 @@ where
         anchor.bar_top,
         gap_px(scale),
     );
-    let pad = (16.0 * scale).round() as i32;
+    // The shadow lives in the gap and stops short of the bar.
+    let pad = (gap_px(scale) - 2).max(2);
     let plate = inflate(content, pad);
     let corner = (12.0 * scale)
         .round()
@@ -178,6 +190,8 @@ where
         pixels: Vec::new(),
         alpha_applied: None,
         clock,
+        material: look.material,
+        fonts: look.fonts,
     };
     state.hot = first_enabled(&state.rows);
 
@@ -213,6 +227,7 @@ where
             content,
             corner_px: corner,
             scale,
+            material: state.material,
         });
         present(hwnd, &mut state);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -241,49 +256,37 @@ struct Measured {
     pad_x: i32,
 }
 
-fn measure(rows: &[GlassRow], scale: f32) -> Result<Measured> {
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let font = menu_font(scale);
-        let old = SelectObject(mem, font.into());
-        let mut max_text = 0i32;
-        for row in rows {
-            if row.separator {
-                continue;
-            }
-            let wide = utf16(&display_label(row));
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(mem, &wide, &mut size);
-            max_text = max_text.max(size.cx);
+fn measure(rows: &[GlassRow], fonts: &MenuFonts, scale: f32) -> Result<Measured> {
+    let mut max_text = 0i32;
+    for row in rows {
+        if row.separator {
+            continue;
         }
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(font.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        let pad_x = (14.0 * scale).round().max(1.0) as i32;
-        let pad_y = (8.0 * scale).round().max(1.0) as i32;
-        let row_h = (32.0 * scale).round().max(1.0) as i32;
-        let sep_h = (8.0 * scale).round().max(1.0) as i32;
-        let min_w = (220.0 * scale).round() as i32;
-        let max_w = (420.0 * scale).round() as i32;
-        let width = (max_text + pad_x * 2).clamp(min_w, max_w.max(min_w));
-        let mut height = pad_y;
-        let mut tops = Vec::with_capacity(rows.len());
-        for row in rows {
-            tops.push(height);
-            height += if row.separator { sep_h } else { row_h };
-        }
-        height += pad_y;
-        Ok(Measured {
-            width,
-            height: height.max(1),
-            tops,
-            row_h,
-            sep_h,
-            pad_x,
-        })
+        let (width, _) = text::text_size(&display_label(row), fonts, scale)?;
+        max_text = max_text.max(width);
     }
+    let pad_x = (14.0 * scale).round().max(1.0) as i32;
+    let pad_y = (8.0 * scale).round().max(1.0) as i32;
+    let row_h = (32.0 * scale).round().max(1.0) as i32;
+    let sep_h = (8.0 * scale).round().max(1.0) as i32;
+    let min_w = (220.0 * scale).round() as i32;
+    let max_w = (420.0 * scale).round() as i32;
+    let width = (max_text + pad_x * 2).clamp(min_w, max_w.max(min_w));
+    let mut height = pad_y;
+    let mut tops = Vec::with_capacity(rows.len());
+    for row in rows {
+        tops.push(height);
+        height += if row.separator { sep_h } else { row_h };
+    }
+    height += pad_y;
+    Ok(Measured {
+        width,
+        height: height.max(1),
+        tops,
+        row_h,
+        sep_h,
+        pad_x,
+    })
 }
 
 fn work_area(anchor: &MenuAnchor) -> PhysRect {
@@ -305,32 +308,6 @@ fn display_label(row: &GlassRow) -> String {
         format!("✓  {}", row.label)
     } else {
         row.label.clone()
-    }
-}
-
-fn utf16(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
-unsafe fn menu_font(scale: f32) -> windows::Win32::Graphics::Gdi::HFONT {
-    let height = -((14.0 * scale).round() as i32).max(12);
-    unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
-        )
     }
 }
 
@@ -384,16 +361,34 @@ fn move_hot(state: &mut MenuState, dir: i32) {
     }
 }
 
-fn row_at(state: &MenuState, y: i32) -> Option<usize> {
-    state.rows.iter().enumerate().find_map(|(index, row)| {
-        let height = if row.separator {
-            state.sep_h
-        } else {
-            state.row_h
-        };
-        let top = state.tops.get(index).copied()?;
-        (y >= top && y < top + height).then_some(index)
-    })
+fn hit_rows(state: &MenuState) -> Vec<HitRow> {
+    state
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let top = state.tops.get(index).copied().unwrap_or(0);
+            let height = if row.separator {
+                state.sep_h
+            } else {
+                state.row_h
+            };
+            HitRow {
+                top,
+                bottom: top + height,
+                kind: if row.separator {
+                    RowKind::Separator
+                } else {
+                    RowKind::Item
+                },
+                enabled: row.enabled,
+            }
+        })
+        .collect()
+}
+
+fn row_hover(state: &MenuState, y: i32) -> Option<usize> {
+    hover_row(&hit_rows(state), y)
 }
 
 fn point_of(lparam: LPARAM) -> (i32, i32) {
@@ -520,18 +515,23 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
     let mut pixels = vec![0u32; (width * height) as usize];
     if let Some(hot) = state.hot {
         if let Some(top) = state.tops.get(hot).copied() {
-            fill_rect(
+            let inset_x = (6.0 * state.scale).round() as i32;
+            let inset_y = (4.0 * state.scale).round() as i32;
+            let radius = (8.0 * state.scale).round();
+            fill_round_rect(
                 &mut pixels,
                 width,
                 height,
-                state.pad_x / 2,
-                top + (2.0 * state.scale).round() as i32,
-                width - state.pad_x / 2,
-                top + state.row_h - (2.0 * state.scale).round() as i32,
-                premultiplied(255, 255, 255, 36),
+                inset_x,
+                top + inset_y,
+                width - inset_x,
+                top + state.row_h - inset_y,
+                radius,
+                premultiply(state.material.hover),
             );
         }
     }
+    let sep = premultiply(state.material.separator);
     for (index, row) in state.rows.iter().enumerate() {
         if !row.separator {
             continue;
@@ -547,33 +547,53 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             state.pad_x,
             y,
             width - state.pad_x,
-            y + 1,
-            premultiplied(255, 255, 255, 48),
+            y + (state.scale).round().max(1.0) as i32,
+            sep,
         );
     }
-    if let Some(mask) = text_coverage(state) {
-        for y in 0..height {
-            let dim = row_at(state, y).is_some_and(|index| {
-                let row = &state.rows[index];
-                !row.separator && !row.enabled
-            });
-            for x in 0..width {
-                let coverage = mask[(y * width + x) as usize];
-                if coverage == 0 {
-                    continue;
-                }
-                let coverage = if dim { coverage / 3 } else { coverage };
-                let src = premultiplied(248, 250, 252, u32::from(coverage));
-                let dst = pixels[(y * width + x) as usize];
-                pixels[(y * width + x) as usize] = over(src, dst);
-            }
+    let line_h = text::text_size("Mg", &state.fonts, state.scale)
+        .map(|(_, height)| height)
+        .unwrap_or(state.row_h);
+    let mut labels = Vec::new();
+    for (index, row) in state.rows.iter().enumerate() {
+        if row.separator {
+            continue;
         }
+        let Some(top) = state.tops.get(index).copied() else {
+            continue;
+        };
+        let color = if row.enabled {
+            state.material.text
+        } else {
+            state.material.text_disabled
+        };
+        let text = display_label(row);
+        let y = top + (state.row_h - line_h).max(0) / 2;
+        labels.push(LabelPaint {
+            text,
+            x: state.pad_x as f32,
+            y: y as f32,
+            color,
+        });
+    }
+    if let Err(err) = text::paint_labels(
+        &mut pixels,
+        width,
+        height,
+        &labels,
+        &state.fonts,
+        state.scale,
+    ) {
+        log::warn!("menu text failed: {err:#}");
     }
     pixels
 }
 
-fn premultiplied(r: u32, g: u32, b: u32, a: u32) -> u32 {
-    let a = a.min(255);
+fn premultiply(rgba: u32) -> u32 {
+    let r = (rgba >> 24) & 0xff;
+    let g = (rgba >> 16) & 0xff;
+    let b = (rgba >> 8) & 0xff;
+    let a = rgba & 0xff;
     let b = b * a / 255;
     let g = g * a / 255;
     let r = r * a / 255;
@@ -613,46 +633,104 @@ fn fill_rect(
     }
 }
 
-fn text_coverage(state: &MenuState) -> Option<Vec<u8>> {
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let info = dib_info(state.width, state.height);
-        let dib = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        let old = SelectObject(mem, dib.into());
-        let font = menu_font(state.scale);
-        let old_font = SelectObject(mem, font.into());
-        SetBkMode(mem, TRANSPARENT);
-        SetTextColor(mem, COLORREF(0x00FF_FFFF));
-        for (index, row) in state.rows.iter().enumerate() {
-            if row.separator {
-                continue;
-            }
-            let Some(top) = state.tops.get(index).copied() else {
-                continue;
-            };
-            let wide = utf16(&display_label(row));
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(mem, &wide, &mut size);
-            let y = top + (state.row_h - size.cy).max(0) / 2;
-            let _ = TextOutW(mem, state.pad_x, y, &wide);
-        }
-        let mut coverage = vec![0u8; (state.width * state.height) as usize];
-        if !bits.is_null() {
-            let src = bits as *const u32;
-            for (index, dest) in coverage.iter_mut().enumerate() {
-                *dest = (*src.add(index) & 0xff) as u8;
-            }
-        }
-        let _ = SelectObject(mem, old_font);
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(font.into());
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        Some(coverage)
+fn fill_round_rect(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    radius: f32,
+    color: u32,
+) {
+    let left = left.max(0);
+    let top = top.max(0);
+    let right = right.min(width);
+    let bottom = bottom.min(height);
+    if right <= left || bottom <= top {
+        return;
     }
+    let rad = radius
+        .min((right - left) as f32 * 0.5)
+        .min((bottom - top) as f32 * 0.5)
+        .max(0.0);
+    for y in top..bottom {
+        for x in left..right {
+            if !in_round_rect(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                left as f32,
+                top as f32,
+                right as f32,
+                bottom as f32,
+                rad,
+            ) {
+                continue;
+            }
+            let dst = pixels[(y * width + x) as usize];
+            pixels[(y * width + x) as usize] = over(color, dst);
+        }
+    }
+}
+
+fn in_round_rect(
+    x: f32,
+    y: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    radius: f32,
+) -> bool {
+    let cx = x.clamp(left + radius, right - radius);
+    let cy = y.clamp(top + radius, bottom - radius);
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn set_hover(hwnd: HWND, state: &mut MenuState, next: Option<usize>) {
+    if state.hot == next {
+        return;
+    }
+    state.hot = next;
+    state.dirty = true;
+    unsafe {
+        present(hwnd, state);
+    }
+}
+
+fn track_leave(hwnd: HWND) {
+    let mut event = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe {
+        let _ = TrackMouseEvent(&mut event);
+    }
+}
+
+fn refresh_hover_from_cursor(hwnd: HWND, state: &mut MenuState) {
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
+    }
+    let inside = cursor.x >= state.origin_x
+        && cursor.x < state.origin_x + state.width
+        && cursor.y >= state.origin_y
+        && cursor.y < state.origin_y + state.height;
+    if !inside {
+        set_hover(hwnd, state, None);
+        return;
+    }
+    let mut client = cursor;
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut client);
+    }
+    set_hover(hwnd, state, row_hover(state, client.y));
 }
 
 fn finish_if_faded(hwnd: HWND, state: &mut MenuState) {
@@ -688,26 +766,21 @@ unsafe extern "system" fn menu_wndproc(
         let state = &mut *state;
         match msg {
             WM_MOUSEMOVE => {
+                track_leave(hwnd);
                 let (_, y) = point_of(lparam);
-                if let Some(index) = row_at(state, y) {
-                    let row = &state.rows[index];
-                    let next = (!row.separator && row.enabled).then_some(index);
-                    if next != state.hot && next.is_some() {
-                        state.hot = next;
-                        state.dirty = true;
-                        present(hwnd, state);
-                    }
-                }
+                set_hover(hwnd, state, row_hover(state, y));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                set_hover(hwnd, state, None);
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (_, y) = point_of(lparam);
-                if let Some(index) = row_at(state, y) {
-                    let row = &state.rows[index];
-                    if !row.separator && row.enabled {
-                        state.hot = Some(index);
-                        activate(state);
-                    }
+                let next = row_hover(state, y);
+                set_hover(hwnd, state, next);
+                if next.is_some() {
+                    activate(state);
                 }
                 present(hwnd, state);
                 LRESULT(0)
@@ -758,6 +831,7 @@ unsafe extern "system" fn menu_wndproc(
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
+                refresh_hover_from_cursor(hwnd, state);
                 present(hwnd, state);
                 finish_if_faded(hwnd, state);
                 LRESULT(0)

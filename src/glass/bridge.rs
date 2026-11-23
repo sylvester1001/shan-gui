@@ -12,6 +12,7 @@ use windows::Win32::{
 };
 
 use crate::layout::PhysRect;
+use crate::theme::Material;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlateRequest {
@@ -21,6 +22,7 @@ pub struct PlateRequest {
     pub content: PhysRect,
     pub corner_px: f32,
     pub scale: f32,
+    pub material: Material,
 }
 
 struct Bridge {

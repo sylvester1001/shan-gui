@@ -108,7 +108,8 @@ fn build_glass_cb(
         corner_power: 0.0,
         style_clear: 0.0,
         opacity: 1.0,
-        _pad: [0.0; 2],
+        noise: 0.0,
+        _pad: 0.0,
     };
     apply_params_to_cb(&mut cb, p, scale, false);
     cb

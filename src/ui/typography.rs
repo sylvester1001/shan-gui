@@ -215,6 +215,25 @@ pub(super) fn resolve_typography(preset: UiFontPreset, cjk_weight_val: u16) -> T
     Typography { primary, cjk }
 }
 
+/// Latin and CJK faces the bar is using, so a popup can draw with the same fonts.
+#[derive(Clone, Debug)]
+pub(crate) struct MenuFonts {
+    pub latin_family: String,
+    pub latin_weight: i32,
+    pub cjk_family: String,
+    pub cjk_weight: i32,
+}
+
+pub(crate) fn menu_fonts(preset: UiFontPreset, cjk_weight_val: u16) -> MenuFonts {
+    let typo = resolve_typography(preset, cjk_weight_val);
+    MenuFonts {
+        latin_family: typo.primary.family.to_string(),
+        latin_weight: typo.primary.weight.0.round() as i32,
+        cjk_family: typo.cjk.family.to_string(),
+        cjk_weight: typo.cjk.weight.0.round() as i32,
+    }
+}
+
 fn build_script_runs(text: &str, color: Hsla, typo: &Typography) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let mut start = 0usize;

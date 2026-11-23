@@ -6,6 +6,7 @@ mod config;
 mod glass;
 mod layout;
 mod taskbar;
+mod theme;
 mod ui;
 mod win32;
 

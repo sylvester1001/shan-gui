@@ -1,5 +1,16 @@
 //! Color palette (RGBA `0xRRGGBBAA`) used by the bar UI.
 
+use crate::config::InactiveCardStyle;
+
+/// Resting fill of a bar tab / window button. The menu hover reads this
+/// instead of keeping its own copy of the color.
+pub fn card_background(style: InactiveCardStyle) -> u32 {
+    match style {
+        InactiveCardStyle::SoftCharcoal => PILL_IDLE_CHARCOAL_BG,
+        InactiveCardStyle::ClearMist => PILL_IDLE_MIST_BG,
+    }
+}
+
 pub const TEXT_PRIMARY: u32 = 0xf8fafcff;
 pub const TEXT_SECONDARY: u32 = 0xffffffc8;
 

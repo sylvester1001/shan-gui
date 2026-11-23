@@ -2,8 +2,10 @@
 
 mod bar_menu;
 mod glass_menu;
+mod hit;
 mod place;
 mod popup;
+mod text;
 mod window_menu;
 
 pub use bar_menu::{

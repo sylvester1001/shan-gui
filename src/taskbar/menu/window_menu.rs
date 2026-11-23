@@ -19,6 +19,7 @@ use crate::taskbar::tasks::{
     WindowAction, activate_window_foreground, clear_last_external_fg, perform_action,
     set_last_external_fg,
 };
+use crate::theme::MenuLook;
 
 #[derive(Clone)]
 pub struct AppContextMenu {
@@ -33,7 +34,7 @@ pub struct AppContextMenu {
 ///
 /// Window rows call `perform_action`. Pin and unpin write `pinned_apps` and
 /// mark the bar config dirty so the island hot-reloads.
-pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor) {
+pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
     let can_launch_app = request.launch.as_ref().is_some_and(can_launch);
     let pinned = request.pinned_id.is_some();
     let plan = track_menu_actions(pinned, can_launch_app, request.windows.len());
@@ -68,7 +69,7 @@ pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor) {
         }
     }
 
-    glass_menu::open_glass_menu(rows, anchor, move |id| {
+    glass_menu::open_glass_menu(rows, anchor, look, move |id| {
         let Some(action) = commands_for_run.get(id).copied() else {
             return;
         };
@@ -240,7 +241,11 @@ fn window_chrome(hwnd_raw: isize) -> Option<(bool, bool)> {
 }
 
 /// Show a window switcher menu when clicking a grouped taskbar button with multiple windows.
-pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>, anchor: MenuAnchor) {
+pub fn request_group_window_picker(
+    entries: Vec<(isize, String, bool)>,
+    anchor: MenuAnchor,
+    look: MenuLook,
+) {
     if entries.is_empty() {
         return;
     }
@@ -272,7 +277,7 @@ pub fn request_group_window_picker(entries: Vec<(isize, String, bool)>, anchor: 
     ));
 
     let cmd_entries = entries;
-    glass_menu::open_glass_menu(rows, anchor, move |cmd| match cmd {
+    glass_menu::open_glass_menu(rows, anchor, look, move |cmd| match cmd {
         CMD_MINIMIZE_ALL => {
             for (hwnd_raw, _, _) in &cmd_entries {
                 perform_action(*hwnd_raw, WindowAction::Minimize);

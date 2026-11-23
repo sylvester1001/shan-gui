@@ -35,9 +35,9 @@ use crate::{
 
 mod buttons;
 mod focus;
-mod palette;
+pub(crate) mod palette;
 mod right_zone;
-mod typography;
+pub(crate) mod typography;
 
 use focus::{
     PendingFocus, WindowSnapshot, apply_focus_override, reconcile_pending_focus, snapshot_windows,
@@ -513,8 +513,20 @@ impl IslandUiView {
                     cx.notify();
                 }
             }
-            SlotAction::Picker(entries) => request_group_window_picker(entries, anchor),
+            SlotAction::Picker(entries) => {
+                let look = self.menu_look();
+                request_group_window_picker(entries, anchor, look)
+            }
         }
+    }
+
+    pub(super) fn menu_look(&self) -> crate::theme::MenuLook {
+        let cfg = self.config_watcher.config();
+        crate::theme::menu_look(
+            cfg.font_preset,
+            cfg.cjk_font_weight,
+            cfg.inactive_card_style,
+        )
     }
 
     pub(super) fn menu_anchor_at(&self, at: Point<Pixels>) -> MenuAnchor {
