@@ -37,6 +37,7 @@ pub struct GlassParams {
     pub shadow_sigma: f32,
     pub shadow_alpha: f32,
     pub shadow_offset_y: f32,
+    /// Kept so older toml still parses. Drawn corners come from `theme::corners`.
     pub corner_power: f32,
 }
 

@@ -311,9 +311,7 @@ impl IslandUiView {
     }
 
     fn card_radius(&self) -> f32 {
-        // Balance 45deg squircle clearance (`~8.6px` at R=18) with perceptual corner softness
-        // so the inner circular turn matches the outer p=2.8 squircle (`~10.5px` at R=18).
-        (self.bar_corner_radius * 0.58).clamp(8.5, 13.0)
+        crate::theme::control_corner_radius_from(self.bar_corner_radius)
     }
 
     fn inner_item_height(&self) -> f32 {

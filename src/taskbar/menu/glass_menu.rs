@@ -44,7 +44,7 @@ use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-use crate::theme::{Material, MenuLook};
+use crate::theme::{CornerShape, Material, MenuLook, MenuSpacing};
 use crate::ui::typography::MenuFonts;
 
 const TIMER_TICK: usize = 1;
@@ -105,6 +105,8 @@ struct MenuState {
     clock: FadeClock,
     material: Material,
     fonts: MenuFonts,
+    corners: CornerShape,
+    spacing: MenuSpacing,
 }
 
 pub(super) fn open_glass_menu<F>(
@@ -148,7 +150,7 @@ where
 {
     crate::taskbar::hover_tip::hide_now();
     let scale = anchor.scale.max(1.0);
-    let measured = measure(&rows, &look.fonts, scale)?;
+    let measured = measure(&rows, &look.fonts, scale, look.spacing)?;
     let work = work_area(&anchor);
     let content = place_menu(
         anchor.button,
@@ -158,10 +160,11 @@ where
         anchor.bar_top,
         gap_px(scale),
     );
-    // The shadow lives in the gap and stops short of the bar.
-    let pad = (gap_px(scale) - 2).max(2);
+    // The plate is the capture exclusion. Its pad is the shadow, including the
+    // part that may rest on the bar, so the bar's lens does not bend that shadow.
+    let pad = crate::theme::plate_outset_px(look.material, scale);
     let plate = inflate(content, pad);
-    let corner = (12.0 * scale)
+    let corner = (look.corners.radius * scale)
         .round()
         .min(content.width() as f32 * 0.5)
         .min(content.height() as f32 * 0.5);
@@ -192,6 +195,8 @@ where
         clock,
         material: look.material,
         fonts: look.fonts,
+        corners: look.corners,
+        spacing: look.spacing,
     };
     state.hot = first_enabled(&state.rows);
 
@@ -226,6 +231,7 @@ where
             plate,
             content,
             corner_px: corner,
+            corner_power: state.corners.power,
             scale,
             material: state.material,
         });
@@ -256,7 +262,12 @@ struct Measured {
     pad_x: i32,
 }
 
-fn measure(rows: &[GlassRow], fonts: &MenuFonts, scale: f32) -> Result<Measured> {
+fn measure(
+    rows: &[GlassRow],
+    fonts: &MenuFonts,
+    scale: f32,
+    spacing: MenuSpacing,
+) -> Result<Measured> {
     let mut max_text = 0i32;
     for row in rows {
         if row.separator {
@@ -265,10 +276,10 @@ fn measure(rows: &[GlassRow], fonts: &MenuFonts, scale: f32) -> Result<Measured>
         let (width, _) = text::text_size(&display_label(row), fonts, scale)?;
         max_text = max_text.max(width);
     }
-    let pad_x = (14.0 * scale).round().max(1.0) as i32;
-    let pad_y = (8.0 * scale).round().max(1.0) as i32;
-    let row_h = (32.0 * scale).round().max(1.0) as i32;
-    let sep_h = (8.0 * scale).round().max(1.0) as i32;
+    let pad_x = (spacing.pad_x * scale).round().max(1.0) as i32;
+    let pad_y = (spacing.pad_y * scale).round().max(1.0) as i32;
+    let row_h = (spacing.row * scale).round().max(1.0) as i32;
+    let sep_h = (spacing.separator * scale).round().max(1.0) as i32;
     let min_w = (220.0 * scale).round() as i32;
     let max_w = (420.0 * scale).round() as i32;
     let width = (max_text + pad_x * 2).clamp(min_w, max_w.max(min_w));
@@ -515,9 +526,9 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
     let mut pixels = vec![0u32; (width * height) as usize];
     if let Some(hot) = state.hot {
         if let Some(top) = state.tops.get(hot).copied() {
-            let inset_x = (6.0 * state.scale).round() as i32;
-            let inset_y = (4.0 * state.scale).round() as i32;
-            let radius = (8.0 * state.scale).round();
+            let inset_x = (state.spacing.hover_inset_x * state.scale).round() as i32;
+            let inset_y = (state.spacing.hover_inset_y * state.scale).round() as i32;
+            let radius = crate::theme::control_corner_radius() * state.scale;
             fill_round_rect(
                 &mut pixels,
                 width,
@@ -527,7 +538,11 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
                 width - inset_x,
                 top + state.row_h - inset_y,
                 radius,
-                premultiply(state.material.hover),
+                state.corners.power,
+                premultiply(crate::theme::with_strength(
+                    state.material.hover,
+                    state.material.hover_strength,
+                )),
             );
         }
     }
@@ -642,6 +657,7 @@ fn fill_round_rect(
     right: i32,
     bottom: i32,
     radius: f32,
+    power: f32,
     color: u32,
 ) {
     let left = left.max(0);
@@ -651,20 +667,17 @@ fn fill_round_rect(
     if right <= left || bottom <= top {
         return;
     }
-    let rad = radius
-        .min((right - left) as f32 * 0.5)
-        .min((bottom - top) as f32 * 0.5)
-        .max(0.0);
     for y in top..bottom {
         for x in left..right {
-            if !in_round_rect(
+            if !crate::theme::in_squircle(
                 x as f32 + 0.5,
                 y as f32 + 0.5,
                 left as f32,
                 top as f32,
                 right as f32,
                 bottom as f32,
-                rad,
+                radius,
+                power,
             ) {
                 continue;
             }
@@ -672,22 +685,6 @@ fn fill_round_rect(
             pixels[(y * width + x) as usize] = over(color, dst);
         }
     }
-}
-
-fn in_round_rect(
-    x: f32,
-    y: f32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-) -> bool {
-    let cx = x.clamp(left + radius, right - radius);
-    let cy = y.clamp(top + radius, bottom - radius);
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= radius * radius
 }
 
 fn set_hover(hwnd: HWND, state: &mut MenuState, next: Option<usize>) {

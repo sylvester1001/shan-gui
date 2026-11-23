@@ -21,6 +21,7 @@ pub struct PlateRequest {
     /// Interactive menu rect. The rounded shape is this rect, centered in the plate.
     pub content: PhysRect,
     pub corner_px: f32,
+    pub corner_power: f32,
     pub scale: f32,
     pub material: Material,
 }

@@ -67,7 +67,7 @@ fn build_glass_cb(
     glass_rect: PhysRect,
     bar_rect: PhysRect,
     cap_rect: PhysRect,
-    layout: &BarLayout,
+    _layout: &BarLayout,
     scale: f32,
     p: &GlassParams,
 ) -> GlassParamsCb {
@@ -82,7 +82,8 @@ fn build_glass_cb(
             (glass_rect.top - cap_rect.top) as f32,
         ],
         cap_size: [cap_rect.width() as f32, cap_rect.height() as f32],
-        corner_radius: (layout.corner_radius * scale).min(bar_rect.height() as f32 * 0.5),
+        corner_radius: (crate::theme::corners().radius * scale)
+            .min(bar_rect.height() as f32 * 0.5),
         has_capture: 0.0,
         debug_view: 0,
         bezel: 0.0,
@@ -138,7 +139,8 @@ fn apply_params_to_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_c
     cb.shadow_offset_y = p.shadow_offset_y * scale;
     cb.dpi_scale = scale;
     cb.sheen_alpha = p.sheen_alpha;
-    cb.corner_power = p.corner_power;
+    // The squircle is shared with menus. The toml field does not override it.
+    cb.corner_power = crate::theme::corners().power;
     cb.style_clear = if p.glass_style == GlassStyle::Clear {
         1.0
     } else {

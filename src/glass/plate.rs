@@ -227,6 +227,7 @@ impl GlassPlate {
             .min(params.half_size[1]);
         params.dpi_scale = request.scale;
         apply_menu_material(&mut params, &request.material, request.scale);
+        params.corner_power = request.corner_power.max(2.0);
         if let Err(err) = self.present(renderer, &sharp_srv, &blur_srv, &params) {
             log::warn!("menu plate present failed: {err:?}");
         }
@@ -402,15 +403,15 @@ impl GlassPlate {
     }
 }
 
-/// Apple-menu frost: uniform blur, a couple of pixels of edge bend, a thin rim.
+/// Clear liquid glass: a light blur, a bent rim, and a flat center.
 /// The bar's thick lens stays on the bar's own constant buffer.
 fn apply_menu_material(params: &mut GlassParamsCb, material: &crate::theme::Material, scale: f32) {
     let scale = scale.max(1.0);
-    let bend = material.refraction_px * scale;
-    params.bezel = bend.max(1.0);
-    params.bezel_height = bend * 0.5;
-    params.ior = 1.15;
-    params.thickness = bend * 1.4;
+    let band = material.refraction_px * scale;
+    params.bezel = band.max(1.0);
+    params.bezel_height = band * 0.7;
+    params.ior = material.lens_ior;
+    params.thickness = material.lens_depth * scale;
     params.lens_sign = 1.0;
     params.ca = 0.0;
     params.sharp_mix = 0.0;
@@ -421,12 +422,11 @@ fn apply_menu_material(params: &mut GlassParamsCb, material: &crate::theme::Mate
     params.rim_width = (material.rim_width * scale).max(1.0);
     params.spec_power = material.spec_power;
     params.rim_intensity = material.rim_intensity;
-    params.inner_glow = material.rim_intensity * 0.2;
+    params.inner_glow = material.inner_glow;
     params.shadow_sigma = material.shadow_sigma * scale;
     params.shadow_alpha = material.shadow_alpha;
     params.shadow_offset_y = material.shadow_offset_y * scale;
     params.sheen_alpha = material.sheen;
-    params.corner_power = 2.4;
     params.style_clear = 1.0;
     params.noise = material.noise;
 }
