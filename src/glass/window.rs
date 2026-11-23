@@ -3,14 +3,13 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-            DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos,
-            WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
             WS_POPUP, WS_VISIBLE,
         },
@@ -89,7 +88,9 @@ pub fn create_glass_window(rect: PhysRect, ui_hwnd: HWND) -> Result<HWND> {
             std::mem::size_of_val(&no_round) as u32,
         );
 
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // Capture exclusion is applied by the active backend. WGC leaves this at
+        // WDA_NONE; Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before it acquires.
+        crate::win32::register_bar_hwnd(hwnd.0 as isize);
 
         // Place glass_hwnd immediately below ui_hwnd in Z-order
         let _ = SetWindowPos(

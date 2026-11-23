@@ -1,22 +1,22 @@
-use anyhow::{Context, Result, anyhow};
 use crate::glass::params::FileMtimeWatcher;
+use anyhow::{Context, Result, anyhow};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::{
-            Direct3D::{
-                D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                ID3DBlob,
-            },
             Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+            Direct3D::{
+                D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+            },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BUFFER_DESC,
                 D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice,
-                ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+                D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+                ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             DirectComposition::{
@@ -24,11 +24,14 @@ use windows::{
                 IDCompositionVisual,
             },
             Dxgi::{
-                Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+                Common::{
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+                },
                 CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1,
-                IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, IDXGISwapChain2,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1,
+                IDXGISwapChain2,
             },
         },
         System::Threading::WaitForSingleObjectEx,
@@ -76,7 +79,7 @@ pub struct GlassParamsCb {
 pub struct D3DGlassRenderer {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub primary_output: IDXGIOutput,
+    pub output: IDXGIOutput,
     pub swap_chain: IDXGISwapChain1,
     pub waitable_obj: HANDLE,
     pub rtv: ID3D11RenderTargetView,
@@ -103,13 +106,18 @@ impl Drop for D3DGlassRenderer {
 }
 
 impl D3DGlassRenderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        glass_phys: crate::layout::PhysRect,
+    ) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory2 =
                 CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
 
-            let (adapter, primary_output) = find_primary_adapter_and_output(&factory)
-                .context("No primary DXGI adapter/output found")?;
+            let (adapter, output) = find_adapter_and_output_for_window(&factory, glass_phys)
+                .context("No DXGI adapter/output found for the glass window")?;
 
             let mut device = None;
             let mut context = None;
@@ -177,12 +185,8 @@ impl D3DGlassRenderer {
                 .CreateTargetForHwnd(hwnd, true)
                 .context("CreateTargetForHwnd")?;
             let comp_visual = comp_device.CreateVisual().context("CreateVisual")?;
-            comp_visual
-                .SetContent(&swap_chain)
-                .context("SetContent")?;
-            comp_target
-                .SetRoot(&comp_visual)
-                .context("SetRoot")?;
+            comp_visual.SetContent(&swap_chain).context("SetContent")?;
+            comp_target.SetRoot(&comp_visual).context("SetRoot")?;
             comp_device.Commit().context("DComp Commit")?;
 
             let shader_src = std::fs::read_to_string("shaders/glass.hlsl")
@@ -242,7 +246,7 @@ impl D3DGlassRenderer {
             Ok(Self {
                 device,
                 context,
-                primary_output,
+                output,
                 swap_chain,
                 waitable_obj,
                 rtv,
@@ -304,10 +308,12 @@ impl D3DGlassRenderer {
             );
             self.context.Unmap(&self.cb, 0);
 
-            self.context.ClearRenderTargetView(&self.rtv, &[0.0, 0.0, 0.0, 0.0]);
+            self.context
+                .ClearRenderTargetView(&self.rtv, &[0.0, 0.0, 0.0, 0.0]);
             self.context
                 .OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
-            self.context.OMSetBlendState(&self.blend_state, None, 0xFFFF_FFFF);
+            self.context
+                .OMSetBlendState(&self.blend_state, None, 0xFFFF_FFFF);
             self.context.RSSetViewports(Some(&[self.viewport]));
 
             self.context
@@ -315,7 +321,8 @@ impl D3DGlassRenderer {
             self.context.IASetInputLayout(None);
             self.context.VSSetShader(&self.vs, None);
             self.context.PSSetShader(&self.ps, None);
-            self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             self.context
                 .PSSetShaderResources(0, Some(&[sharp_srv.cloned(), blur_srv.cloned()]));
             self.context
@@ -332,18 +339,30 @@ impl D3DGlassRenderer {
     }
 }
 
-fn find_primary_adapter_and_output(
+fn find_adapter_and_output_for_window(
     factory: &IDXGIFactory2,
+    glass_phys: crate::layout::PhysRect,
 ) -> Result<(IDXGIAdapter1, IDXGIOutput)> {
     unsafe {
+        let center_x = glass_phys.left + glass_phys.width() / 2;
+        let center_y = glass_phys.top + glass_phys.height() / 2;
         let mut idx = 0;
+        let mut origin: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
         let mut fallback: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             let mut out_idx = 0;
             while let Ok(output) = adapter.EnumOutputs(out_idx) {
                 if let Ok(desc) = output.GetDesc() {
-                    if desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0 {
+                    let rect = desc.DesktopCoordinates;
+                    let contains = center_x >= rect.left
+                        && center_x < rect.right
+                        && center_y >= rect.top
+                        && center_y < rect.bottom;
+                    if contains {
                         return Ok((adapter, output));
+                    }
+                    if rect.left == 0 && rect.top == 0 && origin.is_none() {
+                        origin = Some((adapter.clone(), output.clone()));
                     }
                     if fallback.is_none() {
                         fallback = Some((adapter.clone(), output));
@@ -353,7 +372,9 @@ fn find_primary_adapter_and_output(
             }
             idx += 1;
         }
-        fallback.ok_or_else(|| anyhow!("No DXGI adapter with attached output found"))
+        origin
+            .or(fallback)
+            .ok_or_else(|| anyhow!("No DXGI adapter with attached output found"))
     }
 }
 

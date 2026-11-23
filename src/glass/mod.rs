@@ -2,6 +2,7 @@ mod blur;
 mod capture;
 mod d3d;
 pub mod params;
+mod wgc;
 mod window;
 
 use std::time::{Duration, Instant};
@@ -231,7 +232,11 @@ impl GlassYieldController {
                 return false;
             }
             if msg.message == fullscreen::WM_APP_FULLSCREEN_SYNC {
-                apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, fullscreen::is_fullscreen_hidden());
+                apply_glass_fullscreen_zorder(
+                    glass_hwnd,
+                    ui_hwnd,
+                    fullscreen::is_fullscreen_hidden(),
+                );
                 continue;
             }
             unsafe {
@@ -273,7 +278,15 @@ impl GlassYieldController {
                     && !fs_detector.has_background_fullscreen_excluding(fg_hwnd)
                 {
                     if let Some(clean) = capture.clean_backdrop() {
-                        if render_backdrop_pass(renderer, blur, cb, params, scale, true, Some(clean)) {
+                        if render_backdrop_pass(
+                            renderer,
+                            blur,
+                            cb,
+                            params,
+                            scale,
+                            true,
+                            Some(clean),
+                        ) {
                             let _ = unsafe { DwmFlush() };
                         }
                     }
@@ -338,12 +351,7 @@ impl GlassYieldController {
         }
     }
 
-    fn finish_uncloak_if_ready(
-        &mut self,
-        glass_hwnd: HWND,
-        ui_hwnd: HWND,
-        freshly_rendered: bool,
-    ) {
+    fn finish_uncloak_if_ready(&mut self, glass_hwnd: HWND, ui_hwnd: HWND, freshly_rendered: bool) {
         let Some(started) = self.awaiting_uncloak_since else {
             return;
         };
@@ -382,13 +390,14 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         glass_hwnd,
         glass_rect.width() as u32,
         glass_rect.height() as u32,
+        glass_rect,
     )?;
 
     let capture_pad_phys = (96.0 * geom.scale_factor).round().max(96.0) as i32;
     let mut capture = DesktopCapture::new(
         renderer.device.clone(),
         renderer.context.clone(),
-        renderer.primary_output.clone(),
+        renderer.output.clone(),
         glass_rect,
         capture_pad_phys,
     )?;

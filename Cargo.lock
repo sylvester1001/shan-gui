@@ -4658,6 +4658,8 @@ dependencies = [
  "smallvec",
  "toml 0.8.23",
  "windows",
+ "windows-collections",
+ "windows-core",
 ]
 
 [[package]]

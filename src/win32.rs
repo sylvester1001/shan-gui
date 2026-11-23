@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -9,16 +10,18 @@ use windows::{
         Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
-                DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
+                DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
                 DwmSetWindowAttribute,
             },
             Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
         },
-    System::{
-        SystemInformation::GetTickCount64,
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
-    },
+        System::{
+            SystemInformation::GetTickCount64,
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -26,8 +29,8 @@ use windows::{
                 GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
                 MA_NOACTIVATE, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-                WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-                WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_LBUTTONDOWN,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
             },
         },
     },
@@ -86,9 +89,7 @@ pub fn foreground_shell_flyout_hwnd() -> Option<(u8, HWND)> {
         let kind = match exe.as_str() {
             "startmenuexperiencehost.exe" => FLYOUT_START_MENU,
             "searchhost.exe" | "searchapp.exe" => FLYOUT_SEARCH,
-            "shellexperiencehost.exe" | "controlcenter.exe" | "shellhost.exe" => {
-                FLYOUT_SHELL_PANEL
-            }
+            "shellexperiencehost.exe" | "controlcenter.exe" | "shellhost.exe" => FLYOUT_SHELL_PANEL,
             _ => return None,
         };
         Some((kind, fg))
@@ -102,7 +103,9 @@ pub fn current_foreground_flyout() -> u8 {
     if crate::taskbar::flyout::start_menu_shown() {
         return FLYOUT_START_MENU;
     }
-    foreground_shell_flyout_hwnd().map(|(k, _)| k).unwrap_or(FLYOUT_NONE)
+    foreground_shell_flyout_hwnd()
+        .map(|(k, _)| k)
+        .unwrap_or(FLYOUT_NONE)
 }
 
 #[cfg(target_os = "windows")]
@@ -119,9 +122,13 @@ fn capture_shell_flyout_before_dismiss() {
 #[cfg(target_os = "windows")]
 pub fn take_flyout_at_press(within_ms: u64) -> u8 {
     let kind = DISMISSED_FLYOUT_KIND.swap(FLYOUT_NONE, Ordering::AcqRel);
-    let elapsed = unsafe { GetTickCount64() }
-        .saturating_sub(DISMISSED_FLYOUT_TICK.load(Ordering::Acquire));
-    if elapsed <= within_ms { kind } else { FLYOUT_NONE }
+    let elapsed =
+        unsafe { GetTickCount64() }.saturating_sub(DISMISSED_FLYOUT_TICK.load(Ordering::Acquire));
+    if elapsed <= within_ms {
+        kind
+    } else {
+        FLYOUT_NONE
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -234,8 +241,9 @@ pub fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys
             std::mem::size_of_val(&no_round) as u32,
         );
 
-        // Exclude from capture (required for Stage 2+ DXGI Desktop Duplication)
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // Capture exclusion is chosen later. WGC keeps WDA_NONE so screenshots show
+        // the bar. Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before DuplicateOutput.
+        register_bar_hwnd(hwnd_raw);
 
         // Align exact Client Area to bar_phys (compensating for any GPUI WM_NCCALCSIZE insets)
         let mut win_rect = RECT::default();
@@ -348,5 +356,46 @@ fn apply_ui_fullscreen_zorder(hwnd: HWND, phase: crate::taskbar::fullscreen::Yie
                 crate::taskbar::shell_bar::ensure_tray_hidden_on_resume();
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+static BAR_HWNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Records a UI or glass HWND so every capture session can exclude the whole bar.
+#[cfg(target_os = "windows")]
+pub fn register_bar_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let mut hwnds = BAR_HWNDS.lock().unwrap_or_else(|err| err.into_inner());
+    if !hwnds.contains(&hwnd_raw) {
+        hwnds.push(hwnd_raw);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn bar_hwnds() -> Vec<HWND> {
+    let hwnds = BAR_HWNDS.lock().unwrap_or_else(|err| err.into_inner());
+    hwnds
+        .iter()
+        .copied()
+        .map(|raw| HWND(raw as *mut core::ffi::c_void))
+        .filter(|hwnd| unsafe { IsWindow(Some(*hwnd)) }.as_bool())
+        .collect()
+}
+
+/// `exclude` selects `WDA_EXCLUDEFROMCAPTURE` for Desktop Duplication.
+/// WGC passes `false`, which is `WDA_NONE`, so screenshots and recordings show the bar.
+/// Call this before `DuplicateOutput` when falling back, after the windows exist.
+#[cfg(target_os = "windows")]
+pub fn set_bar_capture_exclusion(exclude: bool) {
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    for hwnd in bar_hwnds() {
+        let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
     }
 }

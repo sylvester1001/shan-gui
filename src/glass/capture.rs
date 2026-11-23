@@ -1,21 +1,25 @@
+//! Desktop capture for the glass renderer.
+//!
+//! `DesktopCapture` is the only capture type the renderer calls. Windows Graphics
+//! Capture is the primary backend. Desktop Duplication is the fallback, including
+//! when `LIQUID_BAR_CAPTURE=dda` is set. The renderer does not choose a backend.
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::{
-    Win32::{
-        Graphics::{
-            Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
-            Direct3D11::{
-                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SHADER_RESOURCE_VIEW_DESC,
-                D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
-                ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
-            },
-            Dxgi::{
-                Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-                DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
-                IDXGIResource,
-            },
+    Win32::Graphics::{
+        Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+        Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SHADER_RESOURCE_VIEW_DESC,
+            D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+            ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+        },
+        Dxgi::{
+            Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
+            DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
+            IDXGIResource,
         },
     },
     core::Interface,
@@ -55,6 +59,8 @@ pub struct DesktopCapture {
     tex_format: DXGI_FORMAT,
     last_reinit_attempt: Option<Instant>,
     has_frame: bool,
+    use_wgc: bool,
+    wgc: Option<super::wgc::WgcSession>,
 }
 
 impl DesktopCapture {
@@ -89,11 +95,34 @@ impl DesktopCapture {
             tex_format,
         )?;
 
-        let duplication = match unsafe { output1.DuplicateOutput(&device) } {
-            Ok(dupl) => Some(dupl),
-            Err(err) => {
-                log::warn!("Initial DuplicateOutput failed (will retry): {err:?}");
-                None
+        log::info!(
+            "glass capture output=({},{})-({},{}) crop=({},{})-({},{})",
+            mon_rect.left,
+            mon_rect.top,
+            mon_rect.right,
+            mon_rect.bottom,
+            capture_phys.left,
+            capture_phys.top,
+            capture_phys.right,
+            capture_phys.bottom
+        );
+
+        let (use_wgc, wgc, duplication) = if dda_forced() {
+            log::info!("capture backend=dda reason=LIQUID_BAR_CAPTURE=dda");
+            crate::win32::set_bar_capture_exclusion(true);
+            (false, None, try_duplicate(&output1, &device))
+        } else {
+            match super::wgc::WgcSession::start(&device, mon_rect) {
+                Ok(session) => {
+                    crate::win32::set_bar_capture_exclusion(false);
+                    log::info!("capture backend=wgc");
+                    (true, Some(session), None)
+                }
+                Err(err) => {
+                    log::warn!("capture backend=dda fallback={err:#}");
+                    crate::win32::set_bar_capture_exclusion(true);
+                    (false, None, try_duplicate(&output1, &device))
+                }
             }
         };
 
@@ -110,6 +139,8 @@ impl DesktopCapture {
             tex_format,
             last_reinit_attempt: Some(Instant::now()),
             has_frame: false,
+            use_wgc,
+            wgc,
         })
     }
 
@@ -161,7 +192,9 @@ impl DesktopCapture {
         }
     }
 
-    pub fn clean_backdrop(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)> {
+    pub fn clean_backdrop(
+        &self,
+    ) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)> {
         self.clean_backdrop
             .as_ref()
             .map(|(tex, srv, fmt)| (tex, srv, *fmt))
@@ -170,13 +203,143 @@ impl DesktopCapture {
     /// Releases the active `IDXGIOutputDuplication` handle while hidden for fullscreen so
     /// games and fullscreen video players face zero DWM/DXGI duplication contention.
     pub fn pause(&mut self) {
+        if self.use_wgc {
+            if let Some(wgc) = self.wgc.as_mut() {
+                wgc.pause();
+            }
+            self.has_frame = false;
+            return;
+        }
         self.duplication = None;
         self.has_frame = false;
         self.last_reinit_attempt = None;
     }
 
-    /// Waits up to `timeout_ms` for the next DWM frame update and copies the backdrop region on change.
     pub fn update(&mut self, timeout_ms: u32) -> CaptureUpdate {
+        if self.use_wgc {
+            return self.update_wgc(timeout_ms);
+        }
+        self.update_dda(timeout_ms)
+    }
+
+    fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
+        if self
+            .wgc
+            .as_ref()
+            .map(|wgc| wgc.is_running())
+            .unwrap_or(false)
+            == false
+        {
+            let device = self.device.clone();
+            let mon_rect = self.mon_rect;
+            let restarted = match self.wgc.as_mut() {
+                Some(wgc) => wgc.restart(&device, mon_rect),
+                None => Err(anyhow::anyhow!("WGC session missing")),
+            };
+            if let Err(err) = restarted {
+                return self.fallback_to_dda(&format!("{err:#}"));
+            }
+        }
+
+        let drained = match self.wgc.as_mut() {
+            Some(wgc) => wgc.drain_latest(),
+            None => return self.fallback_to_dda("WGC session missing"),
+        };
+        let latest = match drained {
+            Ok(frame) => frame,
+            Err(err) => return self.fallback_to_dda(&format!("{err:#}")),
+        };
+        let Some(latest) = latest else {
+            if timeout_ms > 0 {
+                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+            }
+            return CaptureUpdate {
+                has_frame: self.has_frame,
+                updated: false,
+                available: true,
+            };
+        };
+
+        let desc = latest.desc();
+        if desc.Format != self.tex_format {
+            match create_backdrop_texture(
+                &self.device,
+                self.capture_phys.width() as u32,
+                self.capture_phys.height() as u32,
+                desc.Format,
+            ) {
+                Ok((tex, srv)) => {
+                    self.backdrop_sharp = tex;
+                    self.backdrop_srv = srv;
+                    self.tex_format = desc.Format;
+                }
+                Err(err) => {
+                    log::warn!("Failed to recreate backdrop texture: {err:?}");
+                    return CaptureUpdate {
+                        has_frame: self.has_frame,
+                        updated: false,
+                        available: true,
+                    };
+                }
+            }
+        }
+
+        let src_x = (self.capture_phys.left - self.mon_rect.left).max(0) as u32;
+        let src_y = (self.capture_phys.top - self.mon_rect.top).max(0) as u32;
+        let copy_w = (self.capture_phys.width() as u32).min(desc.Width.saturating_sub(src_x));
+        let copy_h = (self.capture_phys.height() as u32).min(desc.Height.saturating_sub(src_y));
+        if copy_w > 0 && copy_h > 0 {
+            let src_box = D3D11_BOX {
+                left: src_x,
+                top: src_y,
+                front: 0,
+                right: src_x + copy_w,
+                bottom: src_y + copy_h,
+                back: 1,
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &self.backdrop_sharp,
+                    0,
+                    0,
+                    0,
+                    0,
+                    latest.texture(),
+                    0,
+                    Some(&src_box),
+                );
+            }
+            self.has_frame = true;
+            return CaptureUpdate {
+                has_frame: true,
+                updated: true,
+                available: true,
+            };
+        }
+
+        CaptureUpdate {
+            has_frame: self.has_frame,
+            updated: false,
+            available: true,
+        }
+    }
+
+    fn fallback_to_dda(&mut self, reason: &str) -> CaptureUpdate {
+        log::warn!("capture backend=dda fallback={reason}");
+        self.use_wgc = false;
+        self.wgc = None;
+        crate::win32::set_bar_capture_exclusion(true);
+        self.duplication = try_duplicate(&self.output1, &self.device);
+        self.last_reinit_attempt = Some(Instant::now());
+        CaptureUpdate {
+            has_frame: self.has_frame,
+            updated: false,
+            available: self.duplication.is_some(),
+        }
+    }
+
+    /// Waits up to `timeout_ms` for the next DWM frame update and copies the backdrop region on change.
+    fn update_dda(&mut self, timeout_ms: u32) -> CaptureUpdate {
         if self.duplication.is_none() {
             let should_retry = self
                 .last_reinit_attempt
@@ -242,7 +405,9 @@ impl DesktopCapture {
                                             self.tex_format = src_desc.Format;
                                         }
                                         Err(err) => {
-                                            log::warn!("Failed to recreate backdrop texture: {err:?}");
+                                            log::warn!(
+                                                "Failed to recreate backdrop texture: {err:?}"
+                                            );
                                             return CaptureUpdate {
                                                 has_frame: self.has_frame,
                                                 updated: false,
@@ -297,7 +462,8 @@ impl DesktopCapture {
                 // Desktop image unchanged: keep using previous backdrop_sharp without clearing
             }
             Err(err)
-                if err.code() == DXGI_ERROR_ACCESS_LOST || err.code() == DXGI_ERROR_INVALID_CALL =>
+                if err.code() == DXGI_ERROR_ACCESS_LOST
+                    || err.code() == DXGI_ERROR_INVALID_CALL =>
             {
                 log::warn!("Desktop Duplication lost ({:?}); recreating", err.code());
                 self.duplication = None;
@@ -312,6 +478,25 @@ impl DesktopCapture {
             has_frame: self.has_frame,
             updated,
             available: self.duplication.is_some(),
+        }
+    }
+}
+
+fn dda_forced() -> bool {
+    std::env::var("LIQUID_BAR_CAPTURE")
+        .map(|value| value.eq_ignore_ascii_case("dda"))
+        .unwrap_or(false)
+}
+
+fn try_duplicate(output1: &IDXGIOutput1, device: &ID3D11Device) -> Option<IDXGIOutputDuplication> {
+    match unsafe { output1.DuplicateOutput(device) } {
+        Ok(dupl) => {
+            log::info!("DXGI Desktop Duplication initialized");
+            Some(dupl)
+        }
+        Err(err) => {
+            log::warn!("DuplicateOutput failed (will retry): {err:?}");
+            None
         }
     }
 }
