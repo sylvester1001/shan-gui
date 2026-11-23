@@ -222,44 +222,92 @@ impl DesktopCapture {
         self.update_dda(timeout_ms)
     }
 
-    fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
-        if self
-            .wgc
-            .as_ref()
-            .map(|wgc| wgc.is_running())
-            .unwrap_or(false)
-            == false
-        {
-            let device = self.device.clone();
-            let mon_rect = self.mon_rect;
-            let restarted = match self.wgc.as_mut() {
-                Some(wgc) => wgc.restart(&device, mon_rect),
-                None => Err(anyhow::anyhow!("WGC session missing")),
-            };
-            if let Err(err) = restarted {
-                return self.fallback_to_dda(&format!("{err:#}"));
-            }
+    /// Pull a newer WGC frame without waiting. Desktop Duplication keeps the frame it already acquired.
+    pub fn refresh_latest(&mut self) -> bool {
+        if !self.use_wgc {
+            return false;
         }
+        self.take_wgc_frame().unwrap_or(false)
+    }
 
-        let drained = match self.wgc.as_mut() {
-            Some(wgc) => wgc.drain_latest(),
-            None => return self.fallback_to_dda("WGC session missing"),
-        };
-        let latest = match drained {
-            Ok(frame) => frame,
-            Err(err) => return self.fallback_to_dda(&format!("{err:#}")),
-        };
-        let Some(latest) = latest else {
-            if timeout_ms > 0 {
-                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+    fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
+        if !self.ensure_wgc_running() {
+            return self.fallback_to_dda("WGC session missing");
+        }
+        match self.take_wgc_frame() {
+            Ok(true) => {
+                return CaptureUpdate {
+                    has_frame: true,
+                    updated: true,
+                    available: true,
+                };
             }
+            Ok(false) => {}
+            Err(err) => return self.fallback_to_dda(&format!("{err:#}")),
+        }
+        if timeout_ms == 0 {
             return CaptureUpdate {
                 has_frame: self.has_frame,
                 updated: false,
                 available: true,
             };
-        };
+        }
+        let waited = Instant::now();
+        let wake = self
+            .wgc
+            .as_ref()
+            .map(|wgc| wgc.wait_frame(200))
+            .unwrap_or(258);
+        super::latency::record_idle_wait(waited.elapsed(), wake);
+        match self.take_wgc_frame() {
+            Ok(true) => CaptureUpdate {
+                has_frame: true,
+                updated: true,
+                available: true,
+            },
+            Ok(false) => CaptureUpdate {
+                has_frame: self.has_frame,
+                updated: false,
+                available: true,
+            },
+            Err(err) => self.fallback_to_dda(&format!("{err:#}")),
+        }
+    }
 
+    fn ensure_wgc_running(&mut self) -> bool {
+        if self
+            .wgc
+            .as_ref()
+            .map(|wgc| wgc.is_running())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let device = self.device.clone();
+        let mon_rect = self.mon_rect;
+        let restarted = match self.wgc.as_mut() {
+            Some(wgc) => wgc.restart(&device, mon_rect),
+            None => Err(anyhow::anyhow!("WGC session missing")),
+        };
+        if let Err(err) = restarted {
+            log::warn!("WGC restart failed: {err:#}");
+            return false;
+        }
+        true
+    }
+
+    fn take_wgc_frame(&mut self) -> Result<bool> {
+        let drained = match self.wgc.as_mut() {
+            Some(wgc) => wgc.drain_latest(),
+            None => anyhow::bail!("WGC session missing"),
+        };
+        let latest = match drained {
+            Ok(frame) => frame,
+            Err(err) => return Err(err),
+        };
+        let Some(latest) = latest else {
+            return Ok(false);
+        };
         let desc = latest.desc();
         if desc.Format != self.tex_format {
             match create_backdrop_texture(
@@ -275,53 +323,42 @@ impl DesktopCapture {
                 }
                 Err(err) => {
                     log::warn!("Failed to recreate backdrop texture: {err:?}");
-                    return CaptureUpdate {
-                        has_frame: self.has_frame,
-                        updated: false,
-                        available: true,
-                    };
+                    return Ok(false);
                 }
             }
         }
-
         let src_x = (self.capture_phys.left - self.mon_rect.left).max(0) as u32;
         let src_y = (self.capture_phys.top - self.mon_rect.top).max(0) as u32;
         let copy_w = (self.capture_phys.width() as u32).min(desc.Width.saturating_sub(src_x));
         let copy_h = (self.capture_phys.height() as u32).min(desc.Height.saturating_sub(src_y));
-        if copy_w > 0 && copy_h > 0 {
-            let src_box = D3D11_BOX {
-                left: src_x,
-                top: src_y,
-                front: 0,
-                right: src_x + copy_w,
-                bottom: src_y + copy_h,
-                back: 1,
-            };
-            unsafe {
-                self.context.CopySubresourceRegion(
-                    &self.backdrop_sharp,
-                    0,
-                    0,
-                    0,
-                    0,
-                    latest.texture(),
-                    0,
-                    Some(&src_box),
-                );
-            }
-            self.has_frame = true;
-            return CaptureUpdate {
-                has_frame: true,
-                updated: true,
-                available: true,
-            };
+        if copy_w == 0 || copy_h == 0 {
+            return Ok(false);
         }
-
-        CaptureUpdate {
-            has_frame: self.has_frame,
-            updated: false,
-            available: true,
+        let src_box = D3D11_BOX {
+            left: src_x,
+            top: src_y,
+            front: 0,
+            right: src_x + copy_w,
+            bottom: src_y + copy_h,
+            back: 1,
+        };
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &self.backdrop_sharp,
+                0,
+                0,
+                0,
+                0,
+                latest.texture(),
+                0,
+                Some(&src_box),
+            );
         }
+        self.has_frame = true;
+        if let Some(stamp) = latest.system_relative_ticks() {
+            super::latency::observe_frame(stamp);
+        }
+        Ok(true)
     }
 
     fn fallback_to_dda(&mut self, reason: &str) -> CaptureUpdate {

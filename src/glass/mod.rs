@@ -1,6 +1,7 @@
 mod blur;
 mod capture;
 mod d3d;
+mod latency;
 pub mod params;
 mod wgc;
 mod window;
@@ -172,6 +173,7 @@ fn render_backdrop_pass(
     scale: f32,
     run_blur: bool,
     src: Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)>,
+    present_slot_ready: bool,
 ) -> bool {
     if run_blur {
         if let Some((tex, srv, fmt)) = src {
@@ -188,13 +190,24 @@ fn render_backdrop_pass(
         }
     }
 
-    if !renderer.wait_for_frame(32) {
+    let present_ready = if present_slot_ready {
+        true
+    } else {
+        let wait_started = Instant::now();
+        let ready = renderer.wait_for_frame(32);
+        if latency::enabled() {
+            latency::record_present_wait(wait_started.elapsed(), ready);
+        }
+        ready
+    };
+    if !present_ready {
         return false;
     }
 
     apply_params_to_cb(cb, params, scale, src.is_some());
     let sharp_srv = src.map(|(_, srv, _)| srv);
     let blur_srv = src.map(|_| blur.output_srv());
+    latency::arm_present();
     match renderer.render_frame(cb, sharp_srv, blur_srv) {
         Ok(()) => true,
         Err(err) => {
@@ -286,6 +299,7 @@ impl GlassYieldController {
                             scale,
                             true,
                             Some(clean),
+                            false,
                         ) {
                             let _ = unsafe { DwmFlush() };
                         }
@@ -385,6 +399,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let bar_rect = geom.bar_phys;
     let glass_hwnd = create_glass_window(glass_rect, ui_hwnd)?;
     fullscreen::register_glass_hwnd(glass_hwnd.0 as isize);
+    latency::install();
+    latency::set_hwnd(glass_hwnd);
 
     let mut renderer = D3DGlassRenderer::new(
         glass_hwnd,
@@ -467,24 +483,36 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         let mut freshly_rendered = false;
         if should_render {
-            let src = cap
-                .has_frame
-                .then(|| (capture.tex(), capture.srv(), capture.tex_format()));
-            if render_backdrop_pass(
-                &renderer,
-                &mut blur,
-                &mut cb,
-                params_watcher.params(),
-                geom.scale_factor,
-                run_blur,
-                src,
-            ) {
-                rendered_initial = true;
-                freshly_rendered = cap.has_frame;
+            let wait_started = Instant::now();
+            let present_ready = renderer.wait_for_frame(32);
+            if latency::enabled() {
+                latency::record_present_wait(wait_started.elapsed(), present_ready);
+            }
+            if present_ready {
+                capture.refresh_latest();
+                let src = cap
+                    .has_frame
+                    .then(|| (capture.tex(), capture.srv(), capture.tex_format()));
+                if render_backdrop_pass(
+                    &renderer,
+                    &mut blur,
+                    &mut cb,
+                    params_watcher.params(),
+                    geom.scale_factor,
+                    run_blur,
+                    src,
+                    true,
+                ) {
+                    rendered_initial = true;
+                    freshly_rendered = cap.has_frame;
+                }
             }
         } else if !cap.available {
+            latency::record_unavailable_sleep();
             std::thread::sleep(Duration::from_millis(16));
         }
+
+        latency::maybe_log();
 
         yield_ctrl.finish_uncloak_if_ready(glass_hwnd, ui_hwnd, freshly_rendered);
     }

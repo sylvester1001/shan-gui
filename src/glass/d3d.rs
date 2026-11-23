@@ -27,7 +27,7 @@ use windows::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
                 IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1,
@@ -329,11 +329,24 @@ impl D3DGlassRenderer {
                 .PSSetSamplers(0, Some(&[Some(self.sampler_clamp.clone())]));
 
             self.context.Draw(3, 0);
+            let timed = super::latency::enabled();
+            let present_started = timed.then(std::time::Instant::now);
+            // Sync interval 0 does not ask DXGI to queue another vsync frame.
+            // The frame-latency waitable is already signaled, so this Present fills the one open slot.
             self.swap_chain
-                .Present(0, Default::default())
+                .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .context("SwapChain Present")?;
-            self.context.Flush();
+            let present_call = present_started
+                .map(|started| started.elapsed())
+                .unwrap_or_default();
+            if timed {
+                super::latency::finish_present(
+                    &self.swap_chain,
+                    present_call,
+                    std::time::Duration::ZERO,
+                );
+            }
         }
         Ok(())
     }

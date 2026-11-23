@@ -1,10 +1,11 @@
 //! Windows Graphics Capture backend for the glass loop.
 //!
-//! Settings match the exclusion experiment at 68278549: STA `Create` pool with 3
-//! buffers, poll and drain each tick, `MinUpdateInterval` of 1 ms, dirty region
-//! report-only, cursor capture off, border not required. The session excludes
-//! every registered bar window. This file is not used when Desktop Duplication
-//! is the active backend.
+//! The pool is `CreateFreeThreaded` so a new frame can signal an event while the
+//! render thread is blocked. `Create` (STA) delivers that callback on the render
+//! thread itself, which cannot wake its own wait. The other settings match the
+//! exclusion experiment: 3 buffers, poll and drain to the latest frame,
+//! `MinUpdateInterval` of 1 ms, dirty region report-only, cursor capture off,
+//! border not required. The session excludes every registered bar window.
 
 #![allow(non_snake_case)]
 
@@ -12,23 +13,26 @@ use std::cell::Cell;
 
 use anyhow::{Context, Result, bail};
 use windows::{
-    Foundation::TimeSpan,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
         GraphicsCaptureItem, GraphicsCaptureSession,
     },
     UI::WindowId,
     Win32::{
-        Foundation::POINT,
+        Foundation::{CloseHandle, HANDLE, POINT},
         Graphics::{
             Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
             Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
         },
-        System::WinRT::{
-            Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-            Graphics::Capture::IGraphicsCaptureItemInterop,
-            RO_INIT_SINGLETHREADED, RoInitialize,
+        System::{
+            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+            WinRT::{
+                Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+                RO_INIT_SINGLETHREADED, RoInitialize,
+            },
         },
     },
     core::{Interface, factory},
@@ -54,6 +58,13 @@ impl LatestFrame {
         &self.texture
     }
 
+    pub fn system_relative_ticks(&self) -> Option<i64> {
+        self.frame
+            .SystemRelativeTime()
+            .ok()
+            .map(|stamp| stamp.Duration)
+    }
+
     pub fn desc(&self) -> D3D11_TEXTURE2D_DESC {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { self.texture.GetDesc(&mut desc) };
@@ -70,6 +81,8 @@ impl Drop for LatestFrame {
 pub struct WgcSession {
     pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
+    frame_token: Option<i64>,
+    frame_event: Option<isize>,
     /// The OS may retain this iterable for the life of the session.
     _exclusion: Option<IIterable<WindowId>>,
 }
@@ -108,13 +121,26 @@ impl WgcSession {
             .context("CreateDirect3D11DeviceFromDXGIDevice")?;
         let d3d: IDirect3DDevice = winrt_device.cast().context("IDirect3DDevice")?;
 
-        let pool = Direct3D11CaptureFramePool::Create(
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             3,
             size,
         )
-        .context("Direct3D11CaptureFramePool::Create")?;
+        .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
+        // STA `Create` delivers FrameArrived on this thread, which cannot wake a wait on
+        // this same thread. The free-threaded pool signals an event from the thread pool.
+        let frame_event =
+            unsafe { CreateEventW(None, false, false, None) }.context("CreateEventW")?;
+        let event_raw = frame_event.0 as isize;
+        let frame_token = pool
+            .FrameArrived(&TypedEventHandler::new(move |_, _| {
+                unsafe {
+                    SetEvent(HANDLE(event_raw as *mut core::ffi::c_void))?;
+                }
+                Ok(())
+            }))
+            .context("FrameArrived")?;
         let session = pool
             .CreateCaptureSession(&item)
             .context("CreateCaptureSession")?;
@@ -143,12 +169,14 @@ impl WgcSession {
 
         session.StartCapture().context("StartCapture")?;
         log::info!(
-            "WGC session started pool=sta buffers=3 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
+            "WGC session started pool=free-threaded buffers=3 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
         );
 
         Ok(Self {
             pool: Some(pool),
             session: Some(session),
+            frame_token: Some(frame_token),
+            frame_event: Some(event_raw),
             _exclusion: Some(exclusion),
         })
     }
@@ -197,12 +225,27 @@ impl WgcSession {
         Ok(Some(LatestFrame { texture, frame }))
     }
 
+    pub fn wait_frame(&self, timeout_ms: u32) -> u32 {
+        let Some(event) = self.frame_event else {
+            return 258;
+        };
+        unsafe { WaitForSingleObject(HANDLE(event as *mut core::ffi::c_void), timeout_ms).0 }
+    }
+
     pub fn pause(&mut self) {
+        if let (Some(pool), Some(token)) = (self.pool.as_ref(), self.frame_token.take()) {
+            let _ = pool.RemoveFrameArrived(token);
+        }
         if let Some(session) = self.session.take() {
             let _ = session.Close();
         }
         if let Some(pool) = self.pool.take() {
             let _ = pool.Close();
+        }
+        if let Some(event) = self.frame_event.take() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(event as *mut core::ffi::c_void));
+            }
         }
         self._exclusion = None;
     }
