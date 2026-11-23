@@ -451,7 +451,7 @@ impl IslandUiView {
             }
             return;
         }
-        let target = index_at_pointer(f32::from(ev.position.x), &spans);
+        let target = index_at_pointer(f32::from(ev.position.x), index, &spans);
         if target != index {
             move_visual(&mut self.track_order, index, target);
             if let Some(drag) = self.drag.as_mut() {

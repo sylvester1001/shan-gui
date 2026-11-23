@@ -24,7 +24,10 @@
 //! 7. Nothing here writes the Windows taskbar. The one-shot import stays as it is.
 //! 8. Drag starts after the pointer moves about 6 px. Release inside that
 //!    distance keeps activate / minimize / launch. Esc restores the order from
-//!    pointer-down. Crossing a neighbor's midline swaps. Reflow is instant.
+//!    pointer-down. A swap waits until the pointer crosses the neighbor's
+//!    midline on the layout with this icon lifted out (others close up by its
+//!    width), plus a few pixels, so a square and a long title cannot flicker.
+//!    Reflow is instant.
 //! 9. Not here: slide animation, file drop, OLE `DoDragDrop`.
 //!
 //! `merge_pinned_and_running` is the restart baseline (pins in saved order,
@@ -107,25 +110,67 @@ impl Default for TrackOrder {
 /// 6 px matches the locked rule.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
 
+/// Extra pixels past the post-swap neighbor midline before another swap.
+/// A pointer sitting on the line must not reverse when the two icons differ
+/// in width.
+pub const SWAP_HYSTERESIS_PX: f32 = 4.0;
+
 pub fn past_drag_threshold(dx: f32, dy: f32) -> bool {
     dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX
 }
 
-/// Index of the slot whose midline the pointer has crossed.
+/// Slot the dragged icon should occupy.
 ///
-/// `spans` are `(left, right)` in the same order as [`visual_slots`]. The
-/// pointer belongs to the first slot whose midpoint is still to its right.
-pub fn index_at_pointer(pointer_x: f32, spans: &[(f32, f32)]) -> usize {
+/// `from` is that icon. `spans` are `(left, right)` in visual order. Lift it
+/// out and close the gap by its own width: items on the right slide left,
+/// items on the left stay. The swap line is the neighbor's midline on that
+/// layout. The pointer has to cross it by [`SWAP_HYSTERESIS_PX`].
+///
+/// Comparing against the midline in the current layout flickers. A 40 px
+/// square beside a 160 px title swaps as soon as the pointer passes the
+/// square, and the title's midline then lands on the other side of the
+/// pointer, so the next move swaps back.
+pub fn index_at_pointer(pointer_x: f32, from: usize, spans: &[(f32, f32)]) -> usize {
     if spans.is_empty() {
         return 0;
     }
-    for (index, &(left, right)) in spans.iter().enumerate() {
-        let mid = (left + right) * 0.5;
-        if pointer_x < mid {
-            return index;
+    let origin = from.min(spans.len() - 1);
+    let mut index = origin;
+    while index + 1 < spans.len() {
+        let boundary = midline_with_item_removed(spans, origin, index + 1);
+        if pointer_x > boundary + SWAP_HYSTERESIS_PX {
+            index += 1;
+        } else {
+            break;
         }
     }
-    spans.len() - 1
+    if index != origin {
+        return index;
+    }
+    while index > 0 {
+        let boundary = midline_with_item_removed(spans, origin, index - 1);
+        if pointer_x < boundary - SWAP_HYSTERESIS_PX {
+            index -= 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+/// Neighbor midline once `from` is lifted out of the row.
+///
+/// Slots left of `from` do not move. Slots to the right slide left by
+/// `from`'s width plus the gap that followed it.
+fn midline_with_item_removed(spans: &[(f32, f32)], from: usize, neighbor: usize) -> f32 {
+    let (left, right) = spans[neighbor];
+    let mid = (left + right) * 0.5;
+    if neighbor < from {
+        return mid;
+    }
+    let width = spans[from].1 - spans[from].0;
+    let gap = spans[from + 1].0 - spans[from].1;
+    mid - width - gap
 }
 
 /// Move the atom at `from` to `to`. Both indexes are visual slots.
@@ -796,11 +841,56 @@ mod tests {
         assert!(!past_drag_threshold(4.0, 4.0));
         assert!(past_drag_threshold(5.0, 4.0));
 
+        // Equal 10 px slots, 4 px gaps. With the dragged slot lifted out, the
+        // remaining midlines are 5 and 19.
         let spans = [(0.0, 10.0), (14.0, 24.0), (28.0, 38.0)];
-        assert_eq!(index_at_pointer(4.0, &spans), 0);
-        assert_eq!(index_at_pointer(6.0, &spans), 1);
-        assert_eq!(index_at_pointer(20.0, &spans), 2);
-        assert_eq!(index_at_pointer(40.0, &spans), 2);
+        assert_eq!(index_at_pointer(4.0, 0, &spans), 0);
+        assert_eq!(index_at_pointer(5.0 + SWAP_HYSTERESIS_PX, 0, &spans), 0);
+        assert_eq!(
+            index_at_pointer(5.0 + SWAP_HYSTERESIS_PX + 0.5, 0, &spans),
+            1
+        );
+        assert_eq!(
+            index_at_pointer(19.0 + SWAP_HYSTERESIS_PX + 0.5, 0, &spans),
+            2
+        );
+        assert_eq!(index_at_pointer(40.0, 0, &spans), 2);
+    }
+
+    #[test]
+    fn unequal_widths_do_not_oscillate_at_the_boundary() {
+        // Pinned square (40 px) beside an unpinned title (160 px), 4 px gap.
+        let square_then_long = [(100.0, 140.0), (144.0, 304.0)];
+        // After the square moves right, the title slides left by 40 + 4.
+        // Its midline on that layout is 180. That is the swap line.
+        let long_then_square = [(100.0, 260.0), (264.0, 304.0)];
+        let line = 180.0;
+        let gap = 142.0;
+
+        // The old test swapped once the pointer passed the square's own
+        // midline (120). That is still left of the title, and the next
+        // layout's midline (180) then sat on the other side of the pointer.
+        assert_eq!(index_at_pointer(120.0, 0, &square_then_long), 0);
+        assert_eq!(index_at_pointer(gap, 0, &square_then_long), 0);
+        assert_eq!(index_at_pointer(gap, 1, &square_then_long), 1);
+
+        // Sitting on the swap line keeps whichever order is already showing.
+        assert_eq!(index_at_pointer(line, 0, &square_then_long), 0);
+        assert_eq!(index_at_pointer(line, 1, &long_then_square), 1);
+
+        // One pixel past the line is still inside the hysteresis.
+        assert_eq!(index_at_pointer(line + 1.0, 0, &square_then_long), 0);
+        assert_eq!(index_at_pointer(line - 1.0, 1, &long_then_square), 1);
+
+        // Crossing the line by the hysteresis swaps once, then the same
+        // pointer on the new layout does not swap back.
+        let forward = line + SWAP_HYSTERESIS_PX + 1.0;
+        assert_eq!(index_at_pointer(forward, 0, &square_then_long), 1);
+        assert_eq!(index_at_pointer(forward, 1, &long_then_square), 1);
+
+        let back = line - SWAP_HYSTERESIS_PX - 1.0;
+        assert_eq!(index_at_pointer(back, 1, &long_then_square), 0);
+        assert_eq!(index_at_pointer(back, 0, &square_then_long), 0);
     }
 
     #[test]
