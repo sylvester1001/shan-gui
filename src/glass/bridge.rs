@@ -24,6 +24,8 @@ pub struct PlateRequest {
     pub corner_power: f32,
     pub scale: f32,
     pub material: Material,
+    /// Menu text window. The plate is kept directly underneath it.
+    pub content_hwnd: isize,
 }
 
 struct Bridge {

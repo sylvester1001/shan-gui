@@ -233,6 +233,7 @@ where
             corner_px: corner,
             corner_power: state.corners.power,
             scale,
+            content_hwnd: hwnd.0 as isize,
             material: state.material,
         });
         present(hwnd, &mut state);

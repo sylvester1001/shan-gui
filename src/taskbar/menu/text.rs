@@ -1,39 +1,25 @@
-//! Menu text through DirectWrite, using the bar's Latin and CJK faces.
+//! Menu text as a DirectWrite coverage mask, using the bar's Latin and CJK faces.
 //!
-//! Grayscale natural rendering matches a composited window. GDI's default
-//! font and ClearType fringe do not.
+//! The bar draws glyphs the same way: a grayscale alpha texture, grid-fit, then
+//! composited once. Baking Direct2D's gamma into a transparent bitmap and laying
+//! that over the glass is what made the menu text glow.
 
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Graphics::{
-            Direct2D::{
-                Common::D2D1_COLOR_F, D2D1_DEBUG_LEVEL_NONE, D2D1_FACTORY_OPTIONS,
-                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-                D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                D2D1CreateFactory, ID2D1Factory,
-            },
-            DirectWrite::{
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory,
-                IDWriteTextFormat, IDWriteTextLayout,
-            },
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Imaging::{
-                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-                WICBitmapCacheOnDemand,
-            },
+        Graphics::DirectWrite::{
+            DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            DWRITE_RENDERING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+            DWRITE_TEXTURE_ALIASED_1x1, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
+            IDWriteTextFormat, IDWriteTextLayout, IDWriteTextRenderer,
         },
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        },
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
     },
-    core::{PCWSTR, w},
+    core::{BOOL, Interface, PCWSTR, implement, w},
 };
-use windows_numerics::Vector2;
 
 use crate::ui::typography::MenuFonts;
 
@@ -58,6 +44,7 @@ pub(super) fn text_size(text: &str, fonts: &MenuFonts, scale: f32) -> Result<(i3
 }
 
 /// Draws labels into `pixels` (premultiplied BGRA). Existing pixels stay underneath.
+/// The origin is snapped to whole pixels. Nothing here blurs or fades the glyphs.
 pub(super) fn paint_labels(
     pixels: &mut [u32],
     width: i32,
@@ -70,80 +57,26 @@ pub(super) fn paint_labels(
         return Ok(());
     }
     let draw = DrawContext::new()?;
-    unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .context("WIC factory")?;
-        let bitmap = wic
-            .CreateBitmap(
-                width as u32,
-                height as u32,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapCacheOnDemand,
-            )
-            .context("WIC bitmap")?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode:
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let target = draw
-            .d2d
-            .CreateWicBitmapRenderTarget(&bitmap, &props)
-            .context("menu text render target")?;
-        let mode = draw.factory.CreateCustomRenderingParams(
-            1.8,
-            0.5,
-            0.0,
-            windows::Win32::Graphics::DirectWrite::DWRITE_PIXEL_GEOMETRY_FLAT,
-            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-        )?;
-        target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        target.SetTextRenderingParams(&mode);
-        target.BeginDraw();
-        for label in labels {
-            let layout = draw.layout(&label.text, fonts, scale, (width as f32) - label.x)?;
-            let brush = target
-                .CreateSolidColorBrush(&color_f(label.color), None)
-                .context("text brush")?;
-            target.DrawTextLayout(
-                Vector2 {
-                    X: label.x,
-                    Y: label.y,
-                },
-                &layout,
-                &brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-        }
-        target.EndDraw(None, None).context("menu text EndDraw")?;
-        let stride = (width as u32) * 4;
-        let mut packed = vec![0u8; stride as usize * height as usize];
-        bitmap
-            .CopyPixels(std::ptr::null(), stride, &mut packed)
-            .context("copy menu text")?;
-        for (index, pixel) in pixels.iter_mut().enumerate() {
-            let offset = index * 4;
-            if offset + 3 >= packed.len() {
-                break;
-            }
-            let src = u32::from_le_bytes([
-                packed[offset],
-                packed[offset + 1],
-                packed[offset + 2],
-                packed[offset + 3],
-            ]);
-            if src >> 24 == 0 {
-                continue;
-            }
-            *pixel = over(src, *pixel);
+    let renderer: IDWriteTextRenderer = CoverageRenderer.into();
+    let mut ctx = PaintCtx {
+        pixels: pixels.as_mut_ptr(),
+        width,
+        height,
+        color: 0,
+        factory: draw.factory2.clone(),
+    };
+    for label in labels {
+        ctx.color = label.color;
+        let layout = draw.layout(&label.text, fonts, scale, (width as f32) - label.x)?;
+        unsafe {
+            layout
+                .Draw(
+                    Some((&raw const ctx).cast()),
+                    &renderer,
+                    label.x.round(),
+                    label.y.round(),
+                )
+                .context("draw menu text")?;
         }
     }
     Ok(())
@@ -151,7 +84,7 @@ pub(super) fn paint_labels(
 
 struct DrawContext {
     factory: IDWriteFactory,
-    d2d: ID2D1Factory,
+    factory2: IDWriteFactory2,
     format: IDWriteTextFormat,
 }
 
@@ -161,12 +94,7 @@ impl DrawContext {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let factory: IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).context("DirectWrite factory")?;
-            let options = D2D1_FACTORY_OPTIONS {
-                debugLevel: D2D1_DEBUG_LEVEL_NONE,
-            };
-            let d2d: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&options))
-                    .context("Direct2D factory")?;
+            let factory2: IDWriteFactory2 = factory.cast().context("DirectWrite 2")?;
             let format = factory
                 .CreateTextFormat(
                     w!("Segoe UI"),
@@ -188,7 +116,7 @@ impl DrawContext {
                 .context("paragraph alignment")?;
             Ok(Self {
                 factory,
-                d2d,
+                factory2,
                 format,
             })
         }
@@ -217,6 +145,156 @@ impl DrawContext {
             Ok(layout)
         }
     }
+}
+
+struct PaintCtx {
+    pixels: *mut u32,
+    width: i32,
+    height: i32,
+    color: u32,
+    factory: IDWriteFactory2,
+}
+
+#[implement(IDWriteTextRenderer)]
+struct CoverageRenderer;
+
+impl windows::Win32::Graphics::DirectWrite::IDWritePixelSnapping_Impl for CoverageRenderer_Impl {
+    fn IsPixelSnappingDisabled(&self, _: *const core::ffi::c_void) -> windows::core::Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn GetCurrentTransform(
+        &self,
+        _: *const core::ffi::c_void,
+        transform: *mut windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            *transform = windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX {
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                dx: 0.0,
+                dy: 0.0,
+            };
+        }
+        Ok(())
+    }
+
+    fn GetPixelsPerDip(&self, _: *const core::ffi::c_void) -> windows::core::Result<f32> {
+        Ok(1.0)
+    }
+}
+
+impl windows::Win32::Graphics::DirectWrite::IDWriteTextRenderer_Impl for CoverageRenderer_Impl {
+    fn DrawGlyphRun(
+        &self,
+        clientdrawingcontext: *const core::ffi::c_void,
+        baselineoriginx: f32,
+        baselineoriginy: f32,
+        _measuringmode: windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE,
+        glyphrun: *const DWRITE_GLYPH_RUN,
+        _glyphrundescription: *const windows::Win32::Graphics::DirectWrite::DWRITE_GLYPH_RUN_DESCRIPTION,
+        _clientdrawingeffect: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        if glyphrun.is_null() || clientdrawingcontext.is_null() {
+            return Ok(());
+        }
+        let ctx = unsafe { &*(clientdrawingcontext as *const PaintCtx) };
+        let run = unsafe { &*glyphrun };
+        if run.glyphCount == 0 {
+            return Ok(());
+        }
+        stamp_coverage(
+            ctx,
+            baselineoriginx.round(),
+            baselineoriginy.round(),
+            glyphrun,
+        )
+    }
+
+    fn DrawUnderline(
+        &self,
+        _: *const core::ffi::c_void,
+        _: f32,
+        _: f32,
+        _: *const windows::Win32::Graphics::DirectWrite::DWRITE_UNDERLINE,
+        _: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn DrawStrikethrough(
+        &self,
+        _: *const core::ffi::c_void,
+        _: f32,
+        _: f32,
+        _: *const windows::Win32::Graphics::DirectWrite::DWRITE_STRIKETHROUGH,
+        _: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn DrawInlineObject(
+        &self,
+        _: *const core::ffi::c_void,
+        _: f32,
+        _: f32,
+        _: windows::core::Ref<'_, windows::Win32::Graphics::DirectWrite::IDWriteInlineObject>,
+        _: BOOL,
+        _: BOOL,
+        _: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+fn stamp_coverage(
+    ctx: &PaintCtx,
+    x: f32,
+    y: f32,
+    run: *const DWRITE_GLYPH_RUN,
+) -> windows::core::Result<()> {
+    let analysis = unsafe {
+        ctx.factory.CreateGlyphRunAnalysis(
+            run,
+            None,
+            DWRITE_RENDERING_MODE_NATURAL,
+            DWRITE_MEASURING_MODE_NATURAL,
+            DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            x,
+            y,
+        )?
+    };
+    let bounds = unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) }?;
+    let tex_w = bounds.right - bounds.left;
+    let tex_h = bounds.bottom - bounds.top;
+    if tex_w <= 0 || tex_h <= 0 {
+        return Ok(());
+    }
+    let mut alpha = vec![0u8; (tex_w * tex_h) as usize];
+    unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, &mut alpha) }?;
+    let (r, g, b) = rgb(ctx.color);
+    let pixels =
+        unsafe { std::slice::from_raw_parts_mut(ctx.pixels, (ctx.width * ctx.height) as usize) };
+    for row in 0..tex_h {
+        for col in 0..tex_w {
+            let coverage = alpha[(row * tex_w + col) as usize] as u32;
+            if coverage == 0 {
+                continue;
+            }
+            let px = bounds.left + col;
+            let py = bounds.top + row;
+            if px < 0 || py < 0 || px >= ctx.width || py >= ctx.height {
+                continue;
+            }
+            let src = premul(r, g, b, coverage);
+            let index = (py * ctx.width + px) as usize;
+            pixels[index] = over(src, pixels[index]);
+        }
+    }
+    Ok(())
 }
 
 fn apply_fonts(layout: &IDWriteTextLayout, text: &str, fonts: &MenuFonts) -> Result<()> {
@@ -276,12 +354,15 @@ fn utf16_runs(text: &str) -> Vec<(u32, u32, bool)> {
     runs
 }
 
-fn color_f(rgba: u32) -> D2D1_COLOR_F {
-    let r = ((rgba >> 24) & 0xff) as f32 / 255.0;
-    let g = ((rgba >> 16) & 0xff) as f32 / 255.0;
-    let b = ((rgba >> 8) & 0xff) as f32 / 255.0;
-    let a = (rgba & 0xff) as f32 / 255.0;
-    D2D1_COLOR_F { r, g, b, a }
+fn rgb(rgba: u32) -> (u32, u32, u32) {
+    ((rgba >> 24) & 0xff, (rgba >> 16) & 0xff, (rgba >> 8) & 0xff)
+}
+
+fn premul(r: u32, g: u32, b: u32, coverage: u32) -> u32 {
+    let r = r * coverage / 255;
+    let g = g * coverage / 255;
+    let b = b * coverage / 255;
+    b | (g << 8) | (r << 16) | (coverage << 24)
 }
 
 fn over(src: u32, dst: u32) -> u32 {
@@ -293,4 +374,55 @@ fn over(src: u32, dst: u32) -> u32 {
     let r = channel((src >> 16) & 0xff, (dst >> 16) & 0xff);
     let a = sa + ((dst >> 24) * inv / 255);
     b | (g << 8) | (r << 16) | (a << 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_glyphs_are_grayscale_and_the_fringe_stays_on_the_stem() {
+        let fonts = MenuFonts {
+            latin_family: "Segoe UI".to_string(),
+            latin_weight: 600,
+            cjk_family: "Segoe UI".to_string(),
+            cjk_weight: 600,
+        };
+        let mut pixels = vec![0u32; 160 * 96];
+        paint_labels(
+            &mut pixels,
+            160,
+            96,
+            &[LabelPaint {
+                text: "H".to_string(),
+                x: 16.0,
+                y: 12.0,
+                color: 0xf8fafcff,
+            }],
+            &fonts,
+            3.0,
+        )
+        .expect("paint");
+
+        let mut solid = Vec::new();
+        let mut partial = Vec::new();
+        for y in 0..96 {
+            for x in 0..160 {
+                let a = pixels[(y * 160 + x) as usize] >> 24;
+                if a >= 180 {
+                    solid.push((x, y));
+                } else if a >= 16 {
+                    partial.push((x, y));
+                }
+            }
+        }
+        assert!(!solid.is_empty(), "stem should be opaque");
+        assert!(!partial.is_empty(), "edge should be grayscale, not bilevel");
+        for (x, y) in partial {
+            let near = solid
+                .iter()
+                .any(|&(sx, sy): &(i32, i32)| (sx - x).abs() <= 2 && (sy - y).abs() <= 2);
+            assert!(near, "coverage at ({x},{y}) sits away from the stem");
+        }
+    }
 }

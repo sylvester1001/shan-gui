@@ -32,9 +32,9 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, HWND_TOPMOST, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-            SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::{Interface, w},
@@ -110,7 +110,7 @@ impl GlassPlate {
             self.seen_generation = snap.generation;
             self.closing = false;
             if let Some(request) = snap.show {
-                if let Err(err) = self.ensure(renderer, request.plate) {
+                if let Err(err) = self.ensure(renderer, request.plate, request.content_hwnd) {
                     log::warn!("glass menu plate failed: {err:#}");
                     self.request = None;
                     capture.set_plate_region(None);
@@ -228,12 +228,48 @@ impl GlassPlate {
         params.dpi_scale = request.scale;
         apply_menu_material(&mut params, &request.material, request.scale);
         params.corner_power = request.corner_power.max(2.0);
+        self.place_under_menu();
         if let Err(err) = self.present(renderer, &sharp_srv, &blur_srv, &params) {
             log::warn!("menu plate present failed: {err:?}");
         }
     }
+}
 
-    fn ensure(&mut self, renderer: &D3DGlassRenderer, plate: PhysRect) -> Result<()> {
+fn insert_after(content: isize) -> HWND {
+    if content == 0 {
+        HWND_TOPMOST
+    } else {
+        HWND(content as *mut core::ffi::c_void)
+    }
+}
+
+impl GlassPlate {
+    fn place_under_menu(&self) {
+        let Some(plate) = self.hwnd else {
+            return;
+        };
+        let Some(request) = self.request else {
+            return;
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                plate,
+                Some(insert_after(request.content_hwnd)),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        renderer: &D3DGlassRenderer,
+        plate: PhysRect,
+        content: isize,
+    ) -> Result<()> {
         let width = plate.width().max(1) as u32;
         let height = plate.height().max(1) as u32;
         if self.hwnd.is_none() {
@@ -243,7 +279,7 @@ impl GlassPlate {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                Some(insert_after(content)),
                 plate.left,
                 plate.top,
                 width as i32,
