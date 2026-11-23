@@ -1,4 +1,4 @@
-//! Pinned, per-window and grouped taskbar button rendering.
+//! System buttons and the unified pinned/running app track.
 
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -12,14 +12,18 @@ use gpui::{
 
 use super::{IslandUiView, palette, typography::Typography};
 use crate::{
-    config::InactiveCardStyle,
+    config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
         hover_tip,
-        menu::{request_group_window_picker, request_window_context_menu},
+        menu::{AppContextMenu, request_app_context_menu, request_group_window_picker},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
+        pins::{
+            TrackEntry, can_launch, launch_config_from_windows, merge_pinned_and_running,
+            track_summary,
+        },
         tasks::{
             TaskAppGroup, TaskWindowItem, activate_or_toggle_minimize, bundled_icon,
-            load_picture, search_icon_png,
+            group_windows_by_app, group_windows_by_app_ordered, load_picture, search_icon_png,
         },
     },
 };
@@ -61,10 +65,11 @@ impl IslandUiView {
         &self,
         item: &PinnedItem,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> AnyElement {
         let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
         let active_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
         let action = item.action.clone();
+        let menu_action = action.clone();
         let tip_label = item.label.clone();
         let elem_id = SharedString::new(item.id.clone());
 
@@ -107,7 +112,7 @@ impl IslandUiView {
         };
 
         let side = self.card_height();
-        div()
+        let button = div()
             .id(elem_id)
             .w(px(side))
             .h(px(side))
@@ -126,7 +131,130 @@ impl IslandUiView {
             .on_click(cx.listener(move |_, _, _, _| {
                 hover_tip::hide_now();
                 execute_pinned_action(&action);
-            }))
+            }));
+
+        // System buttons keep bubbling right-click to the bar menu. App pins do not.
+        if let PinnedAction::LaunchPin(app) = menu_action {
+            button
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        hover_tip::hide_now();
+                        view.open_track_menu(Some(app.clone()), &[]);
+                    }),
+                )
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        }
+    }
+
+    pub(super) fn render_app_track(
+        &mut self,
+        compact_icons: bool,
+        centered: bool,
+        idle_style: InactiveCardStyle,
+        typo: &Typography,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let pin_configs = self.pin_configs();
+        let groups = group_windows_by_app_ordered(&self.windows, &mut self.app_order);
+        let track: Vec<TrackEntry> = merge_pinned_and_running(&pin_configs, &groups);
+        let summary = track_summary(&track);
+        if summary != self.last_track_summary {
+            log::info!("[pins] track {summary}");
+            self.last_track_summary = summary;
+        }
+
+        let mut els = Vec::with_capacity(track.len());
+        for entry in &track {
+            let pinned = entry.pinned.clone();
+            if entry.windows.is_empty() {
+                let Some(app) = pinned else {
+                    continue;
+                };
+                let item = self.pin_item(&app.id).unwrap_or_else(|| PinnedItem {
+                    id: format!("pin-{}", app.id),
+                    label: app.name.clone(),
+                    action: PinnedAction::LaunchPin(app.clone()),
+                    icon: None,
+                });
+                els.push(self.render_pinned_button(&item, cx).into_any_element());
+                continue;
+            }
+
+            if compact_icons {
+                let Some(mut group) = group_for_windows(&entry.windows) else {
+                    continue;
+                };
+                if group.icon.is_none() {
+                    if let Some(app) = &entry.pinned {
+                        group.icon = self.pin_item(&app.id).and_then(|item| item.icon);
+                    }
+                }
+                els.push(
+                    self.render_group_button(&group, pinned, cx)
+                        .into_any_element(),
+                );
+            } else {
+                for window in &entry.windows {
+                    let mut window = window.clone();
+                    if window.icon.is_none() {
+                        if let Some(app) = &pinned {
+                            window.icon = self.pin_item(&app.id).and_then(|item| item.icon);
+                        }
+                    }
+                    els.push(
+                        self.render_window_button(
+                            &window,
+                            pinned.clone(),
+                            centered,
+                            idle_style,
+                            typo,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+        }
+        els
+    }
+
+    fn pin_configs(&self) -> Vec<PinnedAppConfig> {
+        self.pinned
+            .iter()
+            .filter_map(|item| match &item.action {
+                PinnedAction::LaunchPin(app) => Some(app.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pin_item(&self, id: &str) -> Option<PinnedItem> {
+        self.pinned.iter().find_map(|item| match &item.action {
+            PinnedAction::LaunchPin(app) if app.id == id => Some(item.clone()),
+            _ => None,
+        })
+    }
+
+    fn open_track_menu(&self, pinned: Option<PinnedAppConfig>, windows: &[TaskWindowItem]) {
+        let launch = match &pinned {
+            Some(app) if can_launch(app) => Some(app.clone()),
+            Some(_) => None,
+            None => launch_config_from_windows(windows),
+        };
+        request_app_context_menu(AppContextMenu {
+            config_path: self.config_watcher.config_path(),
+            config: self.config_watcher.config().clone(),
+            pinned_id: pinned.map(|app| app.id),
+            launch,
+            windows: windows
+                .iter()
+                .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
+                .collect(),
+        });
     }
 
     pub(super) fn render_app_icon(
@@ -192,6 +320,7 @@ impl IslandUiView {
     pub(super) fn render_window_button(
         &self,
         item: &TaskWindowItem,
+        pinned: Option<PinnedAppConfig>,
         centered: bool,
         idle_style: InactiveCardStyle,
         typo: &Typography,
@@ -199,6 +328,8 @@ impl IslandUiView {
     ) -> impl IntoElement + use<> {
         let hwnd_raw = item.hwnd_raw;
         let is_active = item.is_active;
+        let menu_window = item.clone();
+        let menu_pin = pinned;
 
         let hover_bg: Hsla = rgba(if is_active {
             palette::PILL_ACTIVE_HOVER_BG
@@ -280,7 +411,7 @@ impl IslandUiView {
                 MouseButton::Right,
                 cx.listener(move |view, _, _, cx| {
                     cx.stop_propagation();
-                    request_window_context_menu(view.ui_hwnd_raw, hwnd_raw);
+                    view.open_track_menu(menu_pin.clone(), std::slice::from_ref(&menu_window));
                 }),
             )
     }
@@ -288,12 +419,15 @@ impl IslandUiView {
     pub(super) fn render_group_button(
         &self,
         group: &TaskAppGroup,
+        pinned: Option<PinnedAppConfig>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let primary_hwnd = group.windows[0].hwnd_raw;
         let is_multi = group.windows.len() > 1;
         let win_count = group.windows.len();
         let is_active = group.is_active;
+        let menu_windows = group.windows.clone();
+        let menu_pin = pinned;
 
         let hover_bg: Hsla = rgba(if is_active {
             palette::ICON_ACTIVE_HOVER_BG
@@ -308,7 +442,6 @@ impl IslandUiView {
             .iter()
             .map(|w| (w.hwnd_raw, w.title.clone(), w.is_active))
             .collect();
-        let entries_right = entries_left.clone();
 
         let icon_el = self.render_app_icon(&group.icon, &group.label, 24.0);
         let group_tip = group.label.clone();
@@ -363,11 +496,7 @@ impl IslandUiView {
             cx.listener(move |view, _, _, cx| {
                 cx.stop_propagation();
                 hover_tip::hide_now();
-                if entries_right.len() <= 1 {
-                    request_window_context_menu(view.ui_hwnd_raw, primary_hwnd);
-                } else {
-                    request_group_window_picker(entries_right.clone());
-                }
+                view.open_track_menu(menu_pin.clone(), &menu_windows);
             }),
         );
 
@@ -391,4 +520,8 @@ impl IslandUiView {
 
         btn
     }
+}
+
+fn group_for_windows(windows: &[TaskWindowItem]) -> Option<TaskAppGroup> {
+    group_windows_by_app(windows).into_iter().next()
 }

@@ -23,6 +23,10 @@ pub fn take_bar_config_dirty() -> bool {
     BAR_CONFIG_DIRTY.swap(false, Ordering::AcqRel)
 }
 
+pub fn mark_bar_config_dirty() {
+    BAR_CONFIG_DIRTY.store(true, Ordering::Release);
+}
+
 pub fn take_bar_menu_actions() -> (bool, bool) {
     (
         BAR_TOGGLE_TAKEOVER_REQUESTED.swap(false, Ordering::AcqRel),

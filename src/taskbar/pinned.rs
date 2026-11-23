@@ -28,7 +28,8 @@ pub struct PinnedItem {
 }
 
 /// Start stays. Search and task view follow `BarConfig` so a later settings window
-/// can hide them by saving those two flags. Running windows stay in the task zone.
+/// can hide them by saving those two flags. `LaunchPin` rows carry icons for the
+/// unified app track; the island draws that track separately from these buttons.
 pub fn items_for_config(cfg: &BarConfig) -> Vec<PinnedItem> {
     let mut items = vec![PinnedItem {
         id: "pin-start".to_string(),

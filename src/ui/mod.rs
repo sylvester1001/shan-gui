@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    Styled, Timer, Window, div, px, rgba,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Timer,
+    Window, div, px, rgba,
 };
 
 use crate::{
@@ -14,12 +14,12 @@ use crate::{
         fullscreen::FullscreenDetector,
         hover_tip,
         menu::{request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions},
-        pinned::{PinnedItem, items_for_config},
+        pinned::{PinnedAction, PinnedItem, items_for_config},
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{SystemStatus, current_system_status, start_status_sampler, toggle_ime},
         tasks::{
             ClickOutcome, IconCache, TaskWindowItem, enumerate_taskbar_windows,
-            group_windows_by_app_ordered, stabilize_window_order,
+            stabilize_window_order,
         },
     },
 };
@@ -56,6 +56,7 @@ pub struct IslandUiView {
     last_snapshot: WindowSnapshot,
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
+    last_track_summary: String,
 }
 
 impl IslandUiView {
@@ -190,6 +191,7 @@ impl IslandUiView {
             last_snapshot: Vec::new(),
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
+            last_track_summary: String::new(),
         }
     }
 
@@ -286,26 +288,15 @@ impl Render for IslandUiView {
         let font_weight = ui_font.weight;
 
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
-        let mut pinned_els = Vec::with_capacity(self.pinned.len());
-        for item in &self.pinned {
-            pinned_els.push(self.render_pinned_button(item, cx));
+        let pinned_snapshot = self.pinned.clone();
+        let mut system_els = Vec::new();
+        for item in &pinned_snapshot {
+            if matches!(item.action, PinnedAction::LaunchPin(_)) {
+                continue;
+            }
+            system_els.push(self.render_pinned_button(item, cx));
         }
-
-        let task_els: Vec<AnyElement> = if compact_icons {
-            let groups = group_windows_by_app_ordered(&self.windows, &mut self.app_order);
-            groups
-                .iter()
-                .map(|g| self.render_group_button(g, cx).into_any_element())
-                .collect()
-        } else {
-            self.windows
-                .iter()
-                .map(|w| {
-                    self.render_window_button(w, centered, idle_style, &typo, cx)
-                        .into_any_element()
-                })
-                .collect()
-        };
+        let track_els = self.render_app_track(compact_icons, centered, idle_style, &typo, cx);
 
         let pinned_zone = div()
             .flex()
@@ -313,7 +304,7 @@ impl Render for IslandUiView {
             .items_center()
             .gap(px(4.0))
             .flex_shrink_0()
-            .children(pinned_els);
+            .children(system_els);
 
         let divider = div()
             .w(px(1.0))
@@ -329,7 +320,7 @@ impl Render for IslandUiView {
             .items_center()
             .gap(task_gap)
             .overflow_hidden()
-            .children(task_els);
+            .children(track_els);
 
         let capsule_divider = || {
             div()
@@ -364,7 +355,11 @@ impl Render for IslandUiView {
             ))
             .child(self.render_utility_button(
                 "btn-ime",
-                self.crisp_label(self.sys_status.ime_label.into(), palette::TEXT_PRIMARY, &typo),
+                self.crisp_label(
+                    self.sys_status.ime_label.into(),
+                    palette::TEXT_PRIMARY,
+                    &typo,
+                ),
                 |_, _, _| {
                     toggle_ime();
                 },

@@ -1,10 +1,10 @@
 //! Merge pinned apps with the running app groups.
 //!
 //! Pinned slots stay in their saved order and light up in place. A running app
-//! that is not pinned is appended after them.
-//!
-//! The app row does not read this track yet.
-#![allow(dead_code)]
+//! that is not pinned is appended after them. Pin and unpin edit `pinned_apps`
+//! only; a running app stays on the track until its windows close.
+
+use std::path::Path;
 
 use crate::config::PinnedAppConfig;
 use crate::taskbar::tasks::{TaskAppGroup, TaskWindowItem};
@@ -113,6 +113,228 @@ fn normalize_exe_path(path: &str) -> String {
         joined.insert_str(0, "\\\\");
     }
     joined
+}
+
+/// Context-menu rows for one track slot. Window actions stay in the existing
+/// order; pin and launch rows sit after them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackMenuAction {
+    RestoreOrMaximize,
+    Minimize,
+    Close,
+    OpenNew,
+    Pin,
+    Unpin,
+    ActivateWindow(usize),
+    MinimizeAll,
+    CloseAll,
+    Separator,
+}
+
+pub fn track_menu_actions(
+    pinned: bool,
+    can_launch: bool,
+    window_count: usize,
+) -> Vec<TrackMenuAction> {
+    let mut actions = Vec::new();
+    if window_count > 1 {
+        for index in 0..window_count {
+            actions.push(TrackMenuAction::ActivateWindow(index));
+        }
+        actions.push(TrackMenuAction::Separator);
+        actions.push(TrackMenuAction::MinimizeAll);
+        actions.push(TrackMenuAction::CloseAll);
+    } else if window_count == 1 {
+        actions.push(TrackMenuAction::RestoreOrMaximize);
+        actions.push(TrackMenuAction::Minimize);
+        actions.push(TrackMenuAction::Close);
+    }
+
+    let mut tail = Vec::new();
+    if window_count > 0 && can_launch {
+        tail.push(TrackMenuAction::OpenNew);
+    }
+    if pinned {
+        tail.push(TrackMenuAction::Unpin);
+    } else if can_launch {
+        tail.push(TrackMenuAction::Pin);
+    }
+    if !tail.is_empty() {
+        if !actions.is_empty() {
+            actions.push(TrackMenuAction::Separator);
+        }
+        actions.extend(tail);
+    }
+    actions
+}
+
+pub fn track_summary(track: &[TrackEntry]) -> String {
+    if track.is_empty() {
+        return "(empty)".to_string();
+    }
+    track
+        .iter()
+        .map(|entry| {
+            let kind = if entry.pinned.is_some() { "pin" } else { "run" };
+            format!("{}:{kind}:{}", entry.key, entry.windows.len())
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+pub fn can_launch(app: &PinnedAppConfig) -> bool {
+    nonempty(app.aumid.as_deref()).is_some() || nonempty(app.exe_path.as_deref()).is_some()
+}
+
+/// Append a pin. A matching id, AUMID, or exe path is left as-is.
+pub fn apply_pin(pins: &mut Vec<PinnedAppConfig>, app: PinnedAppConfig) -> bool {
+    if app.id.trim().is_empty() || !can_launch(&app) {
+        return false;
+    }
+    if pins.iter().any(|existing| same_pinned_app(existing, &app)) {
+        return false;
+    }
+    pins.push(app);
+    true
+}
+
+/// Drop a pin by id. Case does not matter. Running windows are not closed.
+pub fn apply_unpin(pins: &mut Vec<PinnedAppConfig>, id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    let before = pins.len();
+    pins.retain(|pin| !pin.id.eq_ignore_ascii_case(id));
+    pins.len() != before
+}
+
+/// Identity used to pin a running app or to open another window of it.
+pub fn launch_config_from_windows(windows: &[TaskWindowItem]) -> Option<PinnedAppConfig> {
+    let aumid = windows
+        .iter()
+        .find_map(|window| nonempty(window.aumid.as_deref()));
+    let exe = windows
+        .iter()
+        .find_map(|window| nonempty(window.exe_path.as_deref()));
+    let app_key = windows
+        .first()
+        .map(|window| window.app_key.as_str())
+        .unwrap_or("");
+    let label = windows
+        .iter()
+        .find(|window| window.is_active)
+        .or_else(|| windows.first())
+        .map(|window| window.title.as_str())
+        .unwrap_or("");
+    launch_config_from_parts(app_key, label, aumid, exe)
+}
+
+fn launch_config_from_parts(
+    app_key: &str,
+    label: &str,
+    aumid: Option<&str>,
+    exe: Option<&str>,
+) -> Option<PinnedAppConfig> {
+    let mut aumid = nonempty(aumid).map(str::to_string);
+    let mut exe = nonempty(exe).map(str::to_string);
+    if aumid.is_none() && exe.is_none() {
+        let key = app_key.trim();
+        if key.contains('!') {
+            aumid = Some(key.to_string());
+        } else if looks_like_path(key) {
+            exe = Some(key.to_string());
+        }
+    }
+    if aumid.is_none() && exe.is_none() {
+        return None;
+    }
+    let name = suggest_pin_name(aumid.as_deref(), exe.as_deref(), label);
+    let id = match &aumid {
+        Some(value) => value.to_ascii_lowercase(),
+        None => exe.as_deref().unwrap_or("").to_ascii_lowercase(),
+    };
+    if id.is_empty() {
+        return None;
+    }
+    Some(PinnedAppConfig {
+        id,
+        name,
+        aumid,
+        exe_path: exe,
+        args: None,
+    })
+}
+
+fn same_pinned_app(left: &PinnedAppConfig, right: &PinnedAppConfig) -> bool {
+    let left_id = left.id.trim();
+    let right_id = right.id.trim();
+    if !left_id.is_empty() && left_id.eq_ignore_ascii_case(right_id) {
+        return true;
+    }
+    if let (Some(left_aumid), Some(right_aumid)) = (
+        nonempty(left.aumid.as_deref()),
+        nonempty(right.aumid.as_deref()),
+    ) {
+        if left_aumid.eq_ignore_ascii_case(right_aumid) {
+            return true;
+        }
+    }
+    if let (Some(left_exe), Some(right_exe)) = (
+        nonempty(left.exe_path.as_deref()),
+        nonempty(right.exe_path.as_deref()),
+    ) {
+        if normalize_exe_path(left_exe) == normalize_exe_path(right_exe) {
+            return true;
+        }
+    }
+    false
+}
+
+fn suggest_pin_name(aumid: Option<&str>, exe: Option<&str>, label: &str) -> String {
+    if let Some(stem) = exe.and_then(exe_stem) {
+        if !stem.eq_ignore_ascii_case("applicationframehost") {
+            return stem;
+        }
+    }
+    if let Some(aumid) = nonempty(aumid) {
+        let name = aumid_label(aumid);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    let label = label.trim();
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    "应用".to_string()
+}
+
+fn exe_stem(exe: &str) -> Option<String> {
+    Path::new(exe)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+}
+
+fn aumid_label(aumid: &str) -> String {
+    let package = aumid.split('!').next().unwrap_or(aumid);
+    package
+        .rsplit_once('_')
+        .map(|(name, _)| name)
+        .unwrap_or(package)
+        .to_string()
+}
+
+fn looks_like_path(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains('\\') || lower.contains('/') || lower.ends_with(".exe")
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
 }
 
 #[cfg(test)]
@@ -271,5 +493,136 @@ mod tests {
         assert!(track[0].windows.is_empty());
         assert_eq!(track.len(), 2);
         assert!(track[1].pinned.is_none());
+    }
+
+    #[test]
+    fn unpin_keeps_a_running_window_until_it_closes() {
+        let explorer = pin(
+            "explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+        );
+        let group = running(
+            "microsoft.windows.explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+            9,
+        );
+        let mut pins = vec![explorer];
+        let lit = merge_pinned_and_running(&pins, &[group.clone()]);
+        assert_eq!(lit.len(), 1);
+        assert!(lit[0].pinned.is_some());
+
+        assert!(apply_unpin(&mut pins, "EXPLORER"));
+        let still_open = merge_pinned_and_running(&pins, &[group]);
+        assert_eq!(still_open.len(), 1);
+        assert!(still_open[0].pinned.is_none());
+        assert_eq!(still_open[0].windows[0].hwnd_raw, 9);
+        assert!(merge_pinned_and_running(&pins, &[]).is_empty());
+        assert!(!apply_unpin(&mut pins, "explorer"));
+    }
+
+    #[test]
+    fn running_window_pin_uses_aumid_and_does_not_duplicate() {
+        let terminal = running(
+            "microsoft.windowsterminal_8wekyb3d8bbwe!app",
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            Some(r"C:\Windows\System32\ApplicationFrameHost.exe"),
+            5,
+        );
+        let pinned = launch_config_from_windows(&terminal.windows).unwrap();
+        assert_eq!(pinned.id, "microsoft.windowsterminal_8wekyb3d8bbwe!app");
+        assert_eq!(pinned.name, "Microsoft.WindowsTerminal");
+        assert!(can_launch(&pinned));
+
+        let notepad = running(
+            r"c:\windows\system32\notepad.exe",
+            None,
+            Some(r"C:\Windows\System32\notepad.exe"),
+            6,
+        );
+        let notepad_pin = launch_config_from_windows(&notepad.windows).unwrap();
+        assert_eq!(notepad_pin.id, r"c:\windows\system32\notepad.exe");
+        assert_eq!(notepad_pin.name, "notepad");
+
+        let explorer = running(
+            "microsoft.windows.explorer",
+            Some("microsoft.windows.explorer"),
+            Some(r"C:\Windows\Explorer.exe"),
+            4,
+        );
+        let again = launch_config_from_windows(&explorer.windows).unwrap();
+        let mut pins = vec![pin(
+            "explorer",
+            Some("Microsoft.Windows.Explorer"),
+            Some(r"C:\Windows\explorer.exe"),
+        )];
+        assert!(!apply_pin(&mut pins, again));
+        assert!(apply_pin(&mut pins, notepad_pin.clone()));
+        assert!(!apply_pin(&mut pins, notepad_pin));
+        assert_eq!(pins.len(), 2);
+        assert!(apply_pin(&mut pins, pinned));
+        assert_eq!(pins.len(), 3);
+    }
+
+    #[test]
+    fn class_only_window_is_not_pinnable() {
+        let window = running("class:cabinet", Some(""), Some(""), 1);
+        assert!(launch_config_from_windows(&window.windows).is_none());
+        let mut pins = Vec::new();
+        assert!(!apply_pin(
+            &mut pins,
+            PinnedAppConfig {
+                id: String::new(),
+                name: "x".to_string(),
+                aumid: None,
+                exe_path: None,
+                args: None,
+            }
+        ));
+        assert!(pins.is_empty());
+    }
+
+    #[test]
+    fn track_menu_lists_pin_actions_after_window_actions() {
+        use TrackMenuAction::{
+            ActivateWindow, Close, CloseAll, Minimize, MinimizeAll, OpenNew, Pin,
+            RestoreOrMaximize, Separator, Unpin,
+        };
+
+        assert_eq!(track_menu_actions(true, true, 0), vec![Unpin]);
+        assert_eq!(
+            track_menu_actions(true, true, 1),
+            vec![
+                RestoreOrMaximize,
+                Minimize,
+                Close,
+                Separator,
+                OpenNew,
+                Unpin
+            ]
+        );
+        assert_eq!(
+            track_menu_actions(false, true, 1),
+            vec![RestoreOrMaximize, Minimize, Close, Separator, OpenNew, Pin]
+        );
+        assert_eq!(
+            track_menu_actions(false, false, 1),
+            vec![RestoreOrMaximize, Minimize, Close]
+        );
+        assert_eq!(
+            track_menu_actions(false, true, 2),
+            vec![
+                ActivateWindow(0),
+                ActivateWindow(1),
+                Separator,
+                MinimizeAll,
+                CloseAll,
+                Separator,
+                OpenNew,
+                Pin,
+            ]
+        );
+        assert!(track_menu_actions(false, false, 0).is_empty());
     }
 }
