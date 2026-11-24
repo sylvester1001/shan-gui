@@ -1,17 +1,16 @@
 //! Menu text as a DirectWrite coverage mask, using the bar's Latin and CJK faces.
 //!
-//! The bar draws glyphs the same way: a grayscale alpha texture, grid-fit, then
-//! composited once. Baking Direct2D's gamma into a transparent bitmap and laying
-//! that over the glass is what made the menu text glow.
+//! Uses `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` with GPUI's gamma=1.8 contrast
+//! correction so menu text matches the taskbar's fullness and 2D anti-aliasing.
 
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
         Graphics::DirectWrite::{
             DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_DEFAULT,
             DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            DWRITE_RENDERING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
             DWRITE_TEXTURE_ALIASED_1x1, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
             IDWriteTextFormat, IDWriteTextLayout, IDWriteTextRenderer,
@@ -259,9 +258,9 @@ fn stamp_coverage(
         ctx.factory.CreateGlyphRunAnalysis(
             run,
             None,
-            DWRITE_RENDERING_MODE_NATURAL,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
             DWRITE_MEASURING_MODE_NATURAL,
-            DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_GRID_FIT_MODE_DEFAULT,
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
             x,
             y,
@@ -275,18 +274,24 @@ fn stamp_coverage(
     }
     let mut alpha = vec![0u8; (tex_w * tex_h) as usize];
     unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, &mut alpha) }?;
-    let (r, g, b) = rgb(ctx.color);
+    let (r, g, b, a_color) = rgba(ctx.color);
+    let a_scale = a_color as f32 / 255.0;
     let pixels =
         unsafe { std::slice::from_raw_parts_mut(ctx.pixels, (ctx.width * ctx.height) as usize) };
     for row in 0..tex_h {
         for col in 0..tex_w {
-            let coverage = alpha[(row * tex_w + col) as usize] as u32;
-            if coverage == 0 {
+            let raw = alpha[(row * tex_w + col) as usize];
+            if raw == 0 {
                 continue;
             }
             let px = bounds.left + col;
             let py = bounds.top + row;
             if px < 0 || py < 0 || px >= ctx.width || py >= ctx.height {
+                continue;
+            }
+            let corrected = correct_alpha(raw as f32 / 255.0, r, g, b) * a_scale;
+            let coverage = (corrected * 255.0).round().clamp(0.0, 255.0) as u32;
+            if coverage == 0 {
                 continue;
             }
             let src = premul(r, g, b, coverage);
@@ -354,8 +359,36 @@ fn utf16_runs(text: &str) -> Vec<(u32, u32, bool)> {
     runs
 }
 
-fn rgb(rgba: u32) -> (u32, u32, u32) {
-    ((rgba >> 24) & 0xff, (rgba >> 16) & 0xff, (rgba >> 8) & 0xff)
+// Matches GPUI's Windows DirectWrite shader (`alpha_correction.hlsl`, gamma = 1.8).
+const GAMMA_RATIOS_1_8: [f32; 4] = [
+    0.1469 / 4.0,
+    -0.8911 / 4.0,
+    1.4644 / 4.0,
+    -0.3234 / 4.0,
+];
+const GRAYSCALE_ENHANCED_CONTRAST: f32 = 0.5;
+
+fn correct_alpha(sample: f32, r: u32, g: u32, b: u32) -> f32 {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let brightness = 0.30 * rf + 0.59 * gf + 0.11 * bf;
+    let contrast_mult = (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
+    let k = GRAYSCALE_ENHANCED_CONTRAST * contrast_mult;
+    let contrasted = sample * (k + 1.0) / (sample * k + 1.0);
+    let gr = GAMMA_RATIOS_1_8;
+    let brightness_adj = gr[0] * brightness + gr[1];
+    let correction = brightness_adj * contrasted + (gr[2] * brightness + gr[3]);
+    (contrasted + contrasted * (1.0 - contrasted) * correction).clamp(0.0, 1.0)
+}
+
+fn rgba(rgba: u32) -> (u32, u32, u32, u32) {
+    (
+        (rgba >> 24) & 0xff,
+        (rgba >> 16) & 0xff,
+        (rgba >> 8) & 0xff,
+        rgba & 0xff,
+    )
 }
 
 fn premul(r: u32, g: u32, b: u32, coverage: u32) -> u32 {

@@ -417,6 +417,11 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         glass_rect,
     )?;
 
+    let mut menu_plate = GlassPlate::new();
+    if let Err(err) = menu_plate.precreate(&renderer) {
+        log::warn!("glass menu plate precreate failed: {err:#}");
+    }
+
     let capture_pad_phys = (96.0 * geom.scale_factor).round().max(96.0) as i32;
     let mut capture = DesktopCapture::new(
         renderer.device.clone(),
@@ -448,7 +453,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
     let mut rendered_initial = false;
-    let mut menu_plate = GlassPlate::new();
 
     while yield_ctrl.pump_messages(glass_hwnd, ui_hwnd) {
         if yield_ctrl.sync_phase(
@@ -469,12 +473,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         menu_plate.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading();
-        capture.set_idle_wait(if menu_fading { 8 } else { 200 });
+        let menu_active = menu_fading || menu_plate.needs_redraw();
+        capture.set_idle_wait(if menu_active { 8 } else { 200 });
 
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
         let blur_shader_changed = blur.poll_hot_reload();
-        let cap = capture.update(if menu_fading { 8 } else { 16 });
+        let cap = capture.update(if menu_active { 8 } else { 16 });
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
         // immediately without rendering.
@@ -483,7 +488,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         {
             if fullscreen::is_fullscreen_hidden() {
                 bridge::publish_close();
-                menu_plate.conceal(&mut capture);
+                menu_plate.conceal(&renderer, &mut capture);
             }
             continue;
         }
@@ -529,7 +534,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             std::thread::sleep(Duration::from_millis(16));
         }
 
-        if menu_fading || cap.updated {
+        if menu_fading || cap.updated || menu_plate.needs_redraw() {
             menu_plate.draw(&renderer, &capture, &cb);
         }
 

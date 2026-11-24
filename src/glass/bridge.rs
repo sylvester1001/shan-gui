@@ -4,7 +4,7 @@
 //! `signal_menu` wakes the capture wait so a fade does not sit behind the
 //! idle timeout.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::{
     Foundation::HANDLE,
@@ -24,8 +24,16 @@ pub struct PlateRequest {
     pub corner_power: f32,
     pub scale: f32,
     pub material: Material,
-    /// Menu text window. The plate is kept directly underneath it.
+    /// Invisible hit-test / keyboard input window. The plate stays directly beneath it.
     pub content_hwnd: isize,
+}
+
+#[derive(Clone)]
+pub struct OverlayBitmap {
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Vec<u32>>,
 }
 
 struct Bridge {
@@ -33,6 +41,8 @@ struct Bridge {
     show: Option<PlateRequest>,
     closing: bool,
     opacity: f32,
+    overlay_revision: u64,
+    overlay: Option<OverlayBitmap>,
 }
 
 static BRIDGE: Mutex<Bridge> = Mutex::new(Bridge {
@@ -40,6 +50,8 @@ static BRIDGE: Mutex<Bridge> = Mutex::new(Bridge {
     show: None,
     closing: false,
     opacity: 0.0,
+    overlay_revision: 0,
+    overlay: None,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, Bridge> {
@@ -53,6 +65,27 @@ pub fn publish_open(request: PlateRequest) {
     bridge.closing = false;
     drop(bridge);
     signal_menu();
+}
+
+pub fn publish_overlay(width: i32, height: i32, pixels: Vec<u32>) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let mut bridge = lock();
+    bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
+    let revision = bridge.overlay_revision;
+    bridge.overlay = Some(OverlayBitmap {
+        revision,
+        width: width as u32,
+        height: height as u32,
+        pixels: Arc::new(pixels),
+    });
+    drop(bridge);
+    signal_menu();
+}
+
+pub fn overlay() -> Option<OverlayBitmap> {
+    lock().overlay.clone()
 }
 
 pub fn publish_close() {
@@ -83,6 +116,7 @@ pub fn is_closing() -> bool {
     lock().closing
 }
 
+#[allow(dead_code)]
 pub fn opacity() -> f32 {
     lock().opacity
 }
@@ -95,6 +129,7 @@ pub struct PlateSnapshot {
     pub generation: u64,
     pub show: Option<PlateRequest>,
     pub closing: bool,
+    pub overlay_revision: u64,
 }
 
 pub fn snapshot() -> PlateSnapshot {
@@ -103,5 +138,6 @@ pub fn snapshot() -> PlateSnapshot {
         generation: bridge.generation,
         show: bridge.show,
         closing: bridge.closing,
+        overlay_revision: bridge.overlay_revision,
     }
 }

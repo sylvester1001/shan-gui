@@ -1,11 +1,11 @@
 //! One glass menu for an icon's right-click and a group's window list.
 //!
-//! The glass plate is a different window, drawn on the glass thread. This
-//! window is only the text. It may activate so the keyboard and a click
-//! outside can dismiss it. It stays a tool window, so it is not an Alt-Tab
-//! target. Actions run on this thread, never inside the bar's UI `RefCell`.
+//! Visuals (Liquid Glass + hover pill + separators + crisp DirectWrite text) are
+//! composited in a single D3D11 swap chain on the pre-registered `LiquidGlassMenuPlate`
+//! window so text can never feed back into WGC desktop capture. This window is kept
+//! purely as an invisible 1/255 hit-target and keyboard focus carrier.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use windows::{
@@ -25,21 +25,21 @@ use windows::{
             AllowSetForegroundWindow, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
             DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
             GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG, PostQuitMessage, RegisterClassW,
-            SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-            UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP,
-            WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+            SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
+            WM_ACTIVATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+            WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP,
         },
     },
     core::w,
 };
 
 use super::hit::{HitRow, RowKind, hover_row};
-use super::place::{MENU_FADE_MS, MenuAnchor, gap_px, inflate, place_menu};
+use super::place::{MenuAnchor, gap_px, inflate, place_menu};
 use super::popup::{end_menu, try_begin_menu};
 use super::text::{self, LabelPaint};
-use crate::glass::anim::FadeClock;
 use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
 
@@ -94,15 +94,11 @@ struct MenuState {
     hot: Option<usize>,
     callback: Option<Box<dyn FnOnce(usize) + Send>>,
     closing: bool,
-    close_at: Option<Instant>,
     seen_active: bool,
     opened_at: Instant,
     armed: bool,
-    synced: bool,
     dirty: bool,
     pixels: Vec<u32>,
-    alpha_applied: Option<u8>,
-    clock: FadeClock,
     material: Material,
     fonts: MenuFonts,
     corners: CornerShape,
@@ -168,8 +164,6 @@ where
         .round()
         .min(content.width() as f32 * 0.5)
         .min(content.height() as f32 * 0.5);
-    let mut clock = FadeClock::idle();
-    clock.retarget(1.0, Duration::from_millis(MENU_FADE_MS));
     let mut state = MenuState {
         rows,
         tops: measured.tops,
@@ -184,15 +178,11 @@ where
         hot: None,
         callback: Some(Box::new(on_select)),
         closing: false,
-        close_at: None,
         seen_active: false,
         opened_at: Instant::now(),
         armed: false,
-        synced: false,
         dirty: true,
         pixels: Vec::new(),
-        alpha_applied: None,
-        clock,
         material: look.material,
         fonts: look.fonts,
         corners: look.corners,
@@ -226,7 +216,12 @@ where
             Some(ptr.cast()),
         )
         .context("CreateWindowExW glass menu")?;
-        crate::win32::register_bar_hwnd(hwnd.0 as isize);
+        // Input-only invisible hit carrier: exclude from capture via affinity too so
+        // it never affects WGC even before any list refresh (the visible menu is on
+        // `LiquidGlassMenuPlate`, which stays `WDA_NONE` and visible to screenshots).
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        sync_overlay(&mut state);
+        apply_hit_surface(hwnd, state.origin_x, state.origin_y, state.width, state.height);
         bridge::publish_open(PlateRequest {
             plate,
             content,
@@ -236,7 +231,6 @@ where
             content_hwnd: hwnd.0 as isize,
             material: state.material,
         });
-        present(hwnd, &mut state);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
         if SetForegroundWindow(hwnd).as_bool() {
@@ -323,19 +317,19 @@ fn display_label(row: &GlassRow) -> String {
     }
 }
 
-fn begin_close(state: &mut MenuState) {
+fn begin_close(hwnd: HWND, state: &mut MenuState) {
     if state.closing {
         return;
     }
     state.closing = true;
-    state.close_at = Some(Instant::now());
-    state
-        .clock
-        .retarget(0.0, Duration::from_millis(MENU_FADE_MS));
     bridge::publish_close();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = DestroyWindow(hwnd);
+    }
 }
 
-fn activate(state: &mut MenuState) {
+fn activate(hwnd: HWND, state: &mut MenuState) {
     if state.closing {
         return;
     }
@@ -350,7 +344,7 @@ fn activate(state: &mut MenuState) {
     if let Some(callback) = state.callback.take() {
         callback(id);
     }
-    begin_close(state);
+    begin_close(hwnd, state);
 }
 
 fn move_hot(state: &mut MenuState, dir: i32) {
@@ -410,19 +404,6 @@ fn point_of(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-fn current_alpha(state: &mut MenuState) -> u8 {
-    let bridge_opacity = bridge::opacity();
-    if bridge_opacity > 0.04 {
-        state.synced = true;
-    }
-    let opacity = if state.synced {
-        state.clock.value().min(bridge_opacity)
-    } else {
-        state.clock.value()
-    };
-    (opacity * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
 fn outside_pressed(state: &MenuState) -> bool {
     let left = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
     let right = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
@@ -442,21 +423,28 @@ fn outside_pressed(state: &MenuState) -> bool {
     cursor.x < rect.left || cursor.x >= rect.right || cursor.y < rect.top || cursor.y >= rect.bottom
 }
 
-unsafe fn present(hwnd: HWND, state: &mut MenuState) {
-    if state.dirty || state.pixels.len() != (state.width * state.height) as usize {
-        state.pixels = rasterize(state);
-        state.dirty = false;
-        state.alpha_applied = None;
-    }
-    let alpha = current_alpha(state);
-    if state.alpha_applied == Some(alpha) {
+fn sync_overlay(state: &mut MenuState) {
+    if !state.dirty && state.pixels.len() == (state.width * state.height) as usize {
         return;
     }
+    state.pixels = rasterize(state);
+    state.dirty = false;
+    bridge::publish_overlay(state.width, state.height, state.pixels.clone());
+}
+
+/// Gives the input-only menu HWND a 1/255 premultiplied black layered surface so
+/// it receives all mouse/keyboard hits across the menu rect while drawing zero
+/// visible pixels (and zero bright halo even if a capture backend sees it).
+unsafe fn apply_hit_surface(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+    let width = width.max(1);
+    let height = height.max(1);
+    let len = (width * height) as usize;
+    let hit_pixels = vec![0x0100_0000u32; len];
     unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let info = dib_info(state.width, state.height);
+        let info = dib_info(width, height);
         let Ok(dib) = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0)
         else {
             let _ = DeleteDC(mem);
@@ -464,29 +452,22 @@ unsafe fn present(hwnd: HWND, state: &mut MenuState) {
             return;
         };
         if !bits.is_null() {
-            std::ptr::copy_nonoverlapping(
-                state.pixels.as_ptr(),
-                bits as *mut u32,
-                state.pixels.len(),
-            );
+            std::ptr::copy_nonoverlapping(hit_pixels.as_ptr(), bits as *mut u32, len);
         }
         let old = SelectObject(mem, dib.into());
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: alpha,
+            SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(
             hwnd,
             None,
-            Some(&POINT {
-                x: state.origin_x,
-                y: state.origin_y,
-            }),
+            Some(&POINT { x, y }),
             Some(&SIZE {
-                cx: state.width,
-                cy: state.height,
+                cx: width,
+                cy: height,
             }),
             Some(mem),
             Some(&POINT { x: 0, y: 0 }),
@@ -498,7 +479,6 @@ unsafe fn present(hwnd: HWND, state: &mut MenuState) {
         let _ = DeleteObject(dib.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        state.alpha_applied = Some(alpha);
     }
 }
 
@@ -529,8 +509,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
         if let Some(top) = state.tops.get(hot).copied() {
             let inset_x = (state.spacing.hover_inset_x * state.scale).round() as i32;
             let inset_y = (state.spacing.hover_inset_y * state.scale).round() as i32;
-            let radius = crate::theme::control_corner_radius() * state.scale;
-            fill_round_rect(
+            fill_glass_pill(
                 &mut pixels,
                 width,
                 height,
@@ -538,12 +517,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
                 top + inset_y,
                 width - inset_x,
                 top + state.row_h - inset_y,
-                radius,
-                state.corners.power,
-                premultiply(crate::theme::with_strength(
-                    state.material.hover,
-                    state.material.hover_strength,
-                )),
+                state.scale,
             );
         }
     }
@@ -649,7 +623,10 @@ fn fill_rect(
     }
 }
 
-fn fill_round_rect(
+/// Smooth anti-aliased full-pill glass highlight with a delicate specular rim,
+/// modeled on Apple's Liquid Glass menu selection capsule.
+#[allow(clippy::too_many_arguments)]
+fn fill_glass_pill(
     pixels: &mut [u32],
     width: i32,
     height: i32,
@@ -657,46 +634,64 @@ fn fill_round_rect(
     top: i32,
     right: i32,
     bottom: i32,
-    radius: f32,
-    power: f32,
-    color: u32,
+    scale: f32,
 ) {
-    let left = left.max(0);
-    let top = top.max(0);
-    let right = right.min(width);
-    let bottom = bottom.min(height);
-    if right <= left || bottom <= top {
+    let l = left.max(0);
+    let t = top.max(0);
+    let r = right.min(width);
+    let b = bottom.min(height);
+    if r <= l || b <= t {
         return;
     }
-    for y in top..bottom {
-        for x in left..right {
-            if !crate::theme::in_squircle(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                left as f32,
-                top as f32,
-                right as f32,
-                bottom as f32,
-                radius,
-                power,
-            ) {
+    let lf = left as f32;
+    let tf = top as f32;
+    let rf = right as f32;
+    let bf = bottom as f32;
+    let half_x = (rf - lf) * 0.5;
+    let half_y = (bf - tf) * 0.5;
+    let cx = (lf + rf) * 0.5;
+    let cy = (tf + bf) * 0.5;
+    let radius = half_x.min(half_y);
+    let rim_w = (1.15 * scale.max(1.0)).max(1.0);
+
+    for y in t..b {
+        let py = y as f32 + 0.5;
+        let y_frac = ((py - tf) / (bf - tf).max(1.0)).clamp(0.0, 1.0);
+        for x in l..r {
+            let px = x as f32 + 0.5;
+            let qx = (px - cx).abs() - half_x + radius;
+            let qy = (py - cy).abs() - half_y + radius;
+            let d = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.001 {
                 continue;
             }
+            // Translucent luminous glass fill (slightly brighter near the top).
+            let fill_a = (0.145 - 0.035 * y_frac) * cov;
+            // Delicate 1px specular rim strongest along the upper arc.
+            let depth = (-d).max(0.0);
+            let rim = (1.0 - (depth / rim_w).clamp(0.0, 1.0)) * cov;
+            let rim_a = rim * (0.22 - 0.12 * y_frac);
+            let total_a = (fill_a + rim_a * (1.0 - fill_a)).clamp(0.0, 1.0);
+            let a = (total_a * 255.0).round() as u32;
+            if a == 0 {
+                continue;
+            }
+            // Premultiplied crisp white glass highlight.
+            let src = a | (a << 8) | (a << 16) | (a << 24);
             let dst = pixels[(y * width + x) as usize];
-            pixels[(y * width + x) as usize] = over(color, dst);
+            pixels[(y * width + x) as usize] = over(src, dst);
         }
     }
 }
 
-fn set_hover(hwnd: HWND, state: &mut MenuState, next: Option<usize>) {
+fn set_hover(state: &mut MenuState, next: Option<usize>) {
     if state.hot == next {
         return;
     }
     state.hot = next;
     state.dirty = true;
-    unsafe {
-        present(hwnd, state);
-    }
+    sync_overlay(state);
 }
 
 fn track_leave(hwnd: HWND) {
@@ -721,28 +716,14 @@ fn refresh_hover_from_cursor(hwnd: HWND, state: &mut MenuState) {
         && cursor.y >= state.origin_y
         && cursor.y < state.origin_y + state.height;
     if !inside {
-        set_hover(hwnd, state, None);
+        set_hover(state, None);
         return;
     }
     let mut client = cursor;
     unsafe {
         let _ = ScreenToClient(hwnd, &mut client);
     }
-    set_hover(hwnd, state, row_hover(state, client.y));
-}
-
-fn finish_if_faded(hwnd: HWND, state: &mut MenuState) {
-    let Some(started) = state.close_at else {
-        return;
-    };
-    let elapsed = started.elapsed();
-    let faded = current_alpha(state) == 0 && elapsed.as_millis() > 140;
-    let fullscreen = crate::taskbar::fullscreen::is_fullscreen_hidden();
-    if fullscreen || faded || elapsed.as_millis() > 400 {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-    }
+    set_hover(state, row_hover(state, client.y));
 }
 
 unsafe extern "system" fn menu_wndproc(
@@ -766,39 +747,43 @@ unsafe extern "system" fn menu_wndproc(
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
                 let (_, y) = point_of(lparam);
-                set_hover(hwnd, state, row_hover(state, y));
+                set_hover(state, row_hover(state, y));
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                set_hover(hwnd, state, None);
+                set_hover(state, None);
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (_, y) = point_of(lparam);
                 let next = row_hover(state, y);
-                set_hover(hwnd, state, next);
+                set_hover(state, next);
                 if next.is_some() {
-                    activate(state);
+                    activate(hwnd, state);
                 }
-                present(hwnd, state);
                 LRESULT(0)
             }
             WM_KEYDOWN => {
                 match wparam.0 as u16 {
-                    value if value == VK_ESCAPE.0 => begin_close(state),
-                    value if value == VK_UP.0 => move_hot(state, -1),
-                    value if value == VK_DOWN.0 => move_hot(state, 1),
-                    value if value == VK_RETURN.0 => activate(state),
+                    value if value == VK_ESCAPE.0 => begin_close(hwnd, state),
+                    value if value == VK_UP.0 => {
+                        move_hot(state, -1);
+                        sync_overlay(state);
+                    }
+                    value if value == VK_DOWN.0 => {
+                        move_hot(state, 1);
+                        sync_overlay(state);
+                    }
+                    value if value == VK_RETURN.0 => activate(hwnd, state),
                     _ => {}
                 }
-                present(hwnd, state);
                 LRESULT(0)
             }
             WM_ACTIVATE => {
                 let active = (wparam.0 & 0xffff) as u16;
                 if active == WA_INACTIVE as u16 {
                     if state.seen_active && state.opened_at.elapsed().as_millis() > 120 {
-                        begin_close(state);
+                        begin_close(hwnd, state);
                     }
                 } else {
                     state.seen_active = true;
@@ -807,8 +792,7 @@ unsafe extern "system" fn menu_wndproc(
             }
             WM_TIMER => {
                 if crate::taskbar::fullscreen::is_fullscreen_hidden() {
-                    begin_close(state);
-                    let _ = DestroyWindow(hwnd);
+                    begin_close(hwnd, state);
                     return LRESULT(0);
                 }
                 let left = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0;
@@ -817,8 +801,9 @@ unsafe extern "system" fn menu_wndproc(
                     if !left && !right {
                         state.armed = true;
                     }
-                } else if outside_pressed(state) || bridge::is_closing() && state.seen_active {
-                    begin_close(state);
+                } else if outside_pressed(state) || (bridge::is_closing() && state.seen_active) {
+                    begin_close(hwnd, state);
+                    return LRESULT(0);
                 }
                 let _ = SetWindowPos(
                     hwnd,
@@ -830,8 +815,6 @@ unsafe extern "system" fn menu_wndproc(
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
                 refresh_hover_from_cursor(hwnd, state);
-                present(hwnd, state);
-                finish_if_faded(hwnd, state);
                 LRESULT(0)
             }
             WM_DESTROY => {
