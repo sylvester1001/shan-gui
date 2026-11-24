@@ -46,6 +46,8 @@ pub struct CaptureUpdate {
     pub available: bool,
 }
 
+const DEFAULT_MENU_STRIP_HEIGHT: u32 = 1080;
+
 pub struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -68,6 +70,13 @@ pub struct DesktopCapture {
     plate_tex: Option<ID3D11Texture2D>,
     plate_srv: Option<ID3D11ShaderResourceView>,
     plate_size: (u32, u32),
+    /// Cached bottom desktop strip so opening a menu on a completely static desktop
+    /// renders immediately without allocating a full-monitor copy on 4K displays.
+    strip_cache_tex: Option<ID3D11Texture2D>,
+    strip_cache_origin_y: u32,
+    strip_cache_size: (u32, u32),
+    strip_cache_format: DXGI_FORMAT,
+    strip_min_height: u32,
 }
 
 impl DesktopCapture {
@@ -153,6 +162,11 @@ impl DesktopCapture {
             plate_tex: None,
             plate_srv: None,
             plate_size: (0, 0),
+            strip_cache_tex: None,
+            strip_cache_origin_y: 0,
+            strip_cache_size: (0, 0),
+            strip_cache_format: tex_format,
+            strip_min_height: DEFAULT_MENU_STRIP_HEIGHT,
         })
     }
 
@@ -160,12 +174,27 @@ impl DesktopCapture {
         self.idle_wait_ms = wait_ms.max(1);
     }
 
-    /// Screen rect to copy out of the same full-display frame. `None` stops the extra copy.
+    /// Screen rect to copy out of the same display frame. `None` stops the extra copy.
+    /// Immediately populates `plate_tex` from the cached bottom strip so opening a
+    /// menu on a completely static desktop never stalls waiting for a new WGC frame.
     pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
-        if region.is_none() {
-            self.plate_size = (0, 0);
-        }
         self.plate_region = region;
+        let Some(region) = region else {
+            self.plate_size = (0, 0);
+            self.plate_tex = None;
+            self.plate_srv = None;
+            return;
+        };
+        let mon_h = self.mon_rect.height().max(1) as u32;
+        let needed_from_bottom = (self.mon_rect.bottom - region.top).max(0) as u32;
+        if needed_from_bottom > self.strip_min_height {
+            self.strip_min_height = needed_from_bottom.min(mon_h);
+        }
+        if let Some(src) = self.strip_cache_tex.clone() {
+            let (w, h) = self.strip_cache_size;
+            let origin_y = self.strip_cache_origin_y;
+            self.copy_plate_with_origin(&src, w, h, origin_y);
+        }
     }
 
     pub fn plate_sources(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView)> {
@@ -397,6 +426,7 @@ impl DesktopCapture {
             );
         }
         self.has_frame = true;
+        self.cache_monitor_frame(latest.texture(), desc.Width, desc.Height);
         self.copy_plate(latest.texture(), desc.Width, desc.Height);
         if let Some(stamp) = latest.system_relative_ticks() {
             super::latency::observe_frame(stamp);
@@ -558,6 +588,7 @@ impl DesktopCapture {
         }
 
         if let Some((tex, width, height)) = plate_copy {
+            self.cache_monitor_frame(&tex, width, height);
             self.copy_plate(&tex, width, height);
         }
 
@@ -569,7 +600,13 @@ impl DesktopCapture {
     }
 }
 
-fn copy_plate_from(capture: &mut DesktopCapture, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
+fn copy_plate_from(
+    capture: &mut DesktopCapture,
+    src: &ID3D11Texture2D,
+    tex_w: u32,
+    tex_h: u32,
+    src_origin_y: u32,
+) {
     let Some(region) = capture.plate_region else {
         return;
     };
@@ -591,34 +628,108 @@ fn copy_plate_from(capture: &mut DesktopCapture, src: &ID3D11Texture2D, tex_w: u
     let Some(dest) = capture.plate_tex.as_ref() else {
         return;
     };
-    let src_x = (region.left - capture.mon_rect.left).max(0) as u32;
-    let src_y = (region.top - capture.mon_rect.top).max(0) as u32;
-    if src_x >= tex_w || src_y >= tex_h {
+    let rel_x = (region.left - capture.mon_rect.left).max(0) as u32;
+    let rel_y = (region.top - capture.mon_rect.top).max(0) as u32;
+    let (dst_y, src_y) = if rel_y >= src_origin_y {
+        (0u32, rel_y - src_origin_y)
+    } else {
+        let clip_top = src_origin_y - rel_y;
+        if clip_top >= height {
+            return;
+        }
+        (clip_top, 0u32)
+    };
+    if rel_x >= tex_w || src_y >= tex_h {
         return;
     }
-    let copy_w = width.min(tex_w - src_x);
-    let copy_h = height.min(tex_h - src_y);
+    let copy_w = width.min(tex_w - rel_x);
+    let copy_h = height.saturating_sub(dst_y).min(tex_h - src_y);
     if copy_w == 0 || copy_h == 0 {
         return;
     }
     let src_box = D3D11_BOX {
-        left: src_x,
+        left: rel_x,
         top: src_y,
         front: 0,
-        right: src_x + copy_w,
+        right: rel_x + copy_w,
         bottom: src_y + copy_h,
         back: 1,
     };
     unsafe {
         capture
             .context
-            .CopySubresourceRegion(dest, 0, 0, 0, 0, src, 0, Some(&src_box));
+            .CopySubresourceRegion(dest, 0, 0, dst_y, 0, src, 0, Some(&src_box));
     }
 }
 
+fn bottom_strip_bounds(tex_h: u32, min_height: u32) -> (u32, u32) {
+    let strip_h = min_height.max(1).min(tex_h);
+    let origin_y = tex_h.saturating_sub(strip_h);
+    (origin_y, strip_h)
+}
+
 impl DesktopCapture {
+    fn cache_monitor_frame(&mut self, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
+        if tex_w == 0 || tex_h == 0 {
+            return;
+        }
+        let (origin_y, strip_h) = bottom_strip_bounds(tex_h, self.strip_min_height);
+        let needs_alloc = self.strip_cache_tex.is_none()
+            || self.strip_cache_size != (tex_w, strip_h)
+            || self.strip_cache_format != self.tex_format;
+        if needs_alloc {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: tex_w,
+                Height: strip_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: self.tex_format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.is_err() {
+                return;
+            }
+            self.strip_cache_tex = tex;
+            self.strip_cache_size = (tex_w, strip_h);
+            self.strip_cache_format = self.tex_format;
+        }
+        self.strip_cache_origin_y = origin_y;
+        if let Some(dst) = self.strip_cache_tex.as_ref() {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: origin_y,
+                front: 0,
+                right: tex_w,
+                bottom: origin_y + strip_h,
+                back: 1,
+            };
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, Some(&src_box));
+            }
+        }
+    }
+
     fn copy_plate(&mut self, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
-        copy_plate_from(self, src, tex_w, tex_h);
+        copy_plate_from(self, src, tex_w, tex_h, 0);
+    }
+
+    fn copy_plate_with_origin(
+        &mut self,
+        src: &ID3D11Texture2D,
+        tex_w: u32,
+        tex_h: u32,
+        origin_y: u32,
+    ) {
+        copy_plate_from(self, src, tex_w, tex_h, origin_y);
     }
 }
 
@@ -690,4 +801,17 @@ fn create_backdrop_texture(
     }
     let srv = srv.context("backdrop_sharp SRV is null")?;
     Ok((tex, srv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bottom_strip_bounds_halves_4k_cache_and_clamps_1080p() {
+        assert_eq!(bottom_strip_bounds(2160, DEFAULT_MENU_STRIP_HEIGHT), (1080, 1080));
+        assert_eq!(bottom_strip_bounds(1080, DEFAULT_MENU_STRIP_HEIGHT), (0, 1080));
+        assert_eq!(bottom_strip_bounds(768, DEFAULT_MENU_STRIP_HEIGHT), (0, 768));
+        assert_eq!(bottom_strip_bounds(2160, 1600), (560, 1600));
+    }
 }

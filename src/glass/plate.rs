@@ -26,10 +26,7 @@ use windows::{
                 ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
                 ID3D11VertexShader,
             },
-            DirectComposition::{
-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
-                IDCompositionVisual,
-            },
+            DirectComposition::{IDCompositionTarget, IDCompositionVisual},
             Dwm::{
                 DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
@@ -38,20 +35,21 @@ use windows::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-                IDXGIFactory2, IDXGISwapChain1,
+                CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT,
+                DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain1,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, HWND_TOPMOST, IsWindow, RegisterClassW,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WNDCLASSW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+            CreateWindowExW, DefWindowProcW, GW_HWNDPREV, GetWindow, HWND_TOPMOST, IsWindow,
+            IsWindowVisible, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP, WS_VISIBLE,
         },
     },
-    core::{Interface, PCSTR, s, w},
+    core::{PCSTR, s, w},
 };
 
 use crate::{
@@ -63,6 +61,7 @@ use crate::{
         d3d::{D3DGlassRenderer, GlassParamsCb},
     },
     layout::PhysRect,
+    taskbar::menu::diag,
 };
 
 const OVERLAY_HLSL: &str = r#"
@@ -219,49 +218,208 @@ unsafe extern "system" fn plate_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Explicit lifecycle for the menu glass plate.
+///
+/// Invariants preserved across every state:
+/// 1. `plate_hwnd` stays `WS_VISIBLE` and is never shrunk to `1x1` on conceal
+///    (shrinking an idle DirectComposition HWND to `1x1` can cause DWM to stop
+///    compositing later presents, and `SW_HIDE` breaks WGC exclusion).
+/// 2. `PlateSurface` shares `renderer._comp_device` with `glass_hwnd`.
+/// 3. Swap-chain rebuild always detaches `visual.SetContent(None)` + `Commit()`
+///    before releasing the previous swap chain.
+/// 4. Presents use `DXGI_PRESENT_DO_NOT_WAIT`; a busy clear transitions to
+///    `PendingClear` and retries on the next 8ms tick instead of blocking.
+#[derive(Clone, Copy, Debug)]
+enum PlatePhase {
+    Concealed,
+    Active {
+        request: PlateRequest,
+        last_drawn_opacity: f32,
+    },
+    Closing {
+        request: PlateRequest,
+        last_drawn_opacity: f32,
+    },
+    PendingClear,
+}
+
+impl PlatePhase {
+    fn request(self) -> Option<PlateRequest> {
+        match self {
+            Self::Active { request, .. } | Self::Closing { request, .. } => Some(request),
+            Self::Concealed | Self::PendingClear => None,
+        }
+    }
+
+    fn last_drawn_opacity(self) -> Option<f32> {
+        match self {
+            Self::Active {
+                last_drawn_opacity, ..
+            }
+            | Self::Closing {
+                last_drawn_opacity, ..
+            } => Some(last_drawn_opacity),
+            Self::Concealed | Self::PendingClear => None,
+        }
+    }
+
+    fn is_closing(self) -> bool {
+        matches!(self, Self::Closing { .. })
+    }
+
+    fn is_pending_clear(self) -> bool {
+        matches!(self, Self::PendingClear)
+    }
+
+    fn set_last_drawn_opacity(&mut self, opacity: f32) {
+        match self {
+            Self::Active {
+                last_drawn_opacity, ..
+            }
+            | Self::Closing {
+                last_drawn_opacity, ..
+            } => *last_drawn_opacity = opacity,
+            Self::Concealed | Self::PendingClear => {}
+        }
+    }
+}
+
+/// Pure, D3D-free state machine controlling open/close/fade/clear transitions.
+struct PlateLogic {
+    phase: PlatePhase,
+    seen_generation: u64,
+    seen_overlay_rev: u64,
+    overlay_dirty: bool,
+    clock: FadeClock,
+}
+
+impl PlateLogic {
+    fn new() -> Self {
+        Self {
+            phase: PlatePhase::Concealed,
+            seen_generation: 0,
+            seen_overlay_rev: 0,
+            overlay_dirty: false,
+            clock: FadeClock::idle(),
+        }
+    }
+
+    fn is_fading(&self) -> bool {
+        self.clock.running() || self.phase.is_pending_clear()
+    }
+
+    fn visible(&self) -> bool {
+        self.phase.request().is_some() && (self.clock.value() > 0.01 || self.clock.target() > 0.0)
+    }
+
+    fn needs_redraw(&self) -> bool {
+        if self.phase.is_pending_clear() {
+            return true;
+        }
+        let Some(last) = self.phase.last_drawn_opacity() else {
+            return false;
+        };
+        self.visible() && (self.overlay_dirty || (self.clock.value() - last).abs() > 0.001)
+    }
+
+    fn start_open(&mut self, request: PlateRequest) {
+        self.phase = PlatePhase::Active {
+            request,
+            last_drawn_opacity: -1.0,
+        };
+        self.overlay_dirty = true;
+        self.clock.retarget(1.0, DEFAULT_FADE);
+    }
+
+    fn start_close(&mut self) {
+        if let PlatePhase::Active {
+            request,
+            last_drawn_opacity,
+        } = self.phase
+        {
+            self.phase = PlatePhase::Closing {
+                request,
+                last_drawn_opacity,
+            };
+            self.clock.retarget(0.0, DEFAULT_FADE);
+        }
+    }
+
+    fn fail_open(&mut self) {
+        self.phase = PlatePhase::Concealed;
+        self.overlay_dirty = false;
+        self.clock.retarget(0.0, std::time::Duration::ZERO);
+    }
+
+    fn should_conceal(&self) -> bool {
+        self.phase.is_closing() && self.clock.target() <= 0.0 && !self.clock.running()
+    }
+
+    fn finish_conceal(&mut self, clear_busy: bool) {
+        self.clock.retarget(0.0, std::time::Duration::ZERO);
+        self.overlay_dirty = false;
+        self.phase = if clear_busy {
+            PlatePhase::PendingClear
+        } else {
+            PlatePhase::Concealed
+        };
+    }
+
+    fn finish_pending_clear(&mut self, clear_busy: bool) {
+        if self.phase.is_pending_clear() && !clear_busy {
+            self.phase = PlatePhase::Concealed;
+        }
+    }
+
+    fn mark_presented(&mut self, opacity: f32) {
+        self.phase.set_last_drawn_opacity(opacity);
+        self.overlay_dirty = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentOutcome {
+    Presented,
+    Busy,
+}
+
 pub struct GlassPlate {
+    logic: PlateLogic,
     hwnd: Option<HWND>,
     swap_chain: Option<IDXGISwapChain1>,
     rtv: Option<ID3D11RenderTargetView>,
     cb: Option<ID3D11Buffer>,
-    _comp_device: Option<IDCompositionDevice>,
     _comp_target: Option<IDCompositionTarget>,
     _comp_visual: Option<IDCompositionVisual>,
     size: (u32, u32),
-    request: Option<PlateRequest>,
-    seen_generation: u64,
-    seen_overlay_rev: u64,
-    overlay_dirty: bool,
     overlay_pipeline: Option<OverlayPipeline>,
     overlay_tex: Option<ID3D11Texture2D>,
     overlay_srv: Option<ID3D11ShaderResourceView>,
     overlay_size: (u32, u32),
-    closing: bool,
-    clock: FadeClock,
+    logged_present_gen: u64,
+    logged_no_src_gen: u64,
+    presents_in_gen: u32,
     blur: Option<DualKawaseBlur>,
 }
 
 impl GlassPlate {
     pub fn new() -> Self {
         Self {
+            logic: PlateLogic::new(),
             hwnd: None,
             swap_chain: None,
             rtv: None,
             cb: None,
-            _comp_device: None,
             _comp_target: None,
             _comp_visual: None,
             size: (0, 0),
-            request: None,
-            seen_generation: 0,
-            seen_overlay_rev: 0,
-            overlay_dirty: false,
             overlay_pipeline: None,
             overlay_tex: None,
             overlay_srv: None,
             overlay_size: (0, 0),
-            closing: false,
-            clock: FadeClock::idle(),
+            logged_present_gen: 0,
+            logged_no_src_gen: 0,
+            presents_in_gen: 0,
             blur: None,
         }
     }
@@ -292,28 +450,32 @@ impl GlassPlate {
     }
 
     pub fn is_fading(&self) -> bool {
-        self.clock.running()
+        self.logic.is_fading()
     }
 
     pub fn visible(&self) -> bool {
-        self.request.is_some() && (self.clock.value() > 0.01 || self.clock.target() > 0.0)
+        self.logic.visible()
     }
 
     pub fn needs_redraw(&self) -> bool {
-        self.visible() && self.overlay_dirty
+        self.logic.needs_redraw()
     }
 
     /// Apply a new open/close from the menu thread and keep the fade clock moving.
     pub fn begin_frame(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
         let snap = bridge::snapshot();
-        if snap.generation != self.seen_generation {
-            self.seen_generation = snap.generation;
-            self.closing = false;
-            if let Some(request) = snap.show {
+        if snap.generation != self.logic.seen_generation {
+            self.logic.seen_generation = snap.generation;
+            if snap.closing {
+                self.logic.start_close();
+            } else if let Some(request) = snap.show {
                 let was_new = self.hwnd.is_none();
                 if let Err(err) = self.ensure(renderer, request.plate, request.content_hwnd) {
+                    diag::trace("plate", || {
+                        format!("gen={} ensure failed: {err:#}", snap.generation)
+                    });
                     log::warn!("glass menu plate failed: {err:#}");
-                    self.request = None;
+                    self.logic.fail_open();
                     capture.set_plate_region(None);
                 } else {
                     if was_new {
@@ -323,65 +485,80 @@ impl GlassPlate {
                         capture.refresh_popup_exclusion();
                     }
                     capture.set_plate_region(Some(request.plate));
-                    self.request = Some(request);
-                    self.overlay_dirty = true;
-                    self.clock.retarget(1.0, DEFAULT_FADE);
+                    self.logic.start_open(request);
+                    self.presents_in_gen = 0;
+                    diag::trace("plate", || {
+                        format!(
+                            "open gen={} plate=({},{},{},{}) has_src={}",
+                            snap.generation,
+                            request.plate.left,
+                            request.plate.top,
+                            request.plate.right,
+                            request.plate.bottom,
+                            capture.plate_sources().is_some()
+                        )
+                    });
                 }
             }
-        } else if snap.closing && !self.closing && self.request.is_some() {
-            self.closing = true;
-            self.clock.retarget(0.0, DEFAULT_FADE);
+        } else if snap.closing {
+            self.logic.start_close();
         }
 
-        if snap.overlay_revision != self.seen_overlay_rev {
+        if snap.overlay_revision != self.logic.seen_overlay_rev
+            || (self.logic.phase.request().is_some() && self.overlay_tex.is_none())
+        {
             if let Some(bmp) = bridge::overlay() {
-                self.seen_overlay_rev = bmp.revision;
+                self.logic.seen_overlay_rev = bmp.revision;
                 if let Err(err) = self.upload_overlay(renderer, &bmp) {
+                    diag::trace("plate", || format!("overlay upload failed: {err:#}"));
                     log::warn!("menu overlay upload failed: {err:#}");
                 } else {
-                    self.overlay_dirty = true;
+                    self.logic.overlay_dirty = true;
                 }
             }
         }
 
-        bridge::set_opacity(self.clock.value());
-        if self.clock.target() <= 0.0 && !self.clock.running() && self.closing {
+        bridge::set_opacity(self.logic.clock.value());
+        if self.logic.should_conceal() {
             self.conceal(renderer, capture);
+        } else if self.logic.phase.is_pending_clear() {
+            let busy = self.clear_nonblocking(renderer) == PresentOutcome::Busy;
+            self.logic.finish_pending_clear(busy);
         }
     }
 
-    /// Drop the plate immediately without `SW_HIDE`, so DWM keeps its visual tree
-    /// bound to the WGC exclusion list across menu open/close cycles.
+    /// Clear the plate to fully transparent without `SW_HIDE` or `1x1` shrink so
+    /// DWM keeps both WGC exclusion and DirectComposition active across idle periods.
     pub fn conceal(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
-        if self.request.is_none() && self.hwnd.is_none() {
+        if self.logic.phase.request().is_none() && self.hwnd.is_none() {
             return;
         }
-        self.clock.retarget(0.0, std::time::Duration::ZERO);
-        self.request = None;
-        self.closing = false;
-        self.overlay_dirty = false;
         bridge::set_opacity(0.0);
         capture.set_plate_region(None);
-        if let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) {
-            unsafe {
-                renderer
-                    .context
-                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
-                let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+        let busy = self.clear_nonblocking(renderer) == PresentOutcome::Busy;
+        self.logic.finish_conceal(busy);
+        diag::trace("plate", || {
+            format!(
+                "concealed gen={} presents={} pending_clear={busy}",
+                self.logic.seen_generation, self.presents_in_gen
+            )
+        });
+    }
+
+    fn clear_nonblocking(&self, renderer: &D3DGlassRenderer) -> PresentOutcome {
+        let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) else {
+            return PresentOutcome::Presented;
+        };
+        unsafe {
+            renderer
+                .context
+                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
+            let hr = swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+                return PresentOutcome::Busy;
             }
-        }
-        if let Some(hwnd) = self.hwnd {
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    1,
-                    1,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-            }
+            let _ = renderer._comp_device.Commit();
+            PresentOutcome::Presented
         }
     }
 
@@ -394,16 +571,25 @@ impl GlassPlate {
         if !self.visible() {
             return;
         }
-        let Some(request) = self.request else {
+        let Some(request) = self.logic.phase.request() else {
             return;
         };
         let (sharp_tex, sharp_srv) = {
             let Some((tex, srv)) = capture.plate_sources() else {
+                if self.logged_no_src_gen != self.logic.seen_generation {
+                    self.logged_no_src_gen = self.logic.seen_generation;
+                    diag::trace("plate", || {
+                        format!(
+                            "gen={} draw skipped: plate_sources=None",
+                            self.logic.seen_generation
+                        )
+                    });
+                }
                 return;
             };
             (tex.clone(), srv.clone())
         };
-        let opacity = self.clock.value();
+        let opacity = self.logic.clock.value();
         if opacity <= 0.001 {
             return;
         }
@@ -466,10 +652,32 @@ impl GlassPlate {
             (request.content.top - request.plate.top) as f32,
         ];
         self.place_under_menu();
-        if let Err(err) = self.present(renderer, &sharp_srv, &blur_srv, &params, overlay_offset) {
-            log::warn!("menu plate present failed: {err:?}");
-        } else {
-            self.overlay_dirty = false;
+        match self.present(renderer, &sharp_srv, &blur_srv, &params, overlay_offset) {
+            Err(err) => {
+                diag::trace("plate", || {
+                    format!("gen={} present failed: {err:?}", self.logic.seen_generation)
+                });
+                log::warn!("menu plate present failed: {err:?}");
+            }
+            Ok(PresentOutcome::Busy) => {
+                // Swap chain busy (`DXGI_ERROR_WAS_STILL_DRAWING`); retry on next tick.
+            }
+            Ok(PresentOutcome::Presented) => {
+                self.presents_in_gen = self.presents_in_gen.saturating_add(1);
+                if self.logged_present_gen != self.logic.seen_generation {
+                    self.logged_present_gen = self.logic.seen_generation;
+                    diag::trace("plate", || {
+                        format!(
+                            "presented gen={} opacity={opacity:.2} size={}x{} overlay={}",
+                            self.logic.seen_generation,
+                            plate_w,
+                            plate_h,
+                            self.overlay_srv.is_some()
+                        )
+                    });
+                }
+                self.logic.mark_presented(opacity);
+            }
         }
     }
 }
@@ -479,7 +687,9 @@ fn insert_after(content: isize) -> HWND {
         return HWND_TOPMOST;
     }
     let hwnd = HWND(content as *mut core::ffi::c_void);
-    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+    if unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+        && crate::win32::has_topmost_style(hwnd)
+    {
         hwnd
     } else {
         HWND_TOPMOST
@@ -565,13 +775,33 @@ impl GlassPlate {
         let Some(plate) = self.hwnd else {
             return;
         };
-        let Some(request) = self.request else {
+        let Some(request) = self.logic.phase.request() else {
             return;
         };
         unsafe {
+            let need_topmost = !crate::win32::has_topmost_style(plate);
+            if need_topmost {
+                let _ = SetWindowPos(
+                    plate,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let target = insert_after(request.content_hwnd);
+            // Skip redundant cross-thread Z-order calls when the plate already sits
+            // immediately beneath `content_hwnd`.
+            if !need_topmost && target != HWND_TOPMOST {
+                if GetWindow(plate, GW_HWNDPREV).ok() == Some(target) {
+                    return;
+                }
+            }
             let _ = SetWindowPos(
                 plate,
-                Some(insert_after(request.content_hwnd)),
+                Some(target),
                 0,
                 0,
                 0,
@@ -595,21 +825,49 @@ impl GlassPlate {
             self.hwnd = Some(hwnd);
         }
         let hwnd = self.hwnd.context("plate hwnd missing")?;
-        if self.size != (width, height) || self.swap_chain.is_none() {
-            self.rebuild_swapchain(renderer, hwnd, width, height)?;
-            self.size = (width, height);
-            self.blur = None;
-        }
+        // Position the HWND before committing DirectComposition so DWM binds the
+        // visual tree to the requested menu rect.
         unsafe {
-            let _ = SetWindowPos(
+            if !crate::win32::has_topmost_style(hwnd) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let mut flags = SWP_NOACTIVATE;
+            if !IsWindowVisible(hwnd).as_bool() {
+                flags |= SWP_SHOWWINDOW;
+            }
+            if let Err(err) = SetWindowPos(
                 hwnd,
                 Some(insert_after(content)),
                 plate.left,
                 plate.top,
                 width as i32,
                 height as i32,
-                SWP_NOACTIVATE,
-            );
+                flags,
+            ) {
+                diag::trace("plate", || format!("SetWindowPos failed: {err:?}"));
+            }
+        }
+        // Reuse the swap chain when dimensions match; rebuild only on size change
+        // or initial creation, and always commit the shared DirectComposition device.
+        let size_changed = self.size != (width, height);
+        if size_changed || self.swap_chain.is_none() || self._comp_target.is_none() {
+            self.rebuild_swapchain(renderer, hwnd, width, height)?;
+            self.size = (width, height);
+            if size_changed {
+                self.blur = None;
+            }
+        } else {
+            unsafe {
+                let _ = renderer._comp_device.Commit();
+            }
         }
         Ok(())
     }
@@ -622,10 +880,19 @@ impl GlassPlate {
         height: u32,
     ) -> Result<()> {
         let device = &renderer.device;
+        let comp = &renderer._comp_device;
         unsafe {
+            // Detach and release any previous composition swap chain before allocating a
+            // replacement so DComp/DXGI never retain a torn-down visual binding.
+            if let Some(visual) = self._comp_visual.as_ref() {
+                let _ = visual.SetContent(None);
+                let _ = comp.Commit();
+            }
+            self.rtv = None;
+            self.swap_chain = None;
+
             let factory: IDXGIFactory2 =
                 CreateDXGIFactory1().context("CreateDXGIFactory1 for menu plate")?;
-            let dxgi: IDXGIDevice = device.cast().context("IDXGIDevice")?;
             let desc = windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -657,14 +924,10 @@ impl GlassPlate {
                 let _ = swap_chain.Present(0, DXGI_PRESENT(0));
             }
 
-            // Create the DirectComposition target once and reuse it forever so DWM
-            // never detaches the window visual tree from WGC exclusion.
-            if self._comp_device.is_none()
-                || self._comp_target.is_none()
-                || self._comp_visual.is_none()
-            {
-                let comp: IDCompositionDevice =
-                    DCompositionCreateDevice(&dxgi).context("plate DComp")?;
+            // Share `renderer._comp_device` with `glass_hwnd` (which stays alive and
+            // composited continuously) and reuse the target/visual so DWM keeps WGC
+            // exclusion bound to this HWND.
+            if self._comp_target.is_none() || self._comp_visual.is_none() {
                 let target = comp
                     .CreateTargetForHwnd(hwnd, true)
                     .context("plate DComp target")?;
@@ -672,12 +935,9 @@ impl GlassPlate {
                 visual.SetContent(&swap_chain).context("plate SetContent")?;
                 target.SetRoot(&visual).context("plate SetRoot")?;
                 comp.Commit().context("plate Commit")?;
-                self._comp_device = Some(comp);
                 self._comp_target = Some(target);
                 self._comp_visual = Some(visual);
-            } else if let (Some(comp), Some(visual)) =
-                (self._comp_device.as_ref(), self._comp_visual.as_ref())
-            {
+            } else if let Some(visual) = self._comp_visual.as_ref() {
                 visual.SetContent(&swap_chain).context("plate SetContent")?;
                 comp.Commit().context("plate Commit")?;
             }
@@ -704,21 +964,21 @@ impl GlassPlate {
     }
 
     fn present(
-        &self,
+        &mut self,
         renderer: &D3DGlassRenderer,
         sharp: &ID3D11ShaderResourceView,
         blur: &ID3D11ShaderResourceView,
         params: &GlassParamsCb,
         overlay_offset: [f32; 2],
-    ) -> Result<()> {
-        let Some(swap_chain) = self.swap_chain.as_ref() else {
-            return Ok(());
+    ) -> Result<PresentOutcome> {
+        let Some(swap_chain) = self.swap_chain.clone() else {
+            return Ok(PresentOutcome::Busy);
         };
         let Some(rtv) = self.rtv.as_ref() else {
-            return Ok(());
+            return Ok(PresentOutcome::Busy);
         };
         let Some(cb) = self.cb.as_ref() else {
-            return Ok(());
+            return Ok(PresentOutcome::Busy);
         };
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -808,12 +1068,13 @@ impl GlassPlate {
                 renderer.context.PSSetShaderResources(0, Some(&[None]));
             }
 
-            swap_chain
-                .Present(0, DXGI_PRESENT(0))
-                .ok()
-                .context("plate Present")?;
+            let hr = swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(PresentOutcome::Busy);
+            }
+            hr.ok().context("plate Present")?;
+            Ok(PresentOutcome::Presented)
         }
-        Ok(())
     }
 }
 
@@ -897,5 +1158,62 @@ fn create_plate_window(rect: PhysRect) -> Result<HWND> {
             std::mem::size_of_val(&no_round) as u32,
         );
         Ok(hwnd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_request() -> PlateRequest {
+        let rect = PhysRect {
+            left: 100,
+            top: 200,
+            right: 400,
+            bottom: 500,
+        };
+        PlateRequest {
+            plate: rect,
+            content: rect,
+            corner_px: 24.0,
+            corner_power: 2.8,
+            scale: 1.5,
+            material: crate::theme::light(crate::config::InactiveCardStyle::SoftCharcoal),
+            content_hwnd: 0,
+        }
+    }
+
+    #[test]
+    fn plate_logic_transitions_cover_open_close_busy_clear_and_reopen() {
+        let mut logic = PlateLogic::new();
+        assert!(!logic.visible());
+        assert!(!logic.needs_redraw());
+
+        // Open enters Active and requests redraw.
+        logic.start_open(dummy_request());
+        assert!(logic.visible());
+        assert!(logic.needs_redraw());
+        assert!(logic.phase.request().is_some());
+
+        // Close transitions Active -> Closing.
+        logic.start_close();
+        assert!(logic.phase.is_closing());
+
+        // Busy clear keeps PendingClear so the next tick retries without blocking.
+        logic.finish_conceal(true);
+        assert!(logic.phase.is_pending_clear());
+        assert!(logic.is_fading());
+        assert!(logic.needs_redraw());
+
+        // Once clear succeeds, returns cleanly to Concealed.
+        logic.finish_pending_clear(false);
+        assert!(matches!(logic.phase, PlatePhase::Concealed));
+        assert!(!logic.needs_redraw());
+
+        // Re-opening from PendingClear immediately supersedes pending clear.
+        logic.finish_conceal(true);
+        logic.start_open(dummy_request());
+        assert!(matches!(logic.phase, PlatePhase::Active { .. }));
+        assert!(logic.visible());
     }
 }

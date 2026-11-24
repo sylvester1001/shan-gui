@@ -44,6 +44,21 @@ use focus::{
 };
 use typography::resolve_typography;
 
+/// Stable identity for one slot in the unified app track, decoupling anchor
+/// lookup from raw child array indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SlotKey {
+    Pin(String),
+    Group(String),
+    Window(isize),
+}
+
+#[derive(Clone, Debug)]
+struct SlotLayout {
+    key: SlotKey,
+    bounds: Bounds<Pixels>,
+}
+
 /// What a short click on a track slot does. A drag past the threshold never runs it.
 #[derive(Clone)]
 enum SlotAction {
@@ -98,7 +113,8 @@ pub struct IslandUiView {
     fullscreen_hidden: bool,
     last_track_summary: String,
     track_order: TrackOrder,
-    slot_bounds: Arc<Mutex<Vec<Bounds<Pixels>>>>,
+    slot_bounds: Arc<Mutex<Vec<SlotLayout>>>,
+    slot_keys: Vec<SlotKey>,
     slot_presses: Vec<SlotPress>,
     drag: Option<TrackDrag>,
 }
@@ -153,6 +169,8 @@ impl IslandUiView {
                 Timer::after(Duration::from_millis(150)).await;
                 let ok = this
                     .update(cx, |view, cx| {
+                        use crate::taskbar::menu::diag;
+                        diag::ui_heartbeat(diag::UI_PHASE_POLL);
                         let now_hidden = crate::taskbar::fullscreen::sync_with_detector(
                             &view.fullscreen_detector,
                         );
@@ -160,6 +178,7 @@ impl IslandUiView {
                         view.fullscreen_hidden = now_hidden;
                         if view.fullscreen_hidden {
                             hover_tip::hide_now();
+                            diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                             return;
                         }
                         let mut cfg_changed = view.config_watcher.poll();
@@ -191,6 +210,7 @@ impl IslandUiView {
                         if theme_changed {
                             view.light_theme = light_theme;
                         }
+                        diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                         if fs_resumed
                             || cfg_changed
                             || toggle_takeover_req
@@ -239,6 +259,7 @@ impl IslandUiView {
             last_track_summary: String::new(),
             track_order: TrackOrder::new(),
             slot_bounds: Arc::new(Mutex::new(Vec::new())),
+            slot_keys: Vec::new(),
             slot_presses: Vec::new(),
             drag: None,
         }
@@ -341,15 +362,15 @@ impl IslandUiView {
     }
 
     fn slot_spans(&self) -> Vec<(f32, f32)> {
-        let Ok(bounds) = self.slot_bounds.lock() else {
+        let Ok(slots) = self.slot_bounds.lock() else {
             return Vec::new();
         };
-        bounds
+        slots
             .iter()
             .map(|slot| {
                 (
-                    f32::from(slot.origin.x),
-                    f32::from(slot.origin.x + slot.size.width),
+                    f32::from(slot.bounds.origin.x),
+                    f32::from(slot.bounds.origin.x + slot.bounds.size.width),
                 )
             })
             .collect()
@@ -359,10 +380,10 @@ impl IslandUiView {
         if ev.button != MouseButton::Left {
             return;
         }
-        let Ok(bounds) = self.slot_bounds.lock() else {
+        let Ok(slots) = self.slot_bounds.lock() else {
             return;
         };
-        let Some(index) = bounds.iter().position(|slot| slot.contains(&ev.position)) else {
+        let Some(index) = slots.iter().position(|slot| slot.bounds.contains(&ev.position)) else {
             return;
         };
         let Some(press) = self.slot_presses.get(index).cloned() else {
@@ -503,6 +524,7 @@ impl IslandUiView {
     }
 
     fn run_slot_action(&mut self, action: SlotAction, anchor: MenuAnchor, cx: &mut Context<Self>) {
+        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_INPUT);
         match action {
             SlotAction::Launch(app) => crate::taskbar::launch::launch(&app),
             SlotAction::Activate(hwnd) => {
@@ -516,6 +538,7 @@ impl IslandUiView {
                 request_group_window_picker(entries, anchor, look)
             }
         }
+        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_IDLE);
     }
 
     pub(super) fn menu_look(&self) -> crate::theme::MenuLook {
@@ -527,40 +550,81 @@ impl IslandUiView {
         )
     }
 
-    pub(super) fn menu_anchor_at(&self, at: Point<Pixels>) -> MenuAnchor {
-        let button = self
+    pub(super) fn menu_anchor_for_click(
+        &self,
+        slot_key: Option<&SlotKey>,
+        at: Point<Pixels>,
+    ) -> (MenuAnchor, String) {
+        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        let (bounds, matched, slots_len, last_span) = self
             .slot_bounds
             .lock()
             .ok()
-            .and_then(|bounds| bounds.iter().find(|slot| slot.contains(&at)).copied())
-            .map(|bounds| self.bounds_to_phys(bounds))
-            .unwrap_or_else(|| self.fallback_button());
-        MenuAnchor {
+            .map(|slots| {
+                let len = slots.len();
+                let last_span = slots.last().map(|s| {
+                    (
+                        f32::from(s.bounds.origin.x),
+                        f32::from(s.bounds.origin.x + s.bounds.size.width),
+                    )
+                });
+                let (b, m) = resolve_slot_anchor_bounds(&slots, slot_key, at, self.bar_height);
+                (b, m, len, last_span)
+            })
+            .unwrap_or_else(|| {
+                let (b, m) = resolve_slot_anchor_bounds(&[], slot_key, at, self.bar_height);
+                (b, m, 0, None)
+            });
+        let button = self.bounds_to_phys_at(bounds, origin_x, origin_y);
+        let anchor = MenuAnchor {
             button,
-            bar_top: self.bar_top_phys,
+            bar_top: origin_y,
             scale: self.scale_factor.max(1.0),
-        }
+        };
+        let summary = if crate::taskbar::menu::diag::is_enabled() {
+            let last_str = last_span
+                .map(|(l, r)| format!("{l:.1}..{r:.1}"))
+                .unwrap_or_else(|| "none".to_string());
+            format!(
+                "key={slot_key:?} matched={matched:?}/{slots_len} btn=({},{},{},{}) last_slot={last_str} origin=({origin_x},{origin_y})",
+                button.left, button.top, button.right, button.bottom
+            )
+        } else {
+            String::new()
+        };
+        (anchor, summary)
     }
 
     fn menu_anchor_for_index(&self, index: usize) -> MenuAnchor {
+        let (origin_x, origin_y) = self.live_bar_origin_phys();
         let button = self
             .slot_bounds
             .lock()
             .ok()
-            .and_then(|bounds| bounds.get(index).copied())
-            .map(|bounds| self.bounds_to_phys(bounds))
-            .unwrap_or_else(|| self.fallback_button());
+            .and_then(|slots| slots.get(index).map(|s| s.bounds))
+            .map(|bounds| self.bounds_to_phys_at(bounds, origin_x, origin_y))
+            .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
         MenuAnchor {
             button,
-            bar_top: self.bar_top_phys,
+            bar_top: origin_y,
             scale: self.scale_factor.max(1.0),
         }
     }
 
-    fn bounds_to_phys(&self, bounds: Bounds<Pixels>) -> PhysRect {
+    fn live_bar_origin_phys(&self) -> (i32, i32) {
+        crate::win32::client_origin_phys(self.ui_hwnd_raw)
+            .unwrap_or((self.bar_left_phys, self.bar_top_phys))
+    }
+
+    fn bounds_to_phys_at(
+        &self,
+        bounds: Bounds<Pixels>,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> PhysRect {
         let scale = self.scale_factor.max(1.0);
-        let left = self.bar_left_phys + (f32::from(bounds.origin.x) * scale).round() as i32;
-        let top = self.bar_top_phys + (f32::from(bounds.origin.y) * scale).round() as i32;
+        let left = origin_x + (f32::from(bounds.origin.x) * scale).round() as i32;
+        let top = origin_y + (f32::from(bounds.origin.y) * scale).round() as i32;
         PhysRect {
             left,
             top,
@@ -569,13 +633,13 @@ impl IslandUiView {
         }
     }
 
-    fn fallback_button(&self) -> PhysRect {
+    fn fallback_button(&self, origin_x: i32, origin_y: i32) -> PhysRect {
         let side = (self.bar_height * self.scale_factor.max(1.0)).round() as i32;
         PhysRect {
-            left: self.bar_left_phys,
-            top: self.bar_top_phys,
-            right: self.bar_left_phys + side.max(1),
-            bottom: self.bar_top_phys + side.max(1),
+            left: origin_x,
+            top: origin_y,
+            right: origin_x + side.max(1),
+            bottom: origin_y + side.max(1),
         }
     }
 
@@ -612,13 +676,14 @@ impl Render for IslandUiView {
 
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
         let pinned_snapshot = self.pinned.clone();
-        let mut system_els = Vec::new();
+        let mut pinned_els = Vec::new();
         for item in &pinned_snapshot {
             if matches!(item.action, PinnedAction::LaunchPin(_)) {
                 continue;
             }
-            system_els.push(self.render_pinned_button(item, false, false, cx));
+            pinned_els.push(self.render_pinned_button(item, None, false, false, cx));
         }
+        let system_els = pinned_els;
         let track_els = self.render_app_track(compact_icons, centered, idle_style, &typo, cx);
 
         let pinned_zone = div()
@@ -637,6 +702,7 @@ impl Render for IslandUiView {
 
         let task_gap = if compact_icons { px(4.0) } else { px(6.0) };
         let bounds_slot = self.slot_bounds.clone();
+        let keys_snapshot = self.slot_keys.clone();
         let task_zone = div()
             .min_w_0()
             .flex()
@@ -646,7 +712,12 @@ impl Render for IslandUiView {
             .overflow_hidden()
             .on_children_prepainted(move |bounds, _, _| {
                 if let Ok(mut slot) = bounds_slot.lock() {
-                    *slot = bounds;
+                    *slot = keys_snapshot
+                        .iter()
+                        .cloned()
+                        .zip(bounds)
+                        .map(|(key, bounds)| SlotLayout { key, bounds })
+                        .collect();
                 }
             })
             .children(track_els);
@@ -720,7 +791,14 @@ impl Render for IslandUiView {
             .gap(px(8.0))
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(|view, _, _, _| {
+                cx.listener(|view, ev: &MouseUpEvent, _, _| {
+                    crate::taskbar::menu::diag::trace("ui", || {
+                        format!(
+                            "root rclick pos=({:.1},{:.1})",
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y)
+                        )
+                    });
                     request_bar_settings_menu(
                         view.config_watcher.config_path(),
                         view.config_watcher.config().clone(),
@@ -808,6 +886,48 @@ fn pointer_inside_bar(window: &Window, pos: Point<Pixels>) -> bool {
     x >= 0.0 && y >= 0.0 && x < f32::from(size.width) && y < f32::from(size.height)
 }
 
+fn resolve_slot_anchor_bounds(
+    slots: &[SlotLayout],
+    slot_key: Option<&SlotKey>,
+    at: Point<Pixels>,
+    fallback_side: f32,
+) -> (Bounds<Pixels>, Option<usize>) {
+    if let Some(key) = slot_key {
+        if let Some((idx, slot)) = slots
+            .iter()
+            .enumerate()
+            .find(|(_, slot)| &slot.key == key && slot.bounds.contains(&at))
+        {
+            return (slot.bounds, Some(idx));
+        }
+    }
+    if let Some((idx, slot)) = slots
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| slot.bounds.contains(&at))
+    {
+        return (slot.bounds, Some(idx));
+    }
+    if let Some(key) = slot_key {
+        if let Some((idx, slot)) = slots.iter().enumerate().find(|(_, slot)| &slot.key == key) {
+            return (slot.bounds, Some(idx));
+        }
+    }
+    let side = fallback_side.max(1.0);
+    let left = (f32::from(at.x) - side * 0.5).max(0.0);
+    let fallback = Bounds {
+        origin: Point {
+            x: px(left),
+            y: px(0.0),
+        },
+        size: gpui::Size {
+            width: px(side),
+            height: px(side),
+        },
+    };
+    (fallback, None)
+}
+
 /// Esc must work while the bar is `WS_EX_NOACTIVATE` and does not hold focus.
 fn escape_down() -> bool {
     #[cfg(target_os = "windows")]
@@ -818,5 +938,75 @@ fn escape_down() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(key: SlotKey, left: f32, width: f32) -> SlotLayout {
+        SlotLayout {
+            key,
+            bounds: Bounds {
+                origin: Point {
+                    x: px(left),
+                    y: px(5.0),
+                },
+                size: gpui::Size {
+                    width: px(width),
+                    height: px(50.0),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn resolve_slot_anchor_prefers_matching_key_then_pointer_then_fallback() {
+        let slots = [
+            slot(SlotKey::Window(10), 100.0, 200.0),
+            slot(SlotKey::Window(20), 306.0, 200.0),
+            slot(SlotKey::Window(30), 512.0, 200.0),
+        ];
+
+        // Exact click inside the last slot by stable window key.
+        let (b, idx) = resolve_slot_anchor_bounds(
+            &slots,
+            Some(&SlotKey::Window(30)),
+            Point {
+                x: px(610.0),
+                y: px(30.0),
+            },
+            60.0,
+        );
+        assert_eq!(idx, Some(2));
+        assert_eq!(f32::from(b.origin.x), 512.0);
+
+        // Pointer slipped 1px outside top border still resolves by SlotKey even if order changed.
+        let (b, idx) = resolve_slot_anchor_bounds(
+            &slots,
+            Some(&SlotKey::Window(30)),
+            Point {
+                x: px(610.0),
+                y: px(1.0),
+            },
+            60.0,
+        );
+        assert_eq!(idx, Some(2));
+        assert_eq!(f32::from(b.origin.x), 512.0);
+
+        // Unknown key and pointer outside all slots centers on pointer instead of jumping to 0.
+        let (b, idx) = resolve_slot_anchor_bounds(
+            &slots,
+            Some(&SlotKey::Window(999)),
+            Point {
+                x: px(800.0),
+                y: px(30.0),
+            },
+            60.0,
+        );
+        assert_eq!(idx, None);
+        assert_eq!(f32::from(b.origin.x), 770.0);
+        assert_eq!(f32::from(b.size.width), 60.0);
     }
 }

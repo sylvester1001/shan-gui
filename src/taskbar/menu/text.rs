@@ -3,6 +3,8 @@
 //! Uses `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` with GPUI's gamma=1.8 contrast
 //! correction so menu text matches the taskbar's fullness and 2D anti-aliasing.
 
+use std::cell::RefCell;
+
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
@@ -32,14 +34,15 @@ pub(super) struct LabelPaint {
 }
 
 pub(super) fn text_size(text: &str, fonts: &MenuFonts, scale: f32) -> Result<(i32, i32)> {
-    let draw = DrawContext::new()?;
-    let layout = draw.layout(text, fonts, scale, 10_000.0)?;
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    unsafe { layout.GetMetrics(&mut metrics) }.context("text metrics")?;
-    Ok((
-        metrics.width.round().max(1.0) as i32,
-        metrics.height.round().max(1.0) as i32,
-    ))
+    with_draw_context(|draw| {
+        let layout = draw.layout(text, fonts, scale, 10_000.0)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics) }.context("text metrics")?;
+        Ok((
+            metrics.width.round().max(1.0) as i32,
+            metrics.height.round().max(1.0) as i32,
+        ))
+    })
 }
 
 /// Draws labels into `pixels` (premultiplied BGRA). Existing pixels stay underneath.
@@ -55,30 +58,45 @@ pub(super) fn paint_labels(
     if labels.is_empty() || width <= 0 || height <= 0 {
         return Ok(());
     }
-    let draw = DrawContext::new()?;
-    let renderer: IDWriteTextRenderer = CoverageRenderer.into();
-    let mut ctx = PaintCtx {
-        pixels: pixels.as_mut_ptr(),
-        width,
-        height,
-        color: 0,
-        factory: draw.factory2.clone(),
-    };
-    for label in labels {
-        ctx.color = label.color;
-        let layout = draw.layout(&label.text, fonts, scale, (width as f32) - label.x)?;
-        unsafe {
-            layout
-                .Draw(
-                    Some((&raw const ctx).cast()),
-                    &renderer,
-                    label.x.round(),
-                    label.y.round(),
-                )
-                .context("draw menu text")?;
+    with_draw_context(|draw| {
+        let renderer: IDWriteTextRenderer = CoverageRenderer.into();
+        let mut ctx = PaintCtx {
+            pixels: pixels.as_mut_ptr(),
+            width,
+            height,
+            color: 0,
+            factory: draw.factory2.clone(),
+        };
+        for label in labels {
+            ctx.color = label.color;
+            let layout = draw.layout(&label.text, fonts, scale, (width as f32) - label.x)?;
+            unsafe {
+                layout
+                    .Draw(
+                        Some((&raw const ctx).cast()),
+                        &renderer,
+                        label.x.round(),
+                        label.y.round(),
+                    )
+                    .context("draw menu text")?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+}
+
+thread_local! {
+    static DRAW_CONTEXT: RefCell<Option<DrawContext>> = const { RefCell::new(None) };
+}
+
+fn with_draw_context<T>(f: impl FnOnce(&DrawContext) -> Result<T>) -> Result<T> {
+    DRAW_CONTEXT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(DrawContext::new()?);
+        }
+        f(guard.as_ref().expect("DrawContext initialized"))
+    })
 }
 
 struct DrawContext {

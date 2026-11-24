@@ -2,9 +2,16 @@
 //!
 //! Visuals (Liquid Glass + hover pill + separators + crisp DirectWrite text) are
 //! composited in a single D3D11 swap chain on the pre-registered `LiquidGlassMenuPlate`
-//! window so text can never feed back into WGC desktop capture. This window is kept
-//! purely as an invisible 1/255 hit-target and keyboard focus carrier.
+//! window so text can never feed back into WGC desktop capture. This module runs a
+//! single persistent `glass-menu-host` message thread that creates/destroys the
+//! invisible 1/255 hit-target and keyboard focus carrier synchronously on demand,
+//! eliminating per-click thread spawn races and polling waits.
 
+use std::cell::RefCell;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicIsize, Ordering},
+};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -22,32 +29,87 @@ use windows::{
             VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
         },
         UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-            GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG, PostQuitMessage, RegisterClassW,
-            SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-            SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
-            WM_ACTIVATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-            WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_POPUP,
+            ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, HWND_MESSAGE,
+            HWND_TOPMOST, IsWindow, KillTimer, MSG, PostMessageW, RegisterClassW, SW_HIDE,
+            SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+            SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+            UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP,
+            WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
+            WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::w,
 };
 
+use super::diag;
 use super::hit::{HitRow, RowKind, hover_row};
 use super::place::{MenuAnchor, gap_px, inflate, place_menu};
-use super::popup::{end_menu, try_begin_menu};
+use super::popup::{claim_menu_token, is_current_token, release_menu_token, wait_native_popup_closed};
 use super::text::{self, LabelPaint};
 use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APP_OPEN_MENU: u32 = WM_APP + 0x21;
+const WM_APP_DISMISS_MENU: u32 = WM_APP + 0x22;
+
 use crate::theme::{CornerShape, Material, MenuLook, MenuSpacing};
 use crate::ui::typography::MenuFonts;
 
 const TIMER_TICK: usize = 1;
+
+static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOST_HWND: OnceLock<isize> = OnceLock::new();
+static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
+
+struct OpenRequest {
+    token: u64,
+    rows: Vec<GlassRow>,
+    anchor: MenuAnchor,
+    look: MenuLook,
+    on_select: Box<dyn FnOnce(usize) + Send + 'static>,
+}
+
+/// Requests the currently open glass menu (if any) to close so a new menu can open cleanly.
+pub(super) fn dismiss_active_menu() {
+    if let Ok(mut pending) = PENDING_OPEN.lock() {
+        *pending = None;
+    }
+    if let Some(&raw) = HOST_HWND.get() {
+        if raw != 0 {
+            let host = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                if IsWindow(Some(host)).as_bool() {
+                    let _ = PostMessageW(Some(host), WM_APP_DISMISS_MENU, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn has_live_menu() -> bool {
+    let raw = ACTIVE_MENU_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            true
+        } else {
+            let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+            false
+        }
+    }
+}
+
+fn clear_active_hwnd(raw: isize) {
+    if raw != 0 {
+        let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct GlassRow {
@@ -93,8 +155,10 @@ struct MenuState {
     scale: f32,
     hot: Option<usize>,
     callback: Option<Box<dyn FnOnce(usize) + Send>>,
-    closing: bool,
     seen_active: bool,
+    baseline_fg: isize,
+    token: u64,
+    generation: u64,
     opened_at: Instant,
     armed: bool,
     dirty: bool,
@@ -103,6 +167,119 @@ struct MenuState {
     fonts: MenuFonts,
     corners: CornerShape,
     spacing: MenuSpacing,
+}
+
+struct ActiveMenu {
+    hwnd: HWND,
+    state: MenuState,
+}
+
+impl Drop for ActiveMenu {
+    fn drop(&mut self) {
+        clear_active_hwnd(self.hwnd.0 as isize);
+        if self.state.generation != 0 {
+            bridge::publish_close_if_gen(self.state.generation);
+        }
+        release_menu_token(self.state.token);
+    }
+}
+
+thread_local! {
+    static CURRENT_MENU: RefCell<Option<ActiveMenu>> = const { RefCell::new(None) };
+}
+
+fn ensure_host_hwnd() -> Option<HWND> {
+    let raw = *HOST_HWND.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<isize>(1);
+        let spawned = std::thread::Builder::new()
+            .name("glass-menu-host".to_string())
+            .spawn(move || run_host_thread(tx));
+        if spawned.is_err() {
+            return 0;
+        }
+        rx.recv().unwrap_or(0)
+    });
+    if raw == 0 {
+        None
+    } else {
+        Some(HWND(raw as *mut core::ffi::c_void))
+    }
+}
+
+fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
+    unsafe {
+        let Ok(h_inst) = GetModuleHandleW(None) else {
+            let _ = ready_tx.send(0);
+            return;
+        };
+        let host_class = w!("LiquidGlassMenuHost");
+        let host_wc = WNDCLASSW {
+            lpfnWndProc: Some(host_wndproc),
+            hInstance: h_inst.into(),
+            lpszClassName: host_class,
+            ..Default::default()
+        };
+        RegisterClassW(&host_wc);
+
+        let menu_class = w!("LiquidGlassMenu");
+        let menu_wc = WNDCLASSW {
+            lpfnWndProc: Some(menu_wndproc),
+            hInstance: h_inst.into(),
+            lpszClassName: menu_class,
+            ..Default::default()
+        };
+        RegisterClassW(&menu_wc);
+
+        let Ok(host) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            host_class,
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(h_inst.into()),
+            None,
+        ) else {
+            let _ = ready_tx.send(0);
+            return;
+        };
+        let _ = ready_tx.send(host.0 as isize);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe extern "system" fn host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_OPEN_MENU => {
+            let req = PENDING_OPEN
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(req) = req {
+                handle_open_request(req);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DISMISS_MENU => {
+            close_active_menu("dismiss_request");
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 pub(super) fn open_glass_menu<F>(
@@ -114,39 +291,79 @@ pub(super) fn open_glass_menu<F>(
     F: FnOnce(usize) + Send + 'static,
 {
     if !rows.iter().any(|row| !row.separator) {
+        diag::trace("glass_menu", || "skip open: no enabled/item rows");
         return;
     }
-    if !try_begin_menu() {
+    let token = claim_menu_token();
+    diag::trace("glass_menu", || {
+        format!(
+            "request token={token} rows={} bar_top={} fs_hidden={}",
+            rows.len(),
+            anchor.bar_top,
+            crate::taskbar::fullscreen::is_fullscreen_hidden()
+        )
+    });
+    let Some(host) = ensure_host_hwnd() else {
+        diag::trace("glass_menu", || format!("token={token} host thread unavailable"));
+        release_menu_token(token);
+        return;
+    };
+    if let Ok(mut pending) = PENDING_OPEN.lock() {
+        *pending = Some(OpenRequest {
+            token,
+            rows,
+            anchor,
+            look,
+            on_select: Box::new(on_select),
+        });
+    } else {
+        release_menu_token(token);
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("glass-menu".to_string())
-        .spawn(move || {
-            struct Release;
-            impl Drop for Release {
-                fn drop(&mut self) {
-                    bridge::publish_close();
-                    end_menu();
-                }
-            }
-            let _release = Release;
-            if let Err(err) = show_menu(rows, anchor, look, on_select) {
-                log::warn!("glass menu failed: {err:#}");
-            }
-        })
-        .is_ok();
-    if !spawned {
-        end_menu();
+    unsafe {
+        if PostMessageW(Some(host), WM_APP_OPEN_MENU, WPARAM(0), LPARAM(0)).is_err() {
+            release_menu_token(token);
+        }
     }
 }
 
-fn show_menu<F>(rows: Vec<GlassRow>, anchor: MenuAnchor, look: MenuLook, on_select: F) -> Result<()>
-where
-    F: FnOnce(usize) + Send + 'static,
-{
+fn handle_open_request(req: OpenRequest) {
+    // Synchronously close any prior glass menu on this same host thread before opening.
+    close_active_menu("superseded");
+    if !wait_native_popup_closed(req.token) {
+        diag::trace("glass_menu", || {
+            format!("token={} superseded before open", req.token)
+        });
+        release_menu_token(req.token);
+        return;
+    }
+    if let Err(err) = show_menu(req) {
+        diag::trace("glass_menu", || format!("show_menu error: {err:#}"));
+        log::warn!("glass menu failed: {err:#}");
+    }
+}
+
+fn show_menu(req: OpenRequest) -> Result<()> {
+    let OpenRequest {
+        token,
+        rows,
+        anchor,
+        look,
+        on_select,
+    } = req;
+    if !is_current_token(token) {
+        release_menu_token(token);
+        return Ok(());
+    }
     crate::taskbar::hover_tip::hide_now();
     let scale = anchor.scale.max(1.0);
-    let measured = measure(&rows, &look.fonts, scale, look.spacing)?;
+    let measured = match measure(&rows, &look.fonts, scale, look.spacing) {
+        Ok(m) => m,
+        Err(err) => {
+            release_menu_token(token);
+            return Err(err);
+        }
+    };
     let work = work_area(&anchor);
     let content = place_menu(
         anchor.button,
@@ -176,9 +393,11 @@ where
         origin_y: content.top,
         scale,
         hot: None,
-        callback: Some(Box::new(on_select)),
-        closing: false,
+        callback: Some(on_select),
         seen_active: false,
+        baseline_fg: 0,
+        token,
+        generation: 0,
         opened_at: Instant::now(),
         armed: false,
         dirty: true,
@@ -191,19 +410,20 @@ where
     state.hot = first_enabled(&state.rows);
 
     unsafe {
-        let h_inst = GetModuleHandleW(None).context("GetModuleHandleW")?;
-        let class_name = w!("LiquidGlassMenu");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(menu_wndproc),
-            hInstance: h_inst.into(),
-            lpszClassName: class_name,
-            ..Default::default()
+        if !is_current_token(token) {
+            release_menu_token(token);
+            return Ok(());
+        }
+        let h_inst = match GetModuleHandleW(None).context("GetModuleHandleW") {
+            Ok(h) => h,
+            Err(err) => {
+                release_menu_token(token);
+                return Err(err);
+            }
         };
-        RegisterClassW(&wc);
-        let ptr = &mut state as *mut MenuState;
-        let hwnd = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            class_name,
+            w!("LiquidGlassMenu"),
             w!(""),
             WS_POPUP,
             state.origin_x,
@@ -213,37 +433,100 @@ where
             None,
             None,
             Some(h_inst.into()),
-            Some(ptr.cast()),
+            None,
         )
-        .context("CreateWindowExW glass menu")?;
+        .context("CreateWindowExW glass menu")
+        {
+            Ok(h) => h,
+            Err(err) => {
+                release_menu_token(token);
+                return Err(err);
+            }
+        };
+        let raw_hwnd = hwnd.0 as isize;
+        ACTIVE_MENU_HWND.store(raw_hwnd, Ordering::Release);
         // Input-only invisible hit carrier: exclude from capture via affinity too so
         // it never affects WGC even before any list refresh (the visible menu is on
         // `LiquidGlassMenuPlate`, which stays `WDA_NONE` and visible to screenshots).
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        sync_overlay(&mut state);
         apply_hit_surface(hwnd, state.origin_x, state.origin_y, state.width, state.height);
-        bridge::publish_open(PlateRequest {
-            plate,
-            content,
-            corner_px: corner,
-            corner_power: state.corners.power,
-            scale,
-            content_hwnd: hwnd.0 as isize,
-            material: state.material,
-        });
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
-        if SetForegroundWindow(hwnd).as_bool() {
-            state.seen_active = true;
-        }
-        let _ = SetTimer(Some(hwnd), TIMER_TICK, 16, None);
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        let _ = KillTimer(Some(hwnd), TIMER_TICK);
+        // Capture the prior foreground window before showing so focus-loss detection
+        // stays accurate even when Windows foreground lock refuses activation.
+        state.baseline_fg = GetForegroundWindow().0 as isize;
+
+        let baseline_fg = state.baseline_fg;
+        let rect = (
+            state.origin_x,
+            state.origin_y,
+            state.origin_x + state.width,
+            state.origin_y + state.height,
+        );
+        let width = state.width;
+        let height = state.height;
+        let corner_power = state.corners.power;
+        let material = state.material;
+        state.pixels = rasterize(&state);
+        state.dirty = false;
+        let initial_pixels = state.pixels.clone();
+
+        // Publish into thread-local storage BEFORE `ShowWindow`/`SetForegroundWindow`
+        // so synchronous `WM_ACTIVATE` notifications see the live menu state cleanly.
+        CURRENT_MENU.with(|slot| {
+            *slot.borrow_mut() = Some(ActiveMenu { hwnd, state });
+        });
+
+        // Show without activating first so `LiquidGlassMenu` is visible & topmost before
+        // `GlassPlate` anchors beneath it.
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+
+        let generation = bridge::publish_open_with_overlay(
+            PlateRequest {
+                plate,
+                content,
+                corner_px: corner,
+                corner_power,
+                scale,
+                content_hwnd: raw_hwnd,
+                material,
+            },
+            width,
+            height,
+            initial_pixels,
+        );
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let set_fg_ret = SetForegroundWindow(hwnd).as_bool();
+        let fg_after = GetForegroundWindow();
+        let seen_active = fg_after == hwnd;
+        CURRENT_MENU.with(|slot| {
+            if let Some(active) = slot.borrow_mut().as_mut() {
+                if active.hwnd == hwnd {
+                    active.state.generation = generation;
+                    active.state.seen_active = seen_active;
+                }
+            }
+        });
+        diag::trace("glass_menu", || {
+            format!(
+                "shown token={token} gen={generation} hwnd={raw_hwnd:#x} rect=({},{},{},{}) fg_before={baseline_fg:#x} set_fg={set_fg_ret} fg_after={:#x} seen_active={seen_active}",
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                fg_after.0 as isize,
+            )
+        });
+        let _ = SetTimer(Some(hwnd), TIMER_TICK, 16, None);
     }
     Ok(())
 }
@@ -317,34 +600,48 @@ fn display_label(row: &GlassRow) -> String {
     }
 }
 
-fn begin_close(hwnd: HWND, state: &mut MenuState) {
-    if state.closing {
+fn close_active_menu(reason: &str) {
+    let active = CURRENT_MENU.with(|slot| slot.borrow_mut().take());
+    let Some(active) = active else {
         return;
-    }
-    state.closing = true;
-    bridge::publish_close();
+    };
+    let hwnd = active.hwnd;
+    diag::trace("glass_menu", || {
+        format!(
+            "close token={} gen={} reason={reason} age_ms={} seen_active={}",
+            active.state.token,
+            active.state.generation,
+            active.state.opened_at.elapsed().as_millis(),
+            active.state.seen_active
+        )
+    });
+    // Drop `ActiveMenu` before destroying the HWND so `bridge::publish_close_if_gen`,
+    // `clear_active_hwnd`, and `release_menu_token` run cleanly with no RefCell borrow held.
+    drop(active);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        let _ = DestroyWindow(hwnd);
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = KillTimer(Some(hwnd), TIMER_TICK);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
-fn activate(hwnd: HWND, state: &mut MenuState) {
-    if state.closing {
-        return;
-    }
-    let Some(index) = state.hot else {
-        return;
-    };
+fn take_activation(state: &mut MenuState) -> Option<(usize, Box<dyn FnOnce(usize) + Send>)> {
+    let index = state.hot?;
     let row = &state.rows[index];
     if row.separator || !row.enabled {
-        return;
+        return None;
     }
     let id = row.id;
-    if let Some(callback) = state.callback.take() {
-        callback(id);
-    }
-    begin_close(hwnd, state);
+    let callback = state.callback.take()?;
+    Some((id, callback))
+}
+
+fn dispatch_menu_callback(id: usize, callback: Box<dyn FnOnce(usize) + Send>) {
+    let _ = std::thread::Builder::new()
+        .name("glass-menu-action".to_string())
+        .spawn(move || callback(id));
 }
 
 fn move_hot(state: &mut MenuState, dir: i32) {
@@ -429,7 +726,12 @@ fn sync_overlay(state: &mut MenuState) {
     }
     state.pixels = rasterize(state);
     state.dirty = false;
-    bridge::publish_overlay(state.width, state.height, state.pixels.clone());
+    bridge::publish_overlay_for(
+        state.generation,
+        state.width,
+        state.height,
+        state.pixels.clone(),
+    );
 }
 
 /// Gives the input-only menu HWND a 1/255 premultiplied black layered surface so
@@ -726,102 +1028,165 @@ fn refresh_hover_from_cursor(hwnd: HWND, state: &mut MenuState) {
     set_hover(state, row_hover(state, client.y));
 }
 
+enum WndAction {
+    None,
+    Close(String),
+    Activate(usize, Box<dyn FnOnce(usize) + Send>),
+}
+
 unsafe extern "system" fn menu_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe {
-        if msg == WM_NCCREATE {
-            let created = &*(lparam.0 as *const CREATESTRUCTW);
-            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, created.lpCreateParams as isize);
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+    if msg == WM_DESTROY {
+        clear_active_hwnd(hwnd.0 as isize);
+        return LRESULT(0);
+    }
+    let mut handled = true;
+    let action = CURRENT_MENU.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            handled = false;
+            return WndAction::None;
+        };
+        let Some(active) = borrow.as_mut() else {
+            handled = false;
+            return WndAction::None;
+        };
+        if active.hwnd != hwnd {
+            handled = false;
+            return WndAction::None;
         }
-        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuState;
-        if state.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let state = &mut *state;
+        let state = &mut active.state;
         match msg {
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
                 let (_, y) = point_of(lparam);
                 set_hover(state, row_hover(state, y));
-                LRESULT(0)
+                WndAction::None
             }
             WM_MOUSELEAVE => {
                 set_hover(state, None);
-                LRESULT(0)
+                WndAction::None
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (_, y) = point_of(lparam);
                 let next = row_hover(state, y);
                 set_hover(state, next);
                 if next.is_some() {
-                    activate(hwnd, state);
-                }
-                LRESULT(0)
-            }
-            WM_KEYDOWN => {
-                match wparam.0 as u16 {
-                    value if value == VK_ESCAPE.0 => begin_close(hwnd, state),
-                    value if value == VK_UP.0 => {
-                        move_hot(state, -1);
-                        sync_overlay(state);
+                    if let Some((id, cb)) = take_activation(state) {
+                        return WndAction::Activate(id, cb);
                     }
-                    value if value == VK_DOWN.0 => {
-                        move_hot(state, 1);
-                        sync_overlay(state);
-                    }
-                    value if value == VK_RETURN.0 => activate(hwnd, state),
-                    _ => {}
                 }
-                LRESULT(0)
+                WndAction::None
             }
+            WM_KEYDOWN => match wparam.0 as u16 {
+                value if value == VK_ESCAPE.0 => WndAction::Close("esc".to_string()),
+                value if value == VK_UP.0 => {
+                    move_hot(state, -1);
+                    sync_overlay(state);
+                    WndAction::None
+                }
+                value if value == VK_DOWN.0 => {
+                    move_hot(state, 1);
+                    sync_overlay(state);
+                    WndAction::None
+                }
+                value if value == VK_RETURN.0 => match take_activation(state) {
+                    Some((id, cb)) => WndAction::Activate(id, cb),
+                    None => WndAction::None,
+                },
+                _ => WndAction::None,
+            },
             WM_ACTIVATE => {
-                let active = (wparam.0 & 0xffff) as u16;
-                if active == WA_INACTIVE as u16 {
-                    if state.seen_active && state.opened_at.elapsed().as_millis() > 120 {
-                        begin_close(hwnd, state);
+                let active_flag = (wparam.0 & 0xffff) as u16;
+                if active_flag == WA_INACTIVE as u16 {
+                    if state.seen_active && state.opened_at.elapsed().as_millis() > 150 {
+                        return WndAction::Close("wm_activate_inactive".to_string());
                     }
-                } else {
+                } else if unsafe { GetForegroundWindow() } == hwnd {
                     state.seen_active = true;
                 }
-                LRESULT(0)
+                WndAction::None
             }
+            WM_CLOSE => WndAction::Close("wm_close".to_string()),
             WM_TIMER => {
-                if crate::taskbar::fullscreen::is_fullscreen_hidden() {
-                    begin_close(hwnd, state);
-                    return LRESULT(0);
+                if !is_current_token(state.token) {
+                    return WndAction::Close("superseded".to_string());
                 }
-                let left = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0;
-                let right = GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
+                if crate::taskbar::fullscreen::is_fullscreen_hidden() {
+                    return WndAction::Close("fullscreen".to_string());
+                }
+                if state.generation != 0 && bridge::is_closing_for(state.generation) {
+                    return WndAction::Close("bridge_closing".to_string());
+                }
+                let left = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
+                let right = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
                 if !state.armed {
                     if !left && !right {
                         state.armed = true;
                     }
-                } else if outside_pressed(state) || (bridge::is_closing() && state.seen_active) {
-                    begin_close(hwnd, state);
-                    return LRESULT(0);
+                } else if outside_pressed(state) {
+                    return WndAction::Close("outside_pressed".to_string());
                 }
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                if !state.seen_active && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 } {
+                    return WndAction::Close("esc_unfocused".to_string());
+                }
+                if state.opened_at.elapsed().as_millis() > 200 {
+                    let fg = unsafe { GetForegroundWindow() };
+                    let fg_raw = fg.0 as isize;
+                    let lost_focus = if state.seen_active {
+                        fg_raw != 0 && fg != hwnd
+                    } else {
+                        fg_raw != 0 && fg_raw != hwnd.0 as isize && fg_raw != state.baseline_fg
+                    };
+                    if lost_focus {
+                        return WndAction::Close(format!(
+                            "lost_focus(fg={fg_raw:#x},base={:#x})",
+                            state.baseline_fg
+                        ));
+                    }
+                }
+                if !crate::win32::has_topmost_style(hwnd) {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
                 refresh_hover_from_cursor(hwnd, state);
-                LRESULT(0)
+                WndAction::None
             }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
+            _ => {
+                handled = false;
+                WndAction::None
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    });
+
+    match action {
+        WndAction::None => {
+            if handled {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WndAction::Close(reason) => {
+            close_active_menu(&reason);
+            LRESULT(0)
+        }
+        WndAction::Activate(id, callback) => {
+            close_active_menu("activate_row");
+            dispatch_menu_callback(id, callback);
+            LRESULT(0)
         }
     }
 }

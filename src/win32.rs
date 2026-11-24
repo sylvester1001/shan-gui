@@ -33,7 +33,8 @@ use windows::{
                 MA_NOACTIVATE, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
                 WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_LBUTTONDOWN,
-                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
             },
         },
     },
@@ -169,6 +170,22 @@ unsafe extern "system" fn ui_subclass_proc(
         }
         WM_LBUTTONDOWN => {
             capture_shell_flyout_before_dismiss();
+        }
+        WM_RBUTTONUP | WM_NCRBUTTONUP => {
+            crate::taskbar::menu::diag::trace("win32", || {
+                let x = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+                let kind = if msg == WM_RBUTTONUP {
+                    "WM_RBUTTONUP"
+                } else {
+                    "WM_NCRBUTTONUP"
+                };
+                format!(
+                    "{kind} pt=({x},{y}) fg={:#x} fs_hidden={}",
+                    unsafe { GetForegroundWindow().0 as isize },
+                    crate::taskbar::fullscreen::is_fullscreen_hidden()
+                )
+            });
         }
         WM_ACTIVATE => {
             // Capture the previously active external window before our bar took focus.
@@ -401,6 +418,28 @@ pub fn set_bar_capture_exclusion(exclude: bool) {
     for hwnd in bar_hwnds() {
         let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
     }
+}
+
+/// Live screen coordinates of the bar window's client origin `(0, 0)` in physical pixels.
+#[cfg(target_os = "windows")]
+pub fn client_origin_phys(hwnd_raw: isize) -> Option<(i32, i32)> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() && ClientToScreen(hwnd, &mut pt).as_bool() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn client_origin_phys(_hwnd_raw: isize) -> Option<(i32, i32)> {
+    None
 }
 
 /// Work area of the monitor that contains `(x, y)`, in physical pixels.

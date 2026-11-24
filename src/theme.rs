@@ -41,8 +41,10 @@ pub struct Material {
     pub text_secondary: u32,
     pub text_disabled: u32,
     pub separator: u32,
+    #[allow(dead_code)]
     pub hover: u32,
     /// Multiplier on `hover`'s alpha. The RGB stays the bar button fill.
+    #[allow(dead_code)]
     pub hover_strength: f32,
     pub shadow_sigma: f32,
     pub shadow_alpha: f32,
@@ -140,6 +142,7 @@ pub fn plate_outset_px(material: Material, scale: f32) -> i32 {
 }
 
 /// Same RGB as `color`, with alpha multiplied by `strength`.
+#[allow(dead_code)]
 pub fn with_strength(color: u32, strength: f32) -> u32 {
     let alpha = ((color & 0xff) as f32 * strength).round() as u32;
     (color & 0xffff_ff00) | alpha.min(255)
@@ -212,6 +215,7 @@ pub fn dark() -> Material {
 }
 
 /// Point-in-squircle using the same superellipse as `shaders/glass.hlsl`.
+#[allow(dead_code)]
 pub fn in_squircle(
     x: f32,
     y: f32,
@@ -232,6 +236,7 @@ pub fn in_squircle(
     sd_squircle_box(rel, [half_x, half_y], r, power) <= 0.0
 }
 
+#[allow(dead_code)]
 fn sd_squircle_raw(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
     let q = [p[0].abs() - b[0] + r, p[1].abs() - b[1] + r];
     let qp = [q[0].max(0.0), q[1].max(0.0)];
@@ -245,6 +250,7 @@ fn sd_squircle_raw(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
     q[0].max(q[1]).min(0.0) + corner - r
 }
 
+#[allow(dead_code)]
 fn sd_squircle_box(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
     let d = sd_squircle_raw(p, b, r, n);
     let eps = 0.5;

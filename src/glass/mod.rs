@@ -45,8 +45,12 @@ pub fn spawn_glass_thread(ui_hwnd_raw: isize, geom: ResolvedGeometry, layout: Ba
         .name("liquid-glass-render".into())
         .spawn(move || {
             let ui_hwnd = HWND(ui_hwnd_raw as *mut core::ffi::c_void);
-            if let Err(err) = run_glass_loop(ui_hwnd, geom, layout) {
-                log::error!("Glass thread error: {err:?}");
+            match run_glass_loop(ui_hwnd, geom, layout) {
+                Ok(()) => crate::taskbar::menu::diag::trace("glass", || "glass loop exited cleanly"),
+                Err(err) => {
+                    crate::taskbar::menu::diag::trace("glass", || format!("glass loop error: {err:?}"));
+                    log::error!("Glass thread error: {err:?}");
+                }
             }
         })
         .expect("Failed to spawn glass render thread");
@@ -453,8 +457,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
     let mut rendered_initial = false;
+    use crate::taskbar::menu::diag;
 
-    while yield_ctrl.pump_messages(glass_hwnd, ui_hwnd) {
+    loop {
+        diag::glass_heartbeat(diag::GLASS_PHASE_LOOP);
+        if !yield_ctrl.pump_messages(glass_hwnd, ui_hwnd) {
+            break;
+        }
         if yield_ctrl.sync_phase(
             glass_hwnd,
             ui_hwnd,
@@ -471,6 +480,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         yield_ctrl.maintain_zorder(glass_hwnd, ui_hwnd);
 
+        diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
         menu_plate.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading();
         let menu_active = menu_fading || menu_plate.needs_redraw();
@@ -479,6 +489,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
         let blur_shader_changed = blur.poll_hot_reload();
+        diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
         let cap = capture.update(if menu_active { 8 } else { 16 });
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
@@ -487,6 +498,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             || (cap.updated && fullscreen::sync_with_detector(&fs_detector))
         {
             if fullscreen::is_fullscreen_hidden() {
+                if menu_plate.visible() {
+                    diag::trace("glass", || "fullscreen hid menu plate");
+                }
                 bridge::publish_close();
                 menu_plate.conceal(&renderer, &mut capture);
             }
@@ -505,6 +519,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         let mut freshly_rendered = false;
         if should_render {
+            diag::glass_heartbeat(diag::GLASS_PHASE_BACKDROP);
             let wait_started = Instant::now();
             let present_ready = renderer.wait_for_frame(32);
             if latency::enabled() {
@@ -535,6 +550,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
 
         if menu_fading || cap.updated || menu_plate.needs_redraw() {
+            diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
             menu_plate.draw(&renderer, &capture, &cb);
         }
 

@@ -19,6 +19,7 @@ pub struct MenuAnchor {
 pub const MENU_GAP_LOGICAL_PX: f32 = 8.0;
 
 /// Fade in and out. Opacity only.
+#[allow(dead_code)]
 pub const MENU_FADE_MS: u64 = 150;
 
 pub fn gap_px(scale: f32) -> i32 {

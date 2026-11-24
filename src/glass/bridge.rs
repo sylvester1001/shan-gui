@@ -58,20 +58,57 @@ fn lock() -> std::sync::MutexGuard<'static, Bridge> {
     BRIDGE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-pub fn publish_open(request: PlateRequest) {
+#[allow(dead_code)]
+pub fn publish_open(request: PlateRequest) -> u64 {
     let mut bridge = lock();
-    bridge.generation = bridge.generation.wrapping_add(1);
+    bridge.generation = bridge.generation.wrapping_add(1).max(1);
+    let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
     drop(bridge);
     signal_menu();
+    generation
 }
 
-pub fn publish_overlay(width: i32, height: i32, pixels: Vec<u32>) {
-    if width <= 0 || height <= 0 {
+/// Atomically publishes a new glass menu plate request together with its initial
+/// overlay bitmap so the glass loop sees both in one snapshot and never wakes up
+/// with a stale bitmap from a prior menu.
+pub fn publish_open_with_overlay(
+    request: PlateRequest,
+    width: i32,
+    height: i32,
+    pixels: Vec<u32>,
+) -> u64 {
+    let mut bridge = lock();
+    bridge.generation = bridge.generation.wrapping_add(1).max(1);
+    let generation = bridge.generation;
+    bridge.show = Some(request);
+    bridge.closing = false;
+    if width > 0 && height > 0 {
+        bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
+        let revision = bridge.overlay_revision;
+        bridge.overlay = Some(OverlayBitmap {
+            revision,
+            width: width as u32,
+            height: height as u32,
+            pixels: Arc::new(pixels),
+        });
+    }
+    drop(bridge);
+    signal_menu();
+    generation
+}
+
+/// Publishes a hover/keyboard overlay update only if `generation` is still the
+/// active menu, preventing a closing old menu from overwriting a newer menu's UI.
+pub fn publish_overlay_for(generation: u64, width: i32, height: i32, pixels: Vec<u32>) {
+    if generation == 0 || width <= 0 || height <= 0 {
         return;
     }
     let mut bridge = lock();
+    if bridge.generation != generation || bridge.closing {
+        return;
+    }
     bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
     let revision = bridge.overlay_revision;
     bridge.overlay = Some(OverlayBitmap {
@@ -93,6 +130,18 @@ pub fn publish_close() {
     signal_menu();
 }
 
+pub fn publish_close_if_gen(generation: u64) {
+    if generation == 0 {
+        return;
+    }
+    let mut bridge = lock();
+    if bridge.generation == generation && !bridge.closing {
+        bridge.closing = true;
+        drop(bridge);
+        signal_menu();
+    }
+}
+
 /// Auto-reset event. The capture wait includes it so open and close run on the next loop.
 pub fn menu_event_raw() -> isize {
     static EVENT: OnceLock<isize> = OnceLock::new();
@@ -112,8 +161,9 @@ fn signal_menu() {
     }
 }
 
-pub fn is_closing() -> bool {
-    lock().closing
+pub fn is_closing_for(generation: u64) -> bool {
+    let bridge = lock();
+    bridge.generation != generation || bridge.closing
 }
 
 #[allow(dead_code)]
@@ -139,5 +189,68 @@ pub fn snapshot() -> PlateSnapshot {
         show: bridge.show,
         closing: bridge.closing,
         overlay_revision: bridge.overlay_revision,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn dummy_request() -> PlateRequest {
+        let rect = PhysRect {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 120,
+        };
+        PlateRequest {
+            plate: rect,
+            content: rect,
+            corner_px: 24.0,
+            corner_power: 2.8,
+            scale: 1.0,
+            material: crate::theme::light(crate::config::InactiveCardStyle::SoftCharcoal),
+            content_hwnd: 0,
+        }
+    }
+
+    #[test]
+    fn stale_generation_close_does_not_close_newer_menu() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let g1 = publish_open(dummy_request());
+        assert!(!is_closing_for(g1));
+
+        let g2 = publish_open(dummy_request());
+        assert_ne!(g1, g2);
+        assert!(is_closing_for(g1));
+        assert!(!is_closing_for(g2));
+
+        // Late Drop from menu g1 must not close menu g2.
+        publish_close_if_gen(g1);
+        assert!(!is_closing_for(g2));
+
+        // Closing g2 itself marks g2 closing.
+        publish_close_if_gen(g2);
+        assert!(is_closing_for(g2));
+    }
+
+    #[test]
+    fn stale_generation_overlay_does_not_overwrite_newer_menu() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let g1 = publish_open_with_overlay(dummy_request(), 2, 2, vec![1, 2, 3, 4]);
+        let g2 = publish_open_with_overlay(dummy_request(), 2, 2, vec![5, 6, 7, 8]);
+        let rev_after_g2 = snapshot().overlay_revision;
+
+        // Stale g1 overlay must be ignored.
+        publish_overlay_for(g1, 2, 2, vec![9, 9, 9, 9]);
+        assert_eq!(snapshot().overlay_revision, rev_after_g2);
+        assert_eq!(overlay().unwrap().pixels.as_slice(), &[5, 6, 7, 8]);
+
+        // Active g2 overlay updates cleanly.
+        publish_overlay_for(g2, 2, 2, vec![10, 11, 12, 13]);
+        assert_ne!(snapshot().overlay_revision, rev_after_g2);
+        assert_eq!(overlay().unwrap().pixels.as_slice(), &[10, 11, 12, 13]);
     }
 }

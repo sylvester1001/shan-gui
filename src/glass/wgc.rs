@@ -27,12 +27,15 @@ use windows::{
             Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
         },
         System::{
-            Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
+            Threading::{CreateEventW, SetEvent},
             WinRT::{
                 Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
                 Graphics::Capture::IGraphicsCaptureItemInterop,
                 RO_INIT_SINGLETHREADED, RoInitialize,
             },
+        },
+        UI::WindowsAndMessaging::{
+            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
         },
     },
     core::{Interface, factory},
@@ -247,15 +250,31 @@ impl WgcSession {
             return 258;
         };
         let menu = super::bridge::menu_event_raw();
+        // Use MsgWaitForMultipleObjectsEx so Win32 messages sent to `glass_hwnd` /
+        // `plate_hwnd` and STA DispatcherQueue callbacks wake the loop immediately
+        // instead of stalling behind the 200ms idle frame timeout.
         unsafe {
             if menu == 0 {
-                return WaitForSingleObject(HANDLE(event as *mut core::ffi::c_void), timeout_ms).0;
+                let handles = [HANDLE(event as *mut core::ffi::c_void)];
+                return MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    timeout_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+                .0;
             }
             let handles = [
                 HANDLE(event as *mut core::ffi::c_void),
                 HANDLE(menu as *mut core::ffi::c_void),
             ];
-            WaitForMultipleObjects(&handles, false, timeout_ms).0
+            MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                timeout_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+            .0
         }
     }
 

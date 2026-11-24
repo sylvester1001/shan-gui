@@ -10,7 +10,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, rgba,
 };
 
-use super::{IslandUiView, SlotAction, SlotPress, palette, typography::Typography};
+use super::{IslandUiView, SlotAction, SlotKey, SlotPress, palette, typography::Typography};
 use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
@@ -64,6 +64,7 @@ impl IslandUiView {
     pub(super) fn render_pinned_button(
         &self,
         item: &PinnedItem,
+        slot_key: Option<SlotKey>,
         gesture: bool,
         grabbed: bool,
         cx: &mut Context<Self>,
@@ -152,7 +153,7 @@ impl IslandUiView {
                     cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                         cx.stop_propagation();
                         hover_tip::hide_now();
-                        view.open_track_menu(Some(app.clone()), &[], ev.position);
+                        view.open_track_menu(Some(app.clone()), &[], slot_key.as_ref(), ev.position);
                     }),
                 )
                 .into_any_element()
@@ -218,6 +219,7 @@ impl IslandUiView {
             .filter(|drag| drag.dragging && !drag.outside)
             .map(|drag| drag.index);
         let mut presses = Vec::with_capacity(visual.len());
+        let mut keys = Vec::with_capacity(visual.len());
         let mut els = Vec::with_capacity(visual.len());
         for (index, slot) in visual.iter().enumerate() {
             let key = slot_key(slot);
@@ -231,25 +233,35 @@ impl IslandUiView {
                         let Some(app) = pinned.clone() else {
                             continue;
                         };
+                        let stable_key = SlotKey::Pin(app.id.clone());
                         presses.push(SlotPress {
                             action: SlotAction::Launch(app.clone()),
                             persist_pins: true,
                         });
+                        keys.push(stable_key.clone());
                         let item = self.pin_item(&app.id).unwrap_or_else(|| PinnedItem {
                             id: format!("pin-{}", app.id),
                             label: app.name.clone(),
                             action: PinnedAction::LaunchPin(app),
                             icon: None,
                         });
-                        els.push(self.render_pinned_button(&item, true, is_grabbed, cx));
+                        els.push(self.render_pinned_button(
+                            &item,
+                            Some(stable_key),
+                            true,
+                            is_grabbed,
+                            cx,
+                        ));
                     } else {
                         let Some(group) = group_with_pin_icon(self, &windows, pinned.as_ref())
                         else {
                             continue;
                         };
+                        let stable_key = SlotKey::Group(key.to_string());
                         presses.push(group_press(&group));
+                        keys.push(stable_key.clone());
                         els.push(
-                            self.render_group_button(&group, pinned, is_grabbed, cx)
+                            self.render_group_button(&group, pinned, stable_key, is_grabbed, cx)
                                 .into_any_element(),
                         );
                     }
@@ -268,13 +280,15 @@ impl IslandUiView {
                             window.icon = self.pin_item(&app.id).and_then(|item| item.icon);
                         }
                     }
+                    let stable_key = SlotKey::Window(*hwnd);
                     presses.push(SlotPress {
                         action: SlotAction::Activate(*hwnd),
                         persist_pins: false,
                     });
+                    keys.push(stable_key.clone());
                     els.push(
                         self.render_window_button(
-                            &window, pinned, centered, idle_style, typo, is_grabbed, cx,
+                            &window, pinned, stable_key, centered, idle_style, typo, is_grabbed, cx,
                         )
                         .into_any_element(),
                     );
@@ -282,6 +296,7 @@ impl IslandUiView {
             }
         }
         self.slot_presses = presses;
+        self.slot_keys = keys;
         els
     }
 
@@ -306,8 +321,25 @@ impl IslandUiView {
         &self,
         pinned: Option<PinnedAppConfig>,
         windows: &[TaskWindowItem],
+        slot_key: Option<&SlotKey>,
         at: Point<Pixels>,
     ) {
+        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_INPUT);
+        let (anchor, anchor_summary) = self.menu_anchor_for_click(slot_key, at);
+        crate::taskbar::menu::diag::trace("ui", || {
+            let label = windows
+                .first()
+                .map(|w| w.title.as_str())
+                .or_else(|| pinned.as_ref().map(|p| p.name.as_str()))
+                .unwrap_or("");
+            format!(
+                "tab rclick pos=({:.1},{:.1}) pinned={} wins={} {anchor_summary} label={label:?}",
+                f32::from(at.x),
+                f32::from(at.y),
+                pinned.is_some(),
+                windows.len(),
+            )
+        });
         let launch = match &pinned {
             Some(app) if can_launch(app) => Some(app.clone()),
             Some(_) => None,
@@ -324,9 +356,10 @@ impl IslandUiView {
                     .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
                     .collect(),
             },
-            self.menu_anchor_at(at),
+            anchor,
             self.menu_look(),
         );
+        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_IDLE);
     }
 
     pub(super) fn render_app_icon(
@@ -389,10 +422,12 @@ impl IslandUiView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_window_button(
         &self,
         item: &TaskWindowItem,
         pinned: Option<PinnedAppConfig>,
+        slot_key: SlotKey,
         centered: bool,
         idle_style: InactiveCardStyle,
         typo: &Typography,
@@ -480,6 +515,7 @@ impl IslandUiView {
                     view.open_track_menu(
                         menu_pin.clone(),
                         std::slice::from_ref(&menu_window),
+                        Some(&slot_key),
                         ev.position,
                     );
                 }),
@@ -490,6 +526,7 @@ impl IslandUiView {
         &self,
         group: &TaskAppGroup,
         pinned: Option<PinnedAppConfig>,
+        slot_key: SlotKey,
         grabbed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -553,7 +590,12 @@ impl IslandUiView {
             cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                 cx.stop_propagation();
                 hover_tip::hide_now();
-                view.open_track_menu(menu_pin.clone(), &menu_windows, ev.position);
+                view.open_track_menu(
+                    menu_pin.clone(),
+                    &menu_windows,
+                    Some(&slot_key),
+                    ev.position,
+                );
             }),
         );
 
