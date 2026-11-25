@@ -1,10 +1,13 @@
 //! Fullscreen detection and zero-flash / zero-pop-in yield on the primary monitor.
 //!
-//! Normal borderless/F11 fullscreen keeps both bar windows uncloaked (`DWMWA_CLOAK = 0`)
-//! strictly behind the fullscreen window (`HWND_NOTOPMOST -> after fg`) so `F11` exit
-//! reveals the bar instantaneously at `0ms` like the native taskbar. When `Alt+Tab` opens
-//! while a background fullscreen window still covers the bar strip, the bar is briefly
-//! cloaked (`DWMWA_CLOAK = 1`) only until `glass` renders + `DwmFlush`-latches a live frame.
+//! Entering fullscreen immediately cloaks both bar windows (`DWMWA_CLOAK = 1`) from
+//! the WinEventHook thread so `ui_hwnd` and `glass_hwnd` never tear across threads.
+//! For normal borderless/F11 fullscreen (`exclusive_d3d = false`), once both windows
+//! are settled strictly behind `fg_hwnd` (`fg_hwnd -> ui_hwnd -> glass_hwnd`) with a
+//! clean pre-fullscreen backdrop, they uncloak invisibly behind `fg_hwnd` so `F11`
+//! exit reveals the bar instantaneously at `0ms` like the native taskbar with zero
+//! pop-in. Only `Alt+Tab` over a still-fullscreen background window stays cloaked
+//! (`PendingUncloak`) until `glass` renders + `DwmFlush`-latches a live frame.
 
 use std::sync::{
     Mutex, OnceLock,
@@ -98,7 +101,7 @@ impl YieldState {
                     fg_hwnd: fg_raw,
                     exclusive_d3d,
                 });
-                (!prev_yielded).then_some(exclusive_d3d)
+                (!prev_yielded).then_some(true)
             }
             FullscreenEval::DesktopVisible => {
                 if !prev_yielded {
@@ -161,8 +164,29 @@ pub fn glass_hwnd_raw() -> isize {
 pub fn finish_pending_uncloak() {
     let (ui_raw, glass_raw) = {
         let mut st = lock_state();
-        if matches!(st.phase(), YieldPhase::PendingUncloak) {
-            st.phase = Some(YieldPhase::Visible);
+        if !matches!(st.phase(), YieldPhase::PendingUncloak) {
+            return;
+        }
+        st.phase = Some(YieldPhase::Visible);
+        (st.ui_hwnd, st.glass_hwnd)
+    };
+    set_windows_cloaked(ui_raw, glass_raw, false);
+}
+
+/// Uncloaks both bar windows while they are already parked strictly behind a
+/// borderless/F11 fullscreen window (`fg_hwnd -> ui_hwnd -> glass_hwnd`), so
+/// exiting F11 reveals the bar at 0ms like the native taskbar without pop-in.
+pub fn uncloak_behind_fullscreen() {
+    let (ui_raw, glass_raw) = {
+        let st = lock_state();
+        if !matches!(
+            st.phase(),
+            YieldPhase::Yielded {
+                exclusive_d3d: false,
+                ..
+            }
+        ) {
+            return;
         }
         (st.ui_hwnd, st.glass_hwnd)
     };
@@ -187,7 +211,7 @@ pub fn set_fullscreen_hidden(hidden: bool) {
 /// Evaluates primary-monitor fullscreen state and coordinates instant Z-order yield / cloak.
 pub fn sync_with_detector(detector: &FullscreenDetector) -> bool {
     let eval = detector.evaluate_primary_fullscreen();
-    let (ui_raw, notify, now_yielded) = {
+    let (ui_raw, glass_raw, notify, now_yielded) = {
         let mut st = lock_state();
         let prev_yielded = st.phase().is_yielded();
         let transition = st.apply_eval(eval, |known| {
@@ -204,11 +228,14 @@ pub fn sync_with_detector(detector: &FullscreenDetector) -> bool {
                 log::info!("Fullscreen yield state -> visible (defer_uncloak={})", cloak);
             }
         }
-        (st.ui_hwnd, transition.is_some(), now_yielded)
+        (st.ui_hwnd, st.glass_hwnd, transition.is_some(), now_yielded)
     };
 
     if notify {
-        post_sync_to_ui(ui_raw);
+        post_sync_to_hwnd(ui_raw);
+        if now_yielded {
+            post_sync_to_hwnd(glass_raw);
+        }
     }
     now_yielded
 }
@@ -217,22 +244,22 @@ pub fn sync_with_detector(detector: &FullscreenDetector) -> bool {
 /// authoritative fullscreen state.
 pub fn request_zorder_sync() {
     let ui_raw = lock_state().ui_hwnd;
-    post_sync_to_ui(ui_raw);
+    post_sync_to_hwnd(ui_raw);
 }
 
 #[cfg(target_os = "windows")]
-fn post_sync_to_ui(ui_raw: isize) {
-    if ui_raw != 0 {
-        let ui_hwnd = HWND(ui_raw as *mut core::ffi::c_void);
-        if unsafe { IsWindow(Some(ui_hwnd)) }.as_bool() {
+fn post_sync_to_hwnd(hwnd_raw: isize) {
+    if hwnd_raw != 0 {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             let _ =
-                unsafe { PostMessageW(Some(ui_hwnd), WM_APP_FULLSCREEN_SYNC, WPARAM(0), LPARAM(0)) };
+                unsafe { PostMessageW(Some(hwnd), WM_APP_FULLSCREEN_SYNC, WPARAM(0), LPARAM(0)) };
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn post_sync_to_ui(_ui_raw: isize) {}
+fn post_sync_to_hwnd(_hwnd_raw: isize) {}
 
 /// Starts the low-latency WinEventHook listener (`EVENT_SYSTEM_FOREGROUND` +
 /// `EVENT_OBJECT_LOCATIONCHANGE`) so F11 fullscreen transitions take effect in <1ms.
@@ -639,7 +666,8 @@ mod tests {
         let mut st = YieldState::default();
         assert_eq!(st.phase(), YieldPhase::Visible);
 
-        // Entering borderless fullscreen yields without cloaking (`Some(false)`)
+        // Entering borderless fullscreen cloaks immediately (`Some(true)`) so UI and glass
+        // never tear across threads.
         let t1 = st.apply_eval(
             FullscreenEval::ActiveFullscreen {
                 fg_raw: 0x1001,
@@ -647,7 +675,7 @@ mod tests {
             },
             |_| false,
         );
-        assert_eq!(t1, Some(false));
+        assert_eq!(t1, Some(true));
         assert_eq!(
             st.phase(),
             YieldPhase::Yielded {
@@ -657,11 +685,12 @@ mod tests {
         );
 
         // Exiting F11 with no background fullscreen returns directly to `Visible` (`Some(false)`)
+        // so the already-uncloaked bar behind `fg` appears at 0ms with zero pop-in.
         let t2 = st.apply_eval(FullscreenEval::DesktopVisible, |_| false);
         assert_eq!(t2, Some(false));
         assert_eq!(st.phase(), YieldPhase::Visible);
 
-        // Alt+Tab over a background fullscreen app transitions to `PendingUncloak` (`Some(true)`)
+        // Alt+Tab over a background fullscreen app transitions to `PendingUncloak` (`Some(true)`).
         let _ = st.apply_eval(
             FullscreenEval::ActiveFullscreen {
                 fg_raw: 0x1002,

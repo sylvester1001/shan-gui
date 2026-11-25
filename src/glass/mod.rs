@@ -161,17 +161,18 @@ fn apply_glass_fullscreen_zorder(glass_hwnd: HWND, ui_hwnd: HWND, yield_to_fs: b
             HWND_BOTTOM
         };
         set_window_zorder(glass_hwnd, anchor);
-    } else {
-        // Re-grant `WS_EX_TOPMOST` explicitly before anchoring under `ui_hwnd` so normal
-        // Alt+Tab windows cannot slip above `glass_hwnd`.
+    } else if has_topmost_style(ui_hwnd) {
+        // Insert directly below topmost `ui_hwnd` in a single atomic Z-order update
+        // so `glass_hwnd` never flashes above `ui_hwnd` for one DWM frame.
+        set_window_zorder(glass_hwnd, ui_hwnd);
         if !has_topmost_style(glass_hwnd) {
             set_window_zorder(glass_hwnd, HWND_TOPMOST);
-        }
-        if has_topmost_style(ui_hwnd) {
             set_window_zorder(glass_hwnd, ui_hwnd);
-        } else {
-            fullscreen::request_zorder_sync();
         }
+    } else {
+        // Wait for `ui_hwnd` to become topmost first; its sync handler immediately
+        // chains `WM_APP_FULLSCREEN_SYNC` back to `glass_hwnd`.
+        fullscreen::request_zorder_sync();
     }
 }
 
@@ -230,12 +231,60 @@ fn render_backdrop_pass(
     }
 }
 
+const FULLSCREEN_RESUME_SETTLE: Duration = Duration::from_millis(180);
+
+/// Holds glass backdrop presentation briefly after exiting fullscreen so stale
+/// WGC frames and browser/Electron F11 teardown black frames are drained
+/// without flashing onto `glass_hwnd`.
+#[derive(Default)]
+struct ResumeSettleGate {
+    until: Option<Instant>,
+    saw_frame: bool,
+}
+
+impl ResumeSettleGate {
+    fn arm(&mut self, now: Instant, duration: Duration) {
+        self.until = Some(now + duration);
+        self.saw_frame = false;
+    }
+
+    fn clear(&mut self) {
+        self.until = None;
+        self.saw_frame = false;
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        self.until.is_some_and(|deadline| now < deadline)
+    }
+
+    /// Advances the gate for one loop tick.
+    /// Returns `(suppress_render, force_render_now)`.
+    fn step(&mut self, now: Instant, captured_frame: bool) -> (bool, bool) {
+        let Some(deadline) = self.until else {
+            return (false, false);
+        };
+        if captured_frame {
+            self.saw_frame = true;
+        }
+        if now < deadline {
+            (true, false)
+        } else {
+            let force = self.saw_frame;
+            self.clear();
+            (false, force)
+        }
+    }
+}
+
 struct GlassYieldController {
     was_paused: bool,
+    pending_behind_uncloak_since: Option<Instant>,
+    behind_uncloak_nudged: bool,
     dirty_from_bg_fullscreen: bool,
     last_clean_snap: Instant,
     awaiting_uncloak_since: Option<Instant>,
     last_z_check: Instant,
+    resume_settle: ResumeSettleGate,
 }
 
 impl GlassYieldController {
@@ -243,11 +292,18 @@ impl GlassYieldController {
         let now = Instant::now();
         Self {
             was_paused: false,
+            pending_behind_uncloak_since: None,
+            behind_uncloak_nudged: false,
             dirty_from_bg_fullscreen: false,
             last_clean_snap: now - Duration::from_secs(1),
             awaiting_uncloak_since: None,
             last_z_check: now,
+            resume_settle: ResumeSettleGate::default(),
         }
+    }
+
+    fn is_awaiting_uncloak(&self) -> bool {
+        self.awaiting_uncloak_since.is_some()
     }
 
     fn pump_messages(&self, glass_hwnd: HWND, ui_hwnd: HWND) -> bool {
@@ -292,27 +348,37 @@ impl GlassYieldController {
         if paused && !self.was_paused {
             self.was_paused = true;
             self.awaiting_uncloak_since = None;
+            self.resume_settle.clear();
             apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, true);
             if let YieldPhase::Yielded {
                 fg_hwnd,
                 exclusive_d3d,
             } = phase
             {
-                if self.dirty_from_bg_fullscreen
-                    && !exclusive_d3d
-                    && !fs_detector.has_background_fullscreen_excluding(fg_hwnd)
-                {
+                self.pending_behind_uncloak_since = (!exclusive_d3d).then(Instant::now);
+                self.behind_uncloak_nudged = false;
+                // Restore a lagged clean pre-fullscreen desktop backdrop while cloaked
+                // so exiting fullscreen reveals clean desktop glass at 0ms.
+                if !fs_detector.has_background_fullscreen_excluding(fg_hwnd) {
                     if let Some(clean) = capture.clean_backdrop() {
-                        if render_backdrop_pass(
-                            renderer,
-                            blur,
-                            cb,
-                            params,
-                            scale,
-                            true,
-                            Some(clean),
-                            false,
-                        ) {
+                        let ready = if exclusive_d3d {
+                            renderer.wait_for_frame(0)
+                        } else {
+                            renderer.wait_for_frame(32)
+                        };
+                        if ready
+                            && render_backdrop_pass(
+                                renderer,
+                                blur,
+                                cb,
+                                params,
+                                scale,
+                                true,
+                                Some(clean),
+                                true,
+                            )
+                            && !exclusive_d3d
+                        {
                             let _ = unsafe { DwmFlush() };
                         }
                     }
@@ -321,23 +387,73 @@ impl GlassYieldController {
                 if exclusive_d3d {
                     capture.pause();
                 }
+                crate::taskbar::menu::diag::trace("glass", || {
+                    format!("fs_enter fg={fg_hwnd:#x} exclusive_d3d={exclusive_d3d}")
+                });
             }
             log::info!("Paused glass render & lowered Z-order for fullscreen");
         } else if !paused && self.was_paused {
             self.was_paused = false;
+            self.pending_behind_uncloak_since = None;
+            self.behind_uncloak_nudged = false;
+            let discarded = capture.discard_stale_frames();
             if matches!(phase, YieldPhase::PendingUncloak) {
                 self.awaiting_uncloak_since = Some(Instant::now());
                 self.dirty_from_bg_fullscreen = true;
+                self.resume_settle.clear();
             } else {
                 self.awaiting_uncloak_since = None;
+                self.resume_settle
+                    .arm(Instant::now(), FULLSCREEN_RESUME_SETTLE);
             }
             apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
             self.last_z_check = Instant::now();
+            crate::taskbar::menu::diag::trace("glass", || {
+                format!(
+                    "fs_resume phase={phase:?} discarded_stale={discarded} settle_ms={}",
+                    if self.resume_settle.is_active(Instant::now()) {
+                        FULLSCREEN_RESUME_SETTLE.as_millis()
+                    } else {
+                        0
+                    }
+                )
+            });
             log::info!("Restored glass Z-order after fullscreen");
         }
         if paused {
+            if let Some(started) = self.pending_behind_uncloak_since {
+                if !has_topmost_style(ui_hwnd) {
+                    // Now that `ui_hwnd` is parked behind `fg_hwnd`, anchor `glass_hwnd` directly
+                    // behind `ui_hwnd` and uncloak both invisibly behind `fg_hwnd` so exiting F11
+                    // reveals the bar at 0ms like the native taskbar with zero pop-in.
+                    apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, true);
+                    let _ = unsafe { DwmFlush() };
+                    fullscreen::uncloak_behind_fullscreen();
+                    self.pending_behind_uncloak_since = None;
+                    crate::taskbar::menu::diag::trace("glass", || {
+                        format!(
+                            "fs_parked_uncloaked ms={} below_ui={}",
+                            started.elapsed().as_millis(),
+                            is_below_ui(ui_hwnd, glass_hwnd)
+                        )
+                    });
+                } else {
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(500) {
+                        self.pending_behind_uncloak_since = None;
+                    } else if elapsed >= Duration::from_millis(100) && !self.behind_uncloak_nudged {
+                        self.behind_uncloak_nudged = true;
+                        fullscreen::request_zorder_sync();
+                    }
+                }
+            }
+            let wait_ms = if self.pending_behind_uncloak_since.is_some() {
+                16
+            } else {
+                200
+            };
             unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
         paused
@@ -484,13 +600,16 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         menu_plate.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading();
         let menu_active = menu_fading || menu_plate.needs_redraw();
-        capture.set_idle_wait(if menu_active { 8 } else { 200 });
+        let fast_poll = menu_active
+            || yield_ctrl.resume_settle.is_active(Instant::now())
+            || yield_ctrl.is_awaiting_uncloak();
+        capture.set_idle_wait(if fast_poll { 8 } else { 200 });
 
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
         let blur_shader_changed = blur.poll_hot_reload();
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
-        let cap = capture.update(if menu_active { 8 } else { 16 });
+        let cap = capture.update(if fast_poll { 8 } else { 16 });
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
         // immediately without rendering.
@@ -507,14 +626,25 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             continue;
         }
 
-        yield_ctrl.track_backdrop_cleanliness(&mut capture, &fs_detector, cap);
+        let (suppress_render, force_settled_render) = yield_ctrl
+            .resume_settle
+            .step(Instant::now(), cap.updated && cap.has_frame);
 
-        let run_blur = cap.has_frame && (cap.updated || params_changed || blur_shader_changed);
+        if !suppress_render {
+            yield_ctrl.track_backdrop_cleanliness(&mut capture, &fs_detector, cap);
+        }
+
+        let run_blur = cap.has_frame
+            && (cap.updated || force_settled_render || params_changed || blur_shader_changed);
         // Never overwrite an already-rendered glass frame with an empty `has_capture = 0` frame
-        // while `DuplicateOutput` is re-acquiring its first post-fullscreen desktop frame.
-        let should_render = (cap.updated
-            || ((params_changed || glass_shader_changed || blur_shader_changed) && cap.has_frame)
-            || !rendered_initial)
+        // while `DuplicateOutput` is re-acquiring its first post-fullscreen desktop frame, and
+        // hold rendering during the brief post-fullscreen settle window.
+        let should_render = !suppress_render
+            && (cap.updated
+                || force_settled_render
+                || ((params_changed || glass_shader_changed || blur_shader_changed)
+                    && cap.has_frame)
+                || !rendered_initial)
             && (cap.has_frame || !rendered_initial);
 
         let mut freshly_rendered = false;
@@ -560,4 +690,45 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_settle_gate_suppresses_teardown_frames_then_flushes_once() {
+        let t0 = Instant::now();
+        let mut gate = ResumeSettleGate::default();
+        assert_eq!(gate.step(t0, true), (false, false));
+
+        gate.arm(t0, Duration::from_millis(120));
+        assert!(gate.is_active(t0 + Duration::from_millis(10)));
+        // Teardown black frame at 10ms is absorbed without rendering.
+        assert_eq!(gate.step(t0 + Duration::from_millis(10), true), (true, false));
+        // Clean desktop frame at 50ms updates backdrop_sharp but waits for settle end.
+        assert_eq!(gate.step(t0 + Duration::from_millis(50), true), (true, false));
+        // Once settled at 120ms, even with no brand-new frame, forces one clean render.
+        assert_eq!(
+            gate.step(t0 + Duration::from_millis(120), false),
+            (false, true)
+        );
+        assert!(!gate.is_active(t0 + Duration::from_millis(120)));
+        // Subsequent ticks behave normally.
+        assert_eq!(
+            gate.step(t0 + Duration::from_millis(140), false),
+            (false, false)
+        );
+
+        // If zero frames arrived during the settle window, no redundant render is forced.
+        gate.arm(t0, Duration::from_millis(120));
+        assert_eq!(
+            gate.step(t0 + Duration::from_millis(60), false),
+            (true, false)
+        );
+        assert_eq!(
+            gate.step(t0 + Duration::from_millis(120), false),
+            (false, false)
+        );
+    }
 }

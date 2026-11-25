@@ -57,7 +57,10 @@ pub struct DesktopCapture {
     capture_phys: PhysRect,
     backdrop_sharp: ID3D11Texture2D,
     backdrop_srv: ID3D11ShaderResourceView,
-    clean_backdrop: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, DXGI_FORMAT)>,
+    /// Two-slot clean backdrop ring (`prev` lags by at least one snapshot interval so
+    /// a dark F11-entry transition frame after long idle can never pollute the restored frame).
+    clean_backdrop_curr: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, DXGI_FORMAT)>,
+    clean_backdrop_prev: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, DXGI_FORMAT)>,
     tex_format: DXGI_FORMAT,
     last_reinit_attempt: Option<Instant>,
     has_frame: bool,
@@ -151,7 +154,8 @@ impl DesktopCapture {
             capture_phys,
             backdrop_sharp,
             backdrop_srv,
-            clean_backdrop: None,
+            clean_backdrop_curr: None,
+            clean_backdrop_prev: None,
             tex_format,
             last_reinit_attempt: Some(Instant::now()),
             has_frame: false,
@@ -235,8 +239,11 @@ impl DesktopCapture {
         if !self.has_frame {
             return;
         }
+        // Promote the previous `curr` into `prev` so `clean_backdrop()` always lags by one
+        // snapshot interval and stays untouched if an F11-entry dark frame triggers this snapshot.
+        std::mem::swap(&mut self.clean_backdrop_prev, &mut self.clean_backdrop_curr);
         let needs_alloc = self
-            .clean_backdrop
+            .clean_backdrop_curr
             .as_ref()
             .map(|(_, _, fmt)| *fmt != self.tex_format)
             .unwrap_or(true);
@@ -248,7 +255,7 @@ impl DesktopCapture {
                 self.tex_format,
             ) {
                 Ok((tex, srv)) => {
-                    self.clean_backdrop = Some((tex, srv, self.tex_format));
+                    self.clean_backdrop_curr = Some((tex, srv, self.tex_format));
                 }
                 Err(err) => {
                     log::warn!("Failed to allocate clean backdrop snapshot: {err:?}");
@@ -256,7 +263,7 @@ impl DesktopCapture {
                 }
             }
         }
-        if let Some((dst_tex, _, _)) = &self.clean_backdrop {
+        if let Some((dst_tex, _, _)) = &self.clean_backdrop_curr {
             unsafe {
                 self.context.CopyResource(dst_tex, &self.backdrop_sharp);
             }
@@ -266,8 +273,9 @@ impl DesktopCapture {
     pub fn clean_backdrop(
         &self,
     ) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)> {
-        self.clean_backdrop
+        self.clean_backdrop_prev
             .as_ref()
+            .or(self.clean_backdrop_curr.as_ref())
             .map(|(tex, srv, fmt)| (tex, srv, *fmt))
     }
 
@@ -284,6 +292,30 @@ impl DesktopCapture {
         self.duplication = None;
         self.has_frame = false;
         self.last_reinit_attempt = None;
+    }
+
+    /// Drains and discards any frames already queued in the capture pool without
+    /// copying them into `backdrop_sharp`. Called when resuming from fullscreen
+    /// yield so stale fullscreen frames never flash onto the glass bar.
+    pub fn discard_stale_frames(&mut self) -> bool {
+        if self.use_wgc {
+            if let Some(wgc) = self.wgc.as_mut() {
+                if wgc.is_running() {
+                    return wgc.drain_latest().ok().flatten().is_some();
+                }
+            }
+            return false;
+        }
+        let Some(dupl) = self.duplication.as_ref() else {
+            return false;
+        };
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_res: Option<IDXGIResource> = None;
+        if unsafe { dupl.AcquireNextFrame(0, &mut frame_info, &mut desktop_res) }.is_ok() {
+            let _release = FrameReleaseGuard { dupl };
+            return true;
+        }
+        false
     }
 
     pub fn update(&mut self, timeout_ms: u32) -> CaptureUpdate {
