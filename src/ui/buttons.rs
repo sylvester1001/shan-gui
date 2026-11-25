@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseUpEvent, ParentElement, Pixels, Point, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, rgba,
+    StatefulInteractiveElement, Styled, div, img, point, prelude::FluentBuilder, px, rgba,
 };
 
 use super::{IslandUiView, SlotAction, SlotKey, SlotPress, palette, typography::Typography};
@@ -396,21 +396,93 @@ impl IslandUiView {
         }
     }
 
+    /// Soft bottom-centered ambient aura behind the icon/label on the active tab,
+    /// replacing the old 1px white outline so the tab stays borderless and clean.
+    pub(super) fn render_active_under_glow(
+        &self,
+        is_active: bool,
+        is_uac: bool,
+        compact: bool,
+    ) -> Option<AnyElement> {
+        if !is_active && !is_uac {
+            return None;
+        }
+        let (core, aura) = if is_uac {
+            (palette::UAC_GLOW_CORE, palette::UAC_GLOW_AURA)
+        } else {
+            (palette::ACTIVE_GLOW_CORE, palette::ACTIVE_GLOW_AURA)
+        };
+        let emitter_w = if compact { px(22.0) } else { px(54.0) };
+        Some(
+            div()
+                .absolute()
+                .bottom(px(-3.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(emitter_w)
+                        .h(px(4.0))
+                        .rounded_full()
+                        .shadow(vec![
+                            BoxShadow {
+                                color: rgba(core).into(),
+                                offset: point(px(0.0), px(-2.0)),
+                                blur_radius: px(11.0),
+                                spread_radius: px(1.0),
+                            },
+                            BoxShadow {
+                                color: rgba(aura).into(),
+                                offset: point(px(0.0), px(-3.0)),
+                                blur_radius: px(22.0),
+                                spread_radius: px(3.0),
+                            },
+                        ]),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_window_indicator(
         &self,
         is_active: bool,
         is_uac: bool,
         compact_dot: bool,
     ) -> AnyElement {
-        let (w, h, color) = if is_uac {
-            (px(14.0), px(2.5), palette::INDICATOR_UAC)
+        let (w, h, color, glow) = if is_uac {
+            (
+                px(16.0),
+                px(2.5),
+                palette::INDICATOR_UAC,
+                Some(palette::INDICATOR_UAC_GLOW),
+            )
         } else if is_active {
-            (px(14.0), px(2.5), palette::INDICATOR_ACTIVE)
+            (
+                px(16.0),
+                px(2.5),
+                palette::INDICATOR_ACTIVE,
+                Some(palette::INDICATOR_ACTIVE_GLOW),
+            )
         } else if compact_dot {
-            (px(4.0), px(4.0), palette::INDICATOR_OPEN)
+            (px(4.0), px(4.0), palette::INDICATOR_OPEN, None)
         } else {
-            (px(6.0), px(2.5), palette::INDICATOR_OPEN)
+            (px(6.0), px(2.5), palette::INDICATOR_OPEN, None)
         };
+        let pill = div()
+            .w(w)
+            .h(h)
+            .rounded(px(3.0))
+            .bg(rgba(color))
+            .when_some(glow, |this, glow_col| {
+                this.shadow(vec![BoxShadow {
+                    color: rgba(glow_col).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(7.0),
+                    spread_radius: px(0.5),
+                }])
+            });
         div()
             .absolute()
             .bottom(px(2.0))
@@ -418,7 +490,7 @@ impl IslandUiView {
             .right_0()
             .flex()
             .justify_center()
-            .child(div().w(w).h(h).rounded(px(3.0)).bg(rgba(color)))
+            .child(pill)
             .into_any_element()
     }
 
@@ -472,7 +544,7 @@ impl IslandUiView {
             sized
                 .bg(active_bg)
                 .border_1()
-                .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+                .border_color(gpui::transparent_black())
         } else {
             let idle_base = sized.border_1().border_color(gpui::transparent_black());
             idle_base.bg(rgba(palette::card_background(idle_style)))
@@ -491,6 +563,7 @@ impl IslandUiView {
             .items_center()
             .gap(px(9.0))
             .overflow_hidden()
+            .children(self.render_active_under_glow(is_active, item.is_uac, false))
             .child(icon_el)
             .child(
                 div()
@@ -559,7 +632,7 @@ impl IslandUiView {
         } else if is_active {
             base.bg(active_bg)
                 .border_1()
-                .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+                .border_color(gpui::transparent_black())
         } else {
             base.bg(gpui::transparent_black())
                 .border_1()
@@ -569,6 +642,7 @@ impl IslandUiView {
         .w(px(side))
         .h(px(side))
         .rounded(px(self.card_radius()))
+        .overflow_hidden()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(pressed_bg))
         .cursor_pointer()
@@ -576,6 +650,7 @@ impl IslandUiView {
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .children(self.render_active_under_glow(is_active, group.has_uac, true))
         .child(icon_el)
         .child(self.render_window_indicator(is_active, group.has_uac, true))
         .on_hover(cx.listener(move |view, hovered, _, _| {

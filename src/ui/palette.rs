@@ -32,10 +32,16 @@ pub const RIGHT_CAPSULE_BORDER: u32 = 0xffffff14;
 pub const RIGHT_ITEM_HOVER: u32 = 0xffffff14;
 pub const RIGHT_ITEM_PRESSED: u32 = 0xffffff22;
 
-pub const INDICATOR_ACTIVE: u32 = 0x60a5faff;
+pub const INDICATOR_ACTIVE: u32 = 0x7dd3fcff;
+pub const INDICATOR_ACTIVE_GLOW: u32 = 0x60a5fa99;
+pub const ACTIVE_GLOW_CORE: u32 = 0x7cc4ff44;
+pub const ACTIVE_GLOW_AURA: u32 = 0x60a5fa24;
 pub const INDICATOR_OPEN: u32 = 0xffffffbd;
 pub const BADGE_BG: u32 = 0x0f172a7a;
 
 pub const UAC_URGENT_BG: u32 = 0xf59e0b30;
 pub const UAC_URGENT_BORDER: u32 = 0xf59e0b70;
 pub const INDICATOR_UAC: u32 = 0xf59e0bff;
+pub const INDICATOR_UAC_GLOW: u32 = 0xf59e0b88;
+pub const UAC_GLOW_CORE: u32 = 0xf59e0b44;
+pub const UAC_GLOW_AURA: u32 = 0xf59e0b20;
