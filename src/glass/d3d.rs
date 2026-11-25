@@ -300,6 +300,16 @@ impl D3DGlassRenderer {
         sharp_srv: Option<&ID3D11ShaderResourceView>,
         blur_srv: Option<&ID3D11ShaderResourceView>,
     ) -> Result<()> {
+        self.render_frame_with_overlay(params, sharp_srv, blur_srv, || {})
+    }
+
+    pub fn render_frame_with_overlay<F: FnOnce()>(
+        &self,
+        params: &GlassParamsCb,
+        sharp_srv: Option<&ID3D11ShaderResourceView>,
+        blur_srv: Option<&ID3D11ShaderResourceView>,
+        draw_overlay: F,
+    ) -> Result<()> {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -333,6 +343,9 @@ impl D3DGlassRenderer {
                 .PSSetSamplers(0, Some(&[Some(self.sampler_clamp.clone())]));
 
             self.context.Draw(3, 0);
+
+            draw_overlay();
+
             let timed = super::latency::enabled();
             let present_started = timed.then(std::time::Instant::now);
             // Sync interval 0 does not ask DXGI to queue another vsync frame.

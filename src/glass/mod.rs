@@ -3,6 +3,7 @@ mod blur;
 pub(crate) mod bridge;
 mod capture;
 mod d3d;
+pub mod fx;
 mod latency;
 pub mod params;
 mod plate;
@@ -187,6 +188,7 @@ fn render_backdrop_pass(
     run_blur: bool,
     src: Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)>,
     present_slot_ready: bool,
+    fx: Option<(&mut fx::ClickFxEngine, fx::FxSpace, Instant)>,
 ) -> bool {
     if run_blur {
         if let Some((tex, srv, fmt)) = src {
@@ -221,7 +223,24 @@ fn render_backdrop_pass(
     let sharp_srv = src.map(|(_, srv, _)| srv);
     let blur_srv = src.map(|_| blur.output_srv());
     latency::arm_present();
-    match renderer.render_frame(cb, sharp_srv, blur_srv) {
+    let res = match fx {
+        Some((engine, space, now)) => {
+            let fx_ctx = fx::FxRenderCtx {
+                space,
+                cap_origin: cb.cap_origin,
+                cap_size: cb.cap_size,
+                has_capture: src.is_some(),
+                sharp_srv,
+                blur_srv,
+                sampler_clamp: &renderer.sampler_clamp,
+            };
+            renderer.render_frame_with_overlay(cb, sharp_srv, blur_srv, || {
+                engine.render(&fx_ctx, now);
+            })
+        }
+        None => renderer.render_frame(cb, sharp_srv, blur_srv),
+    };
+    match res {
         Ok(()) => true,
         Err(err) => {
             log::warn!("render_frame failed: {err:?}");
@@ -376,6 +395,7 @@ impl GlassYieldController {
                                 true,
                                 Some(clean),
                                 true,
+                                None,
                             )
                             && !exclusive_d3d
                         {
@@ -542,6 +562,22 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         log::warn!("glass menu plate precreate failed: {err:#}");
     }
 
+    let mut click_fx = match fx::ClickFxEngine::new(&renderer.device, &renderer.context) {
+        Ok(engine) => Some(engine),
+        Err(err) => {
+            log::warn!("click FX engine init failed (continuing without click FX): {err:#}");
+            None
+        }
+    };
+    let fx_space = fx::FxSpace {
+        bar_offset_px: [
+            (bar_rect.left - glass_rect.left) as f32,
+            (bar_rect.top - glass_rect.top) as f32,
+        ],
+        win_size_px: [glass_rect.width() as f32, glass_rect.height() as f32],
+        dpi_scale: geom.scale_factor,
+    };
+
     let capture_pad_phys = (96.0 * geom.scale_factor).round().max(96.0) as i32;
     let mut capture = DesktopCapture::new(
         renderer.device.clone(),
@@ -600,16 +636,34 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         menu_plate.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading();
         let menu_active = menu_fading || menu_plate.needs_redraw();
+        let fx_tick_now = Instant::now();
+        let (fx_active, fx_clear) = click_fx
+            .as_mut()
+            .map(|engine| engine.update(fx_space, fx_tick_now))
+            .unwrap_or((false, false));
         let fast_poll = menu_active
-            || yield_ctrl.resume_settle.is_active(Instant::now())
+            || fx_active
+            || yield_ctrl.resume_settle.is_active(fx_tick_now)
             || yield_ctrl.is_awaiting_uncloak();
         capture.set_idle_wait(if fast_poll { 8 } else { 200 });
 
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
         let blur_shader_changed = blur.poll_hot_reload();
+        let fx_shader_changed = click_fx
+            .as_mut()
+            .is_some_and(|engine| engine.poll_hot_reload());
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
-        let cap = capture.update(if fast_poll { 8 } else { 16 });
+        // When click FX is running and we have a DWM-paced frame waitable, poll capture
+        // non-blockingly so particle motion locks smoothly to display refresh rate.
+        let cap_timeout = if fx_active && !renderer.waitable_obj.is_invalid() {
+            0
+        } else if fast_poll {
+            8
+        } else {
+            16
+        };
+        let cap = capture.update(cap_timeout);
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
         // immediately without rendering.
@@ -642,7 +696,12 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let should_render = !suppress_render
             && (cap.updated
                 || force_settled_render
-                || ((params_changed || glass_shader_changed || blur_shader_changed)
+                || ((params_changed
+                    || glass_shader_changed
+                    || blur_shader_changed
+                    || fx_shader_changed
+                    || fx_active
+                    || fx_clear)
                     && cap.has_frame)
                 || !rendered_initial)
             && (cap.has_frame || !rendered_initial);
@@ -660,6 +719,10 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 let src = cap
                     .has_frame
                     .then(|| (capture.tex(), capture.srv(), capture.tex_format()));
+                let fx_now = Instant::now();
+                let fx_pass = click_fx
+                    .as_mut()
+                    .map(|engine| (engine, fx_space, fx_now));
                 if render_backdrop_pass(
                     &renderer,
                     &mut blur,
@@ -669,12 +732,19 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     run_blur,
                     src,
                     true,
+                    fx_pass,
                 ) {
                     rendered_initial = true;
                     freshly_rendered = cap.has_frame;
+                    // Guard against runaway frame rates if the waitable object returned
+                    // immediately during an animation with a static desktop backdrop.
+                    if fx_active && !cap.updated && wait_started.elapsed() < Duration::from_millis(2)
+                    {
+                        let _ = unsafe { DwmFlush() };
+                    }
                 }
             }
-        } else if !cap.available && !menu_fading {
+        } else if !cap.available && !menu_fading && !fx_active {
             latency::record_unavailable_sleep();
             std::thread::sleep(Duration::from_millis(16));
         }

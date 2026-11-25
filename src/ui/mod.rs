@@ -88,6 +88,7 @@ struct TrackDrag {
     action: SlotAction,
     outside: bool,
     mode: TrackMode,
+    fx_token: u64,
 }
 
 pub struct IslandUiView {
@@ -392,9 +393,22 @@ impl IslandUiView {
         let Some(index) = slots.iter().position(|slot| slot.bounds.contains(&ev.position)) else {
             return;
         };
+        let slot_bounds = slots[index].bounds;
+        drop(slots);
         let Some(press) = self.slot_presses.get(index).cloned() else {
             return;
         };
+        let fx_token = crate::glass::fx::trigger_tab_click(
+            self.config_watcher.config().click_effect,
+            [
+                f32::from(slot_bounds.origin.x),
+                f32::from(slot_bounds.origin.y),
+                f32::from(slot_bounds.size.width),
+                f32::from(slot_bounds.size.height),
+            ],
+            self.card_radius(),
+            [f32::from(ev.position.x), f32::from(ev.position.y)],
+        );
         let mode = if self.effective_compact_icons() {
             TrackMode::Group
         } else {
@@ -412,6 +426,7 @@ impl IslandUiView {
             action: press.action,
             outside: false,
             mode,
+            fx_token,
         });
     }
 
@@ -436,6 +451,7 @@ impl IslandUiView {
         if let Some(drag) = self.drag.as_mut() {
             if !drag.dragging {
                 drag.dragging = true;
+                crate::glass::fx::cancel_tab_click(drag.fx_token);
                 hover_tip::hide_now();
                 changed = true;
             }
@@ -524,6 +540,7 @@ impl IslandUiView {
 
     fn cancel_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag.take() {
+            crate::glass::fx::cancel_tab_click(drag.fx_token);
             self.track_order = drag.snapshot;
             cx.notify();
         }

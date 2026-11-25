@@ -152,6 +152,11 @@ pub fn menu_event_raw() -> isize {
     })
 }
 
+/// Wakes the glass render loop immediately so animations do not wait behind the idle timeout.
+pub fn wake_glass_loop() {
+    signal_menu();
+}
+
 fn signal_menu() {
     let raw = menu_event_raw();
     if raw != 0 {
