@@ -25,8 +25,8 @@
 //! 8. Drag starts after the pointer moves about 6 px. Release inside that
 //!    distance keeps activate / minimize / launch. Esc restores the order from
 //!    pointer-down. A swap waits until the pointer crosses the neighbor's
-//!    midline on the layout with this icon lifted out (others close up by its
-//!    width), plus a few pixels, so a square and a long title cannot flicker.
+//!    current midline (in either direction) plus a few pixels of hysteresis, so
+//!    left and right feel symmetric and unequal widths cannot flicker.
 //!    Reflow is instant.
 //! 9. Not here: slide animation, file drop, OLE `DoDragDrop`.
 //!
@@ -121,15 +121,14 @@ pub fn past_drag_threshold(dx: f32, dy: f32) -> bool {
 
 /// Slot the dragged icon should occupy.
 ///
-/// `from` is that icon. `spans` are `(left, right)` in visual order. Lift it
-/// out and close the gap by its own width: items on the right slide left,
-/// items on the left stay. The swap line is the neighbor's midline on that
-/// layout. The pointer has to cross it by [`SWAP_HYSTERESIS_PX`].
+/// `from` is that icon. `spans` are `(left, right)` in visual order. A swap
+/// happens once the pointer crosses the adjacent neighbor's current midline
+/// plus [`SWAP_HYSTERESIS_PX`] in the direction of travel.
 ///
-/// Comparing against the midline in the current layout flickers. A 40 px
-/// square beside a 160 px title swaps as soon as the pointer passes the
-/// square, and the title's midline then lands on the other side of the
-/// pointer, so the next move swaps back.
+/// This is symmetric left-to-right and cannot oscillate even when unequal
+/// widths (e.g. a 40 px pinned square beside a 160 px title card) swap: after
+/// crossing a neighbor's midline, that neighbor moves across the dragged slot,
+/// shifting its new midline strictly away from the pointer by `from_width + gap`.
 pub fn index_at_pointer(pointer_x: f32, from: usize, spans: &[(f32, f32)]) -> usize {
     if spans.is_empty() {
         return 0;
@@ -137,7 +136,7 @@ pub fn index_at_pointer(pointer_x: f32, from: usize, spans: &[(f32, f32)]) -> us
     let origin = from.min(spans.len() - 1);
     let mut index = origin;
     while index + 1 < spans.len() {
-        let boundary = midline_with_item_removed(spans, origin, index + 1);
+        let boundary = slot_midline(spans[index + 1]);
         if pointer_x > boundary + SWAP_HYSTERESIS_PX {
             index += 1;
         } else {
@@ -148,7 +147,7 @@ pub fn index_at_pointer(pointer_x: f32, from: usize, spans: &[(f32, f32)]) -> us
         return index;
     }
     while index > 0 {
-        let boundary = midline_with_item_removed(spans, origin, index - 1);
+        let boundary = slot_midline(spans[index - 1]);
         if pointer_x < boundary - SWAP_HYSTERESIS_PX {
             index -= 1;
         } else {
@@ -158,19 +157,8 @@ pub fn index_at_pointer(pointer_x: f32, from: usize, spans: &[(f32, f32)]) -> us
     index
 }
 
-/// Neighbor midline once `from` is lifted out of the row.
-///
-/// Slots left of `from` do not move. Slots to the right slide left by
-/// `from`'s width plus the gap that followed it.
-fn midline_with_item_removed(spans: &[(f32, f32)], from: usize, neighbor: usize) -> f32 {
-    let (left, right) = spans[neighbor];
-    let mid = (left + right) * 0.5;
-    if neighbor < from {
-        return mid;
-    }
-    let width = spans[from].1 - spans[from].0;
-    let gap = spans[from + 1].0 - spans[from].1;
-    mid - width - gap
+fn slot_midline((left, right): (f32, f32)) -> f32 {
+    (left + right) * 0.5
 }
 
 /// Move the atom at `from` to `to`. Both indexes are visual slots.
@@ -841,56 +829,75 @@ mod tests {
         assert!(!past_drag_threshold(4.0, 4.0));
         assert!(past_drag_threshold(5.0, 4.0));
 
-        // Equal 10 px slots, 4 px gaps. With the dragged slot lifted out, the
-        // remaining midlines are 5 and 19.
-        let spans = [(0.0, 10.0), (14.0, 24.0), (28.0, 38.0)];
-        assert_eq!(index_at_pointer(4.0, 0, &spans), 0);
-        assert_eq!(index_at_pointer(5.0 + SWAP_HYSTERESIS_PX, 0, &spans), 0);
+        // Equal 160 px slots, 6 px gaps. Midlines are 80, 246, 412.
+        let spans = [(0.0, 160.0), (166.0, 326.0), (332.0, 492.0)];
+        // Clicking and dragging inside the right half of slot 0 must NOT swap early.
+        assert_eq!(index_at_pointer(120.0, 0, &spans), 0);
+        assert_eq!(index_at_pointer(155.0, 0, &spans), 0);
+        assert_eq!(index_at_pointer(246.0 + SWAP_HYSTERESIS_PX, 0, &spans), 0);
         assert_eq!(
-            index_at_pointer(5.0 + SWAP_HYSTERESIS_PX + 0.5, 0, &spans),
+            index_at_pointer(246.0 + SWAP_HYSTERESIS_PX + 0.5, 0, &spans),
             1
         );
         assert_eq!(
-            index_at_pointer(19.0 + SWAP_HYSTERESIS_PX + 0.5, 0, &spans),
+            index_at_pointer(412.0 + SWAP_HYSTERESIS_PX + 0.5, 0, &spans),
             2
         );
-        assert_eq!(index_at_pointer(40.0, 0, &spans), 2);
+        assert_eq!(index_at_pointer(500.0, 0, &spans), 2);
+
+        // Symmetric going left from slot 1 across slot 0's midline (80).
+        assert_eq!(index_at_pointer(200.0, 1, &spans), 1);
+        assert_eq!(index_at_pointer(80.0 - SWAP_HYSTERESIS_PX, 1, &spans), 1);
+        assert_eq!(
+            index_at_pointer(80.0 - SWAP_HYSTERESIS_PX - 0.5, 1, &spans),
+            0
+        );
     }
 
     #[test]
     fn unequal_widths_do_not_oscillate_at_the_boundary() {
         // Pinned square (40 px) beside an unpinned title (160 px), 4 px gap.
         let square_then_long = [(100.0, 140.0), (144.0, 304.0)];
-        // After the square moves right, the title slides left by 40 + 4.
-        // Its midline on that layout is 180. That is the swap line.
         let long_then_square = [(100.0, 260.0), (264.0, 304.0)];
-        let line = 180.0;
         let gap = 142.0;
 
-        // The old test swapped once the pointer passed the square's own
-        // midline (120). That is still left of the title, and the next
-        // layout's midline (180) then sat on the other side of the pointer.
+        // Dragging square right crosses title's current midline (224) + hysteresis.
+        let right_line = 224.0;
         assert_eq!(index_at_pointer(120.0, 0, &square_then_long), 0);
         assert_eq!(index_at_pointer(gap, 0, &square_then_long), 0);
         assert_eq!(index_at_pointer(gap, 1, &square_then_long), 1);
-
-        // Sitting on the swap line keeps whichever order is already showing.
-        assert_eq!(index_at_pointer(line, 0, &square_then_long), 0);
-        assert_eq!(index_at_pointer(line, 1, &long_then_square), 1);
-
-        // One pixel past the line is still inside the hysteresis.
-        assert_eq!(index_at_pointer(line + 1.0, 0, &square_then_long), 0);
-        assert_eq!(index_at_pointer(line - 1.0, 1, &long_then_square), 1);
-
-        // Crossing the line by the hysteresis swaps once, then the same
-        // pointer on the new layout does not swap back.
-        let forward = line + SWAP_HYSTERESIS_PX + 1.0;
+        assert_eq!(index_at_pointer(right_line, 0, &square_then_long), 0);
+        assert_eq!(
+            index_at_pointer(right_line + SWAP_HYSTERESIS_PX, 0, &square_then_long),
+            0
+        );
+        let forward = right_line + SWAP_HYSTERESIS_PX + 1.0;
         assert_eq!(index_at_pointer(forward, 0, &square_then_long), 1);
+        // After swapping, title sits at 100..260 (midline 180); same pointer stays at 1.
         assert_eq!(index_at_pointer(forward, 1, &long_then_square), 1);
 
-        let back = line - SWAP_HYSTERESIS_PX - 1.0;
+        // Dragging square back left crosses title's current midline (180) - hysteresis.
+        let left_line = 180.0;
+        assert_eq!(index_at_pointer(left_line, 1, &long_then_square), 1);
+        assert_eq!(
+            index_at_pointer(left_line - SWAP_HYSTERESIS_PX, 1, &long_then_square),
+            1
+        );
+        let back = left_line - SWAP_HYSTERESIS_PX - 1.0;
         assert_eq!(index_at_pointer(back, 1, &long_then_square), 0);
+        // After swapping back, title sits at 144..304 (midline 224); same pointer stays at 0.
         assert_eq!(index_at_pointer(back, 0, &square_then_long), 0);
+
+        // Dragging long title (100..260) right past square (264..304, midline 284):
+        // clicking/dragging in title's right half (e.g. 220..260) stays at 0 until 284 + hysteresis.
+        assert_eq!(index_at_pointer(240.0, 0, &long_then_square), 0);
+        assert_eq!(
+            index_at_pointer(284.0 + SWAP_HYSTERESIS_PX, 0, &long_then_square),
+            0
+        );
+        let long_forward = 284.0 + SWAP_HYSTERESIS_PX + 1.0;
+        assert_eq!(index_at_pointer(long_forward, 0, &long_then_square), 1);
+        assert_eq!(index_at_pointer(long_forward, 1, &square_then_long), 1);
     }
 
     #[test]
