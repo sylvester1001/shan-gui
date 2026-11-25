@@ -773,6 +773,8 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
         if let Some(top) = state.tops.get(hot).copied() {
             let inset_x = (state.spacing.hover_inset_x * state.scale).round() as i32;
             let inset_y = (state.spacing.hover_inset_y * state.scale).round() as i32;
+            let corner_radius =
+                hover_corner_radius(state.corners, state.spacing) * state.scale.max(1.0);
             fill_glass_pill(
                 &mut pixels,
                 width,
@@ -781,7 +783,8 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
                 top + inset_y,
                 width - inset_x,
                 top + state.row_h - inset_y,
-                state.scale,
+                corner_radius,
+                state.corners.power,
             );
         }
     }
@@ -887,8 +890,37 @@ fn fill_rect(
     }
 }
 
-/// Smooth anti-aliased full-pill glass highlight with a delicate specular rim,
-/// modeled on Apple's Liquid Glass menu selection capsule.
+/// Inner hover corner radius concentric with the menu's outer squircle.
+fn hover_corner_radius(corners: CornerShape, spacing: MenuSpacing) -> f32 {
+    let inset = spacing.hover_inset_x.max(spacing.pad_y + spacing.hover_inset_y);
+    (corners.radius - inset).max(6.0)
+}
+
+fn sd_squircle_raw(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
+    let q = [p[0].abs() - b[0] + r, p[1].abs() - b[1] + r];
+    let qp = [q[0].max(0.0), q[1].max(0.0)];
+    let p_exp = n.clamp(2.0, 6.0);
+    let sum = qp[0].powf(p_exp) + qp[1].powf(p_exp);
+    let corner = if sum > 0.0 {
+        sum.powf(1.0 / p_exp)
+    } else {
+        0.0
+    };
+    q[0].max(q[1]).min(0.0) + corner - r
+}
+
+fn sd_squircle_box(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
+    let d = sd_squircle_raw(p, b, r, n);
+    let eps = 0.5;
+    let gx =
+        sd_squircle_raw([p[0] + eps, p[1]], b, r, n) - sd_squircle_raw([p[0] - eps, p[1]], b, r, n);
+    let gy =
+        sd_squircle_raw([p[0], p[1] + eps], b, r, n) - sd_squircle_raw([p[0], p[1] - eps], b, r, n);
+    let g_len = (gx * gx + gy * gy).sqrt();
+    if g_len > 1e-4 { d / g_len.max(0.5) } else { d }
+}
+
+/// Smooth anti-aliased borderless squircle highlight matching the menu's corner curve.
 #[allow(clippy::too_many_arguments)]
 fn fill_glass_pill(
     pixels: &mut [u32],
@@ -898,7 +930,8 @@ fn fill_glass_pill(
     top: i32,
     right: i32,
     bottom: i32,
-    scale: f32,
+    corner_radius: f32,
+    corner_power: f32,
 ) {
     let l = left.max(0);
     let t = top.max(0);
@@ -915,33 +948,23 @@ fn fill_glass_pill(
     let half_y = (bf - tf) * 0.5;
     let cx = (lf + rf) * 0.5;
     let cy = (tf + bf) * 0.5;
-    let radius = half_x.min(half_y);
-    let rim_w = (1.15 * scale.max(1.0)).max(1.0);
+    let radius = corner_radius.clamp(0.0, half_x.min(half_y));
+    const HOVER_FILL_ALPHA: f32 = 0.14;
 
     for y in t..b {
         let py = y as f32 + 0.5;
-        let y_frac = ((py - tf) / (bf - tf).max(1.0)).clamp(0.0, 1.0);
         for x in l..r {
             let px = x as f32 + 0.5;
-            let qx = (px - cx).abs() - half_x + radius;
-            let qy = (py - cy).abs() - half_y + radius;
-            let d = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
+            let d = sd_squircle_box([px - cx, py - cy], [half_x, half_y], radius, corner_power);
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov <= 0.001 {
                 continue;
             }
-            // Translucent luminous glass fill (slightly brighter near the top).
-            let fill_a = (0.145 - 0.035 * y_frac) * cov;
-            // Delicate 1px specular rim strongest along the upper arc.
-            let depth = (-d).max(0.0);
-            let rim = (1.0 - (depth / rim_w).clamp(0.0, 1.0)) * cov;
-            let rim_a = rim * (0.22 - 0.12 * y_frac);
-            let total_a = (fill_a + rim_a * (1.0 - fill_a)).clamp(0.0, 1.0);
-            let a = (total_a * 255.0).round() as u32;
+            let a = (HOVER_FILL_ALPHA * cov * 255.0).round() as u32;
             if a == 0 {
                 continue;
             }
-            // Premultiplied crisp white glass highlight.
+            // Premultiplied borderless translucent highlight.
             let src = a | (a << 8) | (a << 16) | (a << 24);
             let dst = pixels[(y * width + x) as usize];
             pixels[(y * width + x) as usize] = over(src, dst);
@@ -1252,5 +1275,27 @@ mod tests {
             update_pointer_hover(&mut last, &mut inside, (165, 405), rect, |_| Some(0)),
             None
         );
+    }
+
+    #[test]
+    fn hover_highlight_is_borderless_and_concentric_with_menu_corners() {
+        let corners = crate::theme::menu_corners();
+        let spacing = crate::theme::menu_spacing();
+        let radius = hover_corner_radius(corners, spacing);
+        let pill_half_h = (spacing.row - spacing.hover_inset_y * 2.0) * 0.5;
+        assert!(radius < pill_half_h);
+        assert!((radius - 10.0).abs() < 1e-4);
+
+        let w = 160;
+        let h = 40;
+        let mut pixels = vec![0u32; (w * h) as usize];
+        fill_glass_pill(&mut pixels, w, h, 8, 5, 152, 35, radius, corners.power);
+
+        let center_a = pixels[(20 * w + 80) as usize] >> 24;
+        assert!(center_a > 0);
+        // Borderless fill: no pixel along the perimeter may be brighter than the center fill.
+        for px in &pixels {
+            assert!((px >> 24) <= center_a);
+        }
     }
 }
