@@ -175,8 +175,8 @@ float4 ps_main(VSOut inp) : SV_Target {
     // -------------------------------------------------------------------------
     // 1. Expanding silky liquid-glass wavefront ring
     // -------------------------------------------------------------------------
-    float t_wave = saturate(progress / 0.78);
-    float r_ease = 1.0 - pow(1.0 - t_wave, 2.35);
+    float t_wave = saturate(progress / 0.90);
+    float r_ease = 1.0 - pow(1.0 - t_wave, 2.25);
     float wave_r = r_ease * max_radius;
 
     float2 rel_o = inp.pos.xy - origin_px;
@@ -186,7 +186,7 @@ float4 ps_main(VSOut inp) : SV_Target {
     float dr = dist - wave_r;
 
     float ring_env = smoothstep(0.0, 0.055, progress)
-                   * smoothstep(0.92, 0.56, progress)
+                   * smoothstep(0.96, 0.62, progress)
                    * fade_mul;
 
     // Wavefront width & organic Gaussian surface profile (like a water ripple dome).
@@ -257,27 +257,26 @@ float4 ps_main(VSOut inp) : SV_Target {
     float lobe_raw = saturate(0.50 + 0.28 * h_w1 + 0.16 * h_w2) * 0.62 + n_edge * 0.38;
     float lobe = smoothstep(0.20, 0.86, lobe_raw);
 
-    // Undulating inward penetration depth: pinches crisp (~2.2px) in troughs, swells plush (~13.5px) in lobes!
-    float rim_depth = lerp(2.2, 13.5, lobe) * dpi;
+    // Undulating inward penetration depth: pinches nearly invisible (~1.8px) in troughs,
+    // swells plush (~14px) in liquid refractive lobes.
+    float rim_depth = lerp(1.8, 14.0, lobe) * dpi;
     float rim_plush = exp(-inner_dist / max(rim_depth, 1.0));
 
-    // Crisp 1.2px beveled glass edge line (also varies gently in brightness with the caustic waves).
-    float rim_stroke = exp(-inner_dist / (1.25 * dpi));
+    // Soft glass-chamfer highlight (broken by caustic troughs so it never forms a rigid outline).
+    float rim_chamfer = exp(-inner_dist / (1.8 * dpi));
 
-    // Wave-to-edge coupling: ignites where the expanding ripple reaches the perimeter,
-    // then leaves undulating refractive caustics glowing along the beveled edges as it exhales.
-    float hit_w = 20.0 * dpi;
-    float rim_hit = exp(-(dr * dr) / (2.0 * hit_w * hit_w));
-    float swept = smoothstep(wave_r + 14.0 * dpi, wave_r - 22.0 * dpi, dist);
-    float afterglow_env = smoothstep(0.0, 0.14, progress)
-                        * smoothstep(1.0, 0.58, progress)
-                        * fade_mul;
+    // Pure traveling local wake along the border: ignites only as the wave brushes past
+    // and fades away immediately behind the passing crest (zero static full-box retention).
+    float edge_sigma = (dr > 0.0) ? (12.0 * dpi) : (32.0 * dpi);
+    float edge_env = smoothstep(0.0, 0.05, progress)
+                   * smoothstep(1.0, 0.72, progress)
+                   * fade_mul;
+    float traveling_edge = exp(-(dr * dr) / (2.0 * edge_sigma * edge_sigma)) * edge_env;
 
-    // Modulate edge brightness by the undulating caustic lobes (thick lobes glow warmer/richer,
-    // pinched troughs stay delicate & dark so the edge reads as refracted glass light).
-    float lobe_bright = lerp(0.24, 1.25, lobe);
-    float border_lit = saturate(rim_hit * 0.68 * ring_env + swept * 0.34 * afterglow_env) * lerp(0.45, 1.15, lobe);
-    float plush_lit  = saturate(rim_hit * 0.36 * ring_env + swept * 0.24 * afterglow_env) * lobe_bright;
+    // Modulate strictly by undulating caustic lobes (zero floor in troughs -> fluid broken light).
+    float lobe_peak = pow(lobe, 1.55);
+    float border_lit = traveling_edge * lobe_peak * 0.95;
+    float plush_lit  = traveling_edge * lerp(0.10, 1.25, lobe);
 
     // -------------------------------------------------------------------------
     // 4. Whisper-thin micro-starlight dust in the inner wake
@@ -298,10 +297,10 @@ float4 ps_main(VSOut inp) : SV_Target {
         base_tint  * ((wave_band * 0.11 + ripple_echo * 0.08) * ring_env)
       + core_white * ((wave_crest * 0.14 + caustic_spec * 0.16) * ring_env);
 
-    // Undulating beveled rim caustics: velvety, organic, restrained luminance.
+    // Undulating traveling rim caustics: velvety, fluid, never a closed static border.
     float3 rim_light =
-        core_white * (rim_stroke * border_lit * 0.34)
-      + base_tint  * (rim_plush  * plush_lit  * 0.22);
+        core_white * (rim_chamfer * border_lit * 0.22)
+      + base_tint  * (rim_plush   * plush_lit  * 0.26);
 
     float3 dust_light = core_white * (dust * 0.18);
 
