@@ -154,6 +154,8 @@ struct MenuState {
     origin_y: i32,
     scale: f32,
     hot: Option<usize>,
+    last_cursor: (i32, i32),
+    pointer_inside: bool,
     callback: Option<Box<dyn FnOnce(usize) + Send>>,
     seen_active: bool,
     baseline_fg: isize,
@@ -381,6 +383,23 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         .round()
         .min(content.width() as f32 * 0.5)
         .min(content.height() as f32 * 0.5);
+    let mut initial_cursor = POINT::default();
+    let has_cursor = unsafe { GetCursorPos(&mut initial_cursor) }.is_ok();
+    let last_cursor = if has_cursor {
+        (initial_cursor.x, initial_cursor.y)
+    } else {
+        (i32::MIN, i32::MIN)
+    };
+    let pointer_inside = has_cursor
+        && point_in_rect(
+            last_cursor,
+            (
+                content.left,
+                content.top,
+                content.left + content.width().max(1),
+                content.top + content.height().max(1),
+            ),
+        );
     let mut state = MenuState {
         rows,
         tops: measured.tops,
@@ -393,6 +412,8 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         origin_y: content.top,
         scale,
         hot: None,
+        last_cursor,
+        pointer_inside,
         callback: Some(on_select),
         seen_active: false,
         baseline_fg: 0,
@@ -407,7 +428,9 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         corners: look.corners,
         spacing: look.spacing,
     };
-    state.hot = first_enabled(&state.rows);
+    if pointer_inside {
+        state.hot = row_hover(&state, last_cursor.1 - state.origin_y);
+    }
 
     unsafe {
         if !is_current_token(token) {
@@ -586,10 +609,6 @@ fn work_area(anchor: &MenuAnchor) -> PhysRect {
         right: anchor.button.right + 4000,
         bottom: anchor.bar_top.max(anchor.button.bottom),
     })
-}
-
-fn first_enabled(rows: &[GlassRow]) -> Option<usize> {
-    rows.iter().position(|row| !row.separator && row.enabled)
 }
 
 fn display_label(row: &GlassRow) -> String {
@@ -1008,24 +1027,70 @@ fn track_leave(hwnd: HWND) {
     }
 }
 
+fn point_in_rect((x, y): (i32, i32), (left, top, right, bottom): (i32, i32, i32, i32)) -> bool {
+    x >= left && x < right && y >= top && y < bottom
+}
+
+/// Coordinates pointer hover with keyboard `Up`/`Down` selection.
+///
+/// Returns `Some(next_hot)` only when the pointer actually moved inside the menu
+/// or left the menu after having been inside. Stationary pointers (or pointer
+/// jitter outside the menu) return `None` so keyboard selection is never wiped
+/// by the 16ms `WM_TIMER` tick or synthetic `WM_MOUSEMOVE` messages.
+fn update_pointer_hover(
+    last_cursor: &mut (i32, i32),
+    pointer_inside: &mut bool,
+    cursor: (i32, i32),
+    rect: (i32, i32, i32, i32),
+    row_at_y: impl FnOnce(i32) -> Option<usize>,
+) -> Option<Option<usize>> {
+    if cursor == *last_cursor {
+        return None;
+    }
+    *last_cursor = cursor;
+    let inside = point_in_rect(cursor, rect);
+    if inside {
+        *pointer_inside = true;
+        Some(row_at_y(cursor.1 - rect.1))
+    } else if *pointer_inside {
+        *pointer_inside = false;
+        Some(None)
+    } else {
+        None
+    }
+}
+
 fn refresh_hover_from_cursor(hwnd: HWND, state: &mut MenuState) {
     let mut cursor = POINT::default();
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return;
     }
-    let inside = cursor.x >= state.origin_x
-        && cursor.x < state.origin_x + state.width
-        && cursor.y >= state.origin_y
-        && cursor.y < state.origin_y + state.height;
-    if !inside {
-        set_hover(state, None);
-        return;
+    let rect = (
+        state.origin_x,
+        state.origin_y,
+        state.origin_x + state.width,
+        state.origin_y + state.height,
+    );
+    let mut last_cursor = state.last_cursor;
+    let mut pointer_inside = state.pointer_inside;
+    let next = update_pointer_hover(
+        &mut last_cursor,
+        &mut pointer_inside,
+        (cursor.x, cursor.y),
+        rect,
+        |_| {
+            let mut client = cursor;
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut client);
+            }
+            row_hover(state, client.y)
+        },
+    );
+    state.last_cursor = last_cursor;
+    state.pointer_inside = pointer_inside;
+    if let Some(next_hot) = next {
+        set_hover(state, next_hot);
     }
-    let mut client = cursor;
-    unsafe {
-        let _ = ScreenToClient(hwnd, &mut client);
-    }
-    set_hover(state, row_hover(state, client.y));
 }
 
 enum WndAction {
@@ -1062,12 +1127,14 @@ unsafe extern "system" fn menu_wndproc(
         match msg {
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
-                let (_, y) = point_of(lparam);
-                set_hover(state, row_hover(state, y));
+                refresh_hover_from_cursor(hwnd, state);
                 WndAction::None
             }
             WM_MOUSELEAVE => {
-                set_hover(state, None);
+                if state.pointer_inside {
+                    state.pointer_inside = false;
+                    set_hover(state, None);
+                }
                 WndAction::None
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
@@ -1188,5 +1255,60 @@ unsafe extern "system" fn menu_wndproc(
             dispatch_menu_callback(id, callback);
             LRESULT(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_or_outside_pointer_preserves_keyboard_selection() {
+        let rect = (100, 200, 320, 360);
+        let mut last = (150, 400); // below the menu (on the taskbar tab)
+        let mut inside = false;
+
+        // Timer poll while pointer hasn't moved outside must not clear keyboard hot row.
+        assert_eq!(
+            update_pointer_hover(&mut last, &mut inside, (150, 400), rect, |_| Some(0)),
+            None
+        );
+        assert!(!inside);
+
+        // Minor pointer jitter while staying outside must also preserve keyboard hot row.
+        assert_eq!(
+            update_pointer_hover(&mut last, &mut inside, (151, 400), rect, |_| Some(0)),
+            None
+        );
+        assert!(!inside);
+
+        // Moving pointer inside takes over hover cleanly.
+        assert_eq!(
+            update_pointer_hover(&mut last, &mut inside, (160, 240), rect, |y| {
+                Some((y / 32) as usize)
+            }),
+            Some(Some(1))
+        );
+        assert!(inside);
+
+        // Stationary pointer inside (after user presses Down/Up) must NOT snap back.
+        assert_eq!(
+            update_pointer_hover(&mut last, &mut inside, (160, 240), rect, |_| Some(1)),
+            None
+        );
+        assert!(inside);
+
+        // Leaving the menu clears hover once.
+        assert_eq!(
+            update_pointer_hover(&mut last, &mut inside, (160, 400), rect, |_| Some(0)),
+            Some(None)
+        );
+        assert!(!inside);
+
+        // Continuing outside after leaving preserves any subsequent keyboard selection.
+        assert_eq!(
+            update_pointer_hover(&mut last, &mut inside, (165, 405), rect, |_| Some(0)),
+            None
+        );
     }
 }
