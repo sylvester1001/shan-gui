@@ -28,24 +28,19 @@ pub fn enumerate_taskbar_windows(
 ) -> Vec<TaskWindowItem> {
     let self_pid = unsafe { GetCurrentProcessId() };
     let fg = unsafe { GetForegroundWindow() };
+    let fg_is_own =
+        !fg.is_invalid() && ((fg.0 as isize) == self_ui_hwnd_raw || is_own_process_window(fg));
 
-    if !fg.is_invalid() && !is_own_process_window(fg) {
+    if !fg.is_invalid() && !fg_is_own {
         set_last_external_fg(fg.0 as isize);
     }
 
-    // Only highlight a window as active if it is currently foreground, OR our own bar
-    // momentarily took focus while clicking and the last external foreground points to it.
-    let active_hwnd_raw = if !fg.is_invalid() && (fg.0 as isize) == self_ui_hwnd_raw {
-        let last = last_external_fg();
-        let last_hwnd = HWND(last as *mut _);
-        if last != 0 && unsafe { IsWindow(Some(last_hwnd)) }.as_bool() {
-            last
-        } else {
-            0
-        }
-    } else {
-        fg.0 as isize
-    };
+    // Keep the last external foreground window highlighted while focus sits on our
+    // own taskbar UI or any of its popup/glass menus so opening or switching menus
+    // never flickers the active tab's highlight and indicator bar.
+    let last = if fg_is_own { last_external_fg() } else { 0 };
+    let last_valid = last != 0 && unsafe { IsWindow(Some(HWND(last as *mut _))) }.as_bool();
+    let active_hwnd_raw = resolve_active_hwnd(fg.0 as isize, fg_is_own, last, last_valid);
 
     struct CollectCtx {
         self_pid: u32,
@@ -165,6 +160,23 @@ fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
     }
 }
 
+fn resolve_active_hwnd(
+    fg_raw: isize,
+    fg_is_own: bool,
+    last_external_raw: isize,
+    last_external_valid: bool,
+) -> isize {
+    if fg_raw != 0 && fg_is_own {
+        if last_external_raw != 0 && last_external_valid {
+            last_external_raw
+        } else {
+            0
+        }
+    } else {
+        fg_raw
+    }
+}
+
 fn is_ignored_shell_window(class_name: &str) -> bool {
     matches!(
         class_name,
@@ -176,4 +188,22 @@ fn is_ignored_shell_window(class_name: &str) -> bool {
             | "ApplicationManager_ImmersiveShellWindow"
             | "TopLevelWindowForOverflowXamlIsland"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_process_menu_focus_preserves_last_external_active_window() {
+        // Normal external foreground window is highlighted directly.
+        assert_eq!(resolve_active_hwnd(0x100, false, 0x200, true), 0x100);
+        // Own-process bar or glass menu keeps the last valid external foreground active.
+        assert_eq!(resolve_active_hwnd(0x300, true, 0x100, true), 0x100);
+        // If that last external window was closed, nothing is highlighted.
+        assert_eq!(resolve_active_hwnd(0x300, true, 0x100, false), 0);
+        assert_eq!(resolve_active_hwnd(0x300, true, 0, false), 0);
+        // Null foreground yields no active window.
+        assert_eq!(resolve_active_hwnd(0, false, 0x100, true), 0);
+    }
 }
