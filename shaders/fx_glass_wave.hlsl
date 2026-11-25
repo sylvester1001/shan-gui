@@ -85,31 +85,6 @@ float hash21(uint2 p) {
     return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
-float vnoise(float2 x) {
-    float2 i = floor(x);
-    float2 f = frac(x);
-    float2 u = f * f * (3.0 - 2.0 * f);
-
-    uint2 ui = uint2(i + 32768.0);
-    float a = hash21(ui + uint2(0u, 0u));
-    float b = hash21(ui + uint2(1u, 0u));
-    float c = hash21(ui + uint2(0u, 1u));
-    float d = hash21(ui + uint2(1u, 1u));
-
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
-
-float fbm2(float2 p) {
-    float v = 0.0;
-    float amp = 0.56;
-    for (int i = 0; i < 3; ++i) {
-        v += amp * vnoise(p);
-        p = float2(p.x * 1.58 - p.y * 1.12, p.x * 1.12 + p.y * 1.58) + float2(5.7, 11.3);
-        amp *= 0.46;
-    }
-    return v;
-}
-
 float3 sampleBackdrop(float2 p_px, float sharp_mix) {
     float2 uv = (cap_origin + p_px) / max(cap_size, float2(1.0, 1.0));
     float3 blur_c = backdrop_blur.SampleLevel(linear_clamp, uv, 0).rgb;
@@ -243,23 +218,18 @@ float4 ps_main(VSOut inp) : SV_Target {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Undulating Organic Edge Caustic Lobes (1:1 with glass-bevel reference!)
+    // 3. Clean, Broad Undulating Edge Caustics (serene glass-bevel swells)
     // -------------------------------------------------------------------------
-    // Perimeter-aware coordinates so the edge glow swells inward in smooth liquid lobes
-    // and pinches thin in troughs — never a rigid uniform border stripe.
-    float aspect = clamp(tab_size.x / max(tab_size.y, 1.0), 1.0, 5.5);
-    float2 edge_p = float2(uv.x * (2.2 + aspect * 0.85), uv.y * 2.4);
+    // Use 2 broad low-frequency harmonic swells (~1.5 gentle lobes across the tab,
+    // zero high-frequency noisy lumps) so the edge stays crystal-clean on a compact tab.
+    float s1 = sin(uv.x * 4.6 - age_secs * 2.5 + uv.y * 1.5 + click_seed);
+    float s2 = cos(uv.x * 7.2 + age_secs * 1.7 - uv.y * 2.2 + click_seed * 1.4);
+    float lobe_raw = saturate(0.54 + 0.30 * s1 + 0.14 * s2);
+    float lobe = smoothstep(0.18, 0.88, lobe_raw);
 
-    // Combine organic FBM + traveling harmonic waves so edge lobes visibly ripple & breathe.
-    float n_edge = fbm2(edge_p + float2(-age_secs * 1.35 + click_seed, age_secs * 0.75));
-    float h_w1   = sin(edge_p.x * 3.1 - age_secs * 5.2 + edge_p.y * 2.3 + click_seed);
-    float h_w2   = cos(edge_p.x * 5.4 + age_secs * 3.6 - edge_p.y * 3.8 + click_seed * 1.7);
-    float lobe_raw = saturate(0.50 + 0.28 * h_w1 + 0.16 * h_w2) * 0.62 + n_edge * 0.38;
-    float lobe = smoothstep(0.20, 0.86, lobe_raw);
-
-    // Undulating inward penetration depth: pinches nearly invisible (~1.8px) in troughs,
-    // swells plush (~14px) in liquid refractive lobes.
-    float rim_depth = lerp(1.8, 14.0, lobe) * dpi;
+    // Gentle inward penetration depth (2.4px in quiet troughs .. 8.5px in smooth swells)
+    // so the glow hugs the glass bevel cleanly without encroaching on icon/title text.
+    float rim_depth = lerp(2.4, 8.5, lobe) * dpi;
     float rim_plush = exp(-inner_dist / max(rim_depth, 1.0));
 
     // Soft glass-chamfer highlight (broken by caustic troughs so it never forms a rigid outline).
@@ -273,10 +243,10 @@ float4 ps_main(VSOut inp) : SV_Target {
                    * fade_mul;
     float traveling_edge = exp(-(dr * dr) / (2.0 * edge_sigma * edge_sigma)) * edge_env;
 
-    // Modulate strictly by undulating caustic lobes (zero floor in troughs -> fluid broken light).
-    float lobe_peak = pow(lobe, 1.55);
-    float border_lit = traveling_edge * lobe_peak * 0.95;
-    float plush_lit  = traveling_edge * lerp(0.10, 1.25, lobe);
+    // Smooth modulation by broad caustic swells (zero floor in troughs -> fluid broken light).
+    float lobe_peak = pow(lobe, 1.45);
+    float border_lit = traveling_edge * lobe_peak * 0.90;
+    float plush_lit  = traveling_edge * lerp(0.14, 1.15, lobe);
 
     // -------------------------------------------------------------------------
     // 4. Whisper-thin micro-starlight dust in the inner wake
@@ -297,10 +267,10 @@ float4 ps_main(VSOut inp) : SV_Target {
         base_tint  * ((wave_band * 0.11 + ripple_echo * 0.08) * ring_env)
       + core_white * ((wave_crest * 0.14 + caustic_spec * 0.16) * ring_env);
 
-    // Undulating traveling rim caustics: velvety, fluid, never a closed static border.
+    // Broad, clean traveling rim caustics: velvety, fluid, never muddy or noisy.
     float3 rim_light =
-        core_white * (rim_chamfer * border_lit * 0.22)
-      + base_tint  * (rim_plush   * plush_lit  * 0.26);
+        core_white * (rim_chamfer * border_lit * 0.18)
+      + base_tint  * (rim_plush   * plush_lit  * 0.20);
 
     float3 dust_light = core_white * (dust * 0.18);
 
