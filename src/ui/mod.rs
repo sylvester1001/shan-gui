@@ -37,6 +37,7 @@ mod buttons;
 mod focus;
 pub(crate) mod palette;
 mod right_zone;
+mod settings;
 pub(crate) mod typography;
 
 use focus::{
@@ -167,6 +168,7 @@ impl IslandUiView {
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(150)).await;
+                let mut open_settings_req = false;
                 let ok = this
                     .update(cx, |view, cx| {
                         use crate::taskbar::menu::diag;
@@ -185,13 +187,14 @@ impl IslandUiView {
                         if take_bar_config_dirty() {
                             cfg_changed |= view.config_watcher.reload_from_disk();
                         }
-                        let (toggle_takeover_req, quit_req) = take_bar_menu_actions();
-                        if quit_req {
+                        let actions = take_bar_menu_actions();
+                        if actions.quit {
                             crate::taskbar::shell_bar::restore_native_taskbar();
                             cx.quit();
                             return;
                         }
-                        if toggle_takeover_req {
+                        open_settings_req = actions.open_settings;
+                        if actions.toggle_takeover {
                             crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
                         }
                         if cfg_changed {
@@ -213,7 +216,7 @@ impl IslandUiView {
                         diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                         if fs_resumed
                             || cfg_changed
-                            || toggle_takeover_req
+                            || actions.toggle_takeover
                             || sys_changed
                             || win_changed
                             || search_changed
@@ -225,6 +228,9 @@ impl IslandUiView {
                     .is_ok();
                 if !ok {
                     break;
+                }
+                if open_settings_req {
+                    let _ = cx.update(settings::open_or_focus);
                 }
             }
         })
@@ -543,11 +549,24 @@ impl IslandUiView {
 
     pub(super) fn menu_look(&self) -> crate::theme::MenuLook {
         let cfg = self.config_watcher.config();
-        crate::theme::menu_look(
-            cfg.font_preset,
-            cfg.cjk_font_weight,
-            cfg.inactive_card_style,
-        )
+        crate::theme::menu_look(cfg.font_preset, cfg.cjk_font_weight)
+    }
+
+    fn menu_anchor_for_point(&self, at: Point<Pixels>) -> MenuAnchor {
+        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        let scale = self.scale_factor.max(1.0);
+        let x = origin_x + (f32::from(at.x) * scale).round() as i32;
+        let bar_h = (self.bar_height * scale).round().max(1.0) as i32;
+        MenuAnchor {
+            button: PhysRect {
+                left: x,
+                top: origin_y,
+                right: x + 1,
+                bottom: origin_y + bar_h,
+            },
+            bar_top: origin_y,
+            scale,
+        }
     }
 
     pub(super) fn menu_anchor_for_click(
@@ -792,19 +811,19 @@ impl Render for IslandUiView {
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(|view, ev: &MouseUpEvent, _, _| {
+                    hover_tip::hide_now();
+                    let anchor = view.menu_anchor_for_point(ev.position);
+                    let look = view.menu_look();
                     crate::taskbar::menu::diag::trace("ui", || {
                         format!(
-                            "root rclick pos=({:.1},{:.1})",
+                            "root rclick pos=({:.1},{:.1}) anchor_x={} bar_top={}",
                             f32::from(ev.position.x),
-                            f32::from(ev.position.y)
+                            f32::from(ev.position.y),
+                            anchor.button.left,
+                            anchor.bar_top
                         )
                     });
-                    request_bar_settings_menu(
-                        view.config_watcher.config_path(),
-                        view.config_watcher.config().clone(),
-                        view.config_watcher.sys_settings(),
-                        view.sys_status.takeover_active,
-                    );
+                    request_bar_settings_menu(view.sys_status.takeover_active, anchor, look);
                 }),
             );
 

@@ -1178,7 +1178,7 @@ mod tests {
             corner_px: 24.0,
             corner_power: 2.8,
             scale: 1.5,
-            material: crate::theme::light(crate::config::InactiveCardStyle::SoftCharcoal),
+            material: crate::theme::light(),
             content_hwnd: 0,
         }
     }

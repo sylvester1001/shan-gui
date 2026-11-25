@@ -8,10 +8,7 @@
 //! eliminating per-click thread spawn races and polling waits.
 
 use std::cell::RefCell;
-use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicIsize, Ordering},
-};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -46,21 +43,19 @@ use windows::{
 use super::diag;
 use super::hit::{HitRow, RowKind, hover_row};
 use super::place::{MenuAnchor, gap_px, inflate, place_menu};
-use super::popup::{claim_menu_token, is_current_token, release_menu_token, wait_native_popup_closed};
+use super::popup::{claim_menu_token, is_current_token, release_menu_token};
 use super::text::{self, LabelPaint};
 use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_OPEN_MENU: u32 = WM_APP + 0x21;
-const WM_APP_DISMISS_MENU: u32 = WM_APP + 0x22;
 
 use crate::theme::{CornerShape, Material, MenuLook, MenuSpacing};
 use crate::ui::typography::MenuFonts;
 
 const TIMER_TICK: usize = 1;
 
-static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
 
@@ -70,45 +65,6 @@ struct OpenRequest {
     anchor: MenuAnchor,
     look: MenuLook,
     on_select: Box<dyn FnOnce(usize) + Send + 'static>,
-}
-
-/// Requests the currently open glass menu (if any) to close so a new menu can open cleanly.
-pub(super) fn dismiss_active_menu() {
-    if let Ok(mut pending) = PENDING_OPEN.lock() {
-        *pending = None;
-    }
-    if let Some(&raw) = HOST_HWND.get() {
-        if raw != 0 {
-            let host = HWND(raw as *mut core::ffi::c_void);
-            unsafe {
-                if IsWindow(Some(host)).as_bool() {
-                    let _ = PostMessageW(Some(host), WM_APP_DISMISS_MENU, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn has_live_menu() -> bool {
-    let raw = ACTIVE_MENU_HWND.load(Ordering::Acquire);
-    if raw == 0 {
-        return false;
-    }
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    unsafe {
-        if IsWindow(Some(hwnd)).as_bool() {
-            true
-        } else {
-            let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
-            false
-        }
-    }
-}
-
-fn clear_active_hwnd(raw: isize) {
-    if raw != 0 {
-        let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
-    }
 }
 
 #[derive(Clone)]
@@ -178,7 +134,6 @@ struct ActiveMenu {
 
 impl Drop for ActiveMenu {
     fn drop(&mut self) {
-        clear_active_hwnd(self.hwnd.0 as isize);
         if self.state.generation != 0 {
             bridge::publish_close_if_gen(self.state.generation);
         }
@@ -276,10 +231,6 @@ unsafe extern "system" fn host_wndproc(
             }
             LRESULT(0)
         }
-        WM_APP_DISMISS_MENU => {
-            close_active_menu("dismiss_request");
-            LRESULT(0)
-        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -332,13 +283,6 @@ pub(super) fn open_glass_menu<F>(
 fn handle_open_request(req: OpenRequest) {
     // Synchronously close any prior glass menu on this same host thread before opening.
     close_active_menu("superseded");
-    if !wait_native_popup_closed(req.token) {
-        diag::trace("glass_menu", || {
-            format!("token={} superseded before open", req.token)
-        });
-        release_menu_token(req.token);
-        return;
-    }
     if let Err(err) = show_menu(req) {
         diag::trace("glass_menu", || format!("show_menu error: {err:#}"));
         log::warn!("glass menu failed: {err:#}");
@@ -467,7 +411,6 @@ fn show_menu(req: OpenRequest) -> Result<()> {
             }
         };
         let raw_hwnd = hwnd.0 as isize;
-        ACTIVE_MENU_HWND.store(raw_hwnd, Ordering::Release);
         // Input-only invisible hit carrier: exclude from capture via affinity too so
         // it never affects WGC even before any list refresh (the visible menu is on
         // `LiquidGlassMenuPlate`, which stays `WDA_NONE` and visible to screenshots).
@@ -634,8 +577,8 @@ fn close_active_menu(reason: &str) {
             active.state.seen_active
         )
     });
-    // Drop `ActiveMenu` before destroying the HWND so `bridge::publish_close_if_gen`,
-    // `clear_active_hwnd`, and `release_menu_token` run cleanly with no RefCell borrow held.
+    // Drop `ActiveMenu` before destroying the HWND so `bridge::publish_close_if_gen`
+    // and `release_menu_token` run cleanly with no RefCell borrow held.
     drop(active);
     unsafe {
         if IsWindow(Some(hwnd)).as_bool() {
@@ -1106,7 +1049,6 @@ unsafe extern "system" fn menu_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_DESTROY {
-        clear_active_hwnd(hwnd.0 as isize);
         return LRESULT(0);
     }
     let mut handled = true;

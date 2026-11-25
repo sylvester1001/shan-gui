@@ -18,10 +18,6 @@ pub struct MenuAnchor {
 /// Logical pixels between the bar's top edge and the menu's bottom edge.
 pub const MENU_GAP_LOGICAL_PX: f32 = 8.0;
 
-/// Fade in and out. Opacity only.
-#[allow(dead_code)]
-pub const MENU_FADE_MS: u64 = 150;
-
 pub fn gap_px(scale: f32) -> i32 {
     (MENU_GAP_LOGICAL_PX * scale.max(1.0)).round().max(1.0) as i32
 }
@@ -147,13 +143,5 @@ mod tests {
         assert_eq!(gap_px(1.0), 8);
         assert_eq!(gap_px(1.5), 12);
         assert_eq!(gap_px(2.0), 16);
-    }
-
-    #[test]
-    fn fade_duration_matches_the_glass_clock() {
-        assert_eq!(
-            MENU_FADE_MS,
-            crate::glass::anim::DEFAULT_FADE.as_millis() as u64
-        );
     }
 }

@@ -6,7 +6,7 @@
 //! Corner shape lives here. The bar, the menu, and later windows read
 //! [`corners`] unless that choice is changed on purpose.
 
-use crate::config::{InactiveCardStyle, UiFontPreset};
+use crate::config::UiFontPreset;
 use crate::ui::palette;
 use crate::ui::typography::{MenuFonts, menu_fonts};
 
@@ -36,16 +36,11 @@ pub struct Material {
     pub style_clear: f32,
     pub inner_glow: f32,
     pub text: u32,
-    /// Secondary labels. No menu row uses this yet; later windows will.
+    /// Secondary labels. Reserved for the upcoming settings window.
     #[allow(dead_code)]
     pub text_secondary: u32,
     pub text_disabled: u32,
     pub separator: u32,
-    #[allow(dead_code)]
-    pub hover: u32,
-    /// Multiplier on `hover`'s alpha. The RGB stays the bar button fill.
-    #[allow(dead_code)]
-    pub hover_strength: f32,
     pub shadow_sigma: f32,
     pub shadow_alpha: f32,
     /// Positive moves the shadow down. Negative leaves more of it above the plate.
@@ -83,9 +78,9 @@ pub struct MenuLook {
     pub spacing: MenuSpacing,
 }
 
-pub fn menu_look(preset: UiFontPreset, cjk_weight: u16, card: InactiveCardStyle) -> MenuLook {
+pub fn menu_look(preset: UiFontPreset, cjk_weight: u16) -> MenuLook {
     MenuLook {
-        material: light(card),
+        material: light(),
         fonts: menu_fonts(preset, cjk_weight),
         corners: menu_corners(),
         spacing: menu_spacing(),
@@ -110,11 +105,6 @@ pub fn menu_corners() -> CornerShape {
 
 /// Inner controls use the same squircle, pulled in so a circular GPUI radius
 /// meets the bar's outer corner.
-#[allow(dead_code)]
-pub fn control_corner_radius() -> f32 {
-    control_corner_radius_from(corners().radius)
-}
-
 pub fn control_corner_radius_from(outer: f32) -> f32 {
     (outer * 0.58).clamp(8.5, 13.0)
 }
@@ -141,14 +131,7 @@ pub fn plate_outset_px(material: Material, scale: f32) -> i32 {
     (shadow_pad(material) * scale.max(1.0)).round().max(1.0) as i32
 }
 
-/// Same RGB as `color`, with alpha multiplied by `strength`.
-#[allow(dead_code)]
-pub fn with_strength(color: u32, strength: f32) -> u32 {
-    let alpha = ((color & 0xff) as f32 * strength).round() as u32;
-    (color & 0xffff_ff00) | alpha.min(255)
-}
-
-pub fn light(card: InactiveCardStyle) -> Material {
+pub fn light() -> Material {
     Material {
         tint: [1.0, 1.0, 1.0, 0.04],
         blur_radius: 2.0,
@@ -169,8 +152,6 @@ pub fn light(card: InactiveCardStyle) -> Material {
         text_secondary: palette::TEXT_SECONDARY,
         text_disabled: dim(palette::TEXT_SECONDARY),
         separator: 0xffffff22,
-        hover: palette::card_background(card),
-        hover_strength: 2.2,
         shadow_sigma: 22.0,
         shadow_alpha: 0.20,
         shadow_offset_y: 6.0,
@@ -180,7 +161,7 @@ pub fn light(card: InactiveCardStyle) -> Material {
     }
 }
 
-/// Not selected by any window yet.
+/// Reserved for the upcoming dark glass theme switch.
 #[allow(dead_code)]
 pub fn dark() -> Material {
     Material {
@@ -203,8 +184,6 @@ pub fn dark() -> Material {
         text_secondary: 0xe4e4e7b0,
         text_disabled: 0xe4e4e766,
         separator: 0xffffff22,
-        hover: 0xffffff18,
-        hover_strength: 2.2,
         shadow_sigma: 24.0,
         shadow_alpha: 0.26,
         shadow_offset_y: 6.0,
@@ -212,54 +191,6 @@ pub fn dark() -> Material {
         noise: 0.004,
         light_dir: [-0.62, -0.78],
     }
-}
-
-/// Point-in-squircle using the same superellipse as `shaders/glass.hlsl`.
-#[allow(dead_code)]
-pub fn in_squircle(
-    x: f32,
-    y: f32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-    power: f32,
-) -> bool {
-    let half_x = (right - left) * 0.5;
-    let half_y = (bottom - top) * 0.5;
-    if half_x <= 0.0 || half_y <= 0.0 {
-        return false;
-    }
-    let r = radius.min(half_x).min(half_y).max(0.0);
-    let rel = [x - (left + right) * 0.5, y - (top + bottom) * 0.5];
-    sd_squircle_box(rel, [half_x, half_y], r, power) <= 0.0
-}
-
-#[allow(dead_code)]
-fn sd_squircle_raw(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
-    let q = [p[0].abs() - b[0] + r, p[1].abs() - b[1] + r];
-    let qp = [q[0].max(0.0), q[1].max(0.0)];
-    let p_exp = n.clamp(2.0, 6.0);
-    let sum = qp[0].powf(p_exp) + qp[1].powf(p_exp);
-    let corner = if sum > 0.0 {
-        sum.powf(1.0 / p_exp)
-    } else {
-        0.0
-    };
-    q[0].max(q[1]).min(0.0) + corner - r
-}
-
-#[allow(dead_code)]
-fn sd_squircle_box(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
-    let d = sd_squircle_raw(p, b, r, n);
-    let eps = 0.5;
-    let gx =
-        sd_squircle_raw([p[0] + eps, p[1]], b, r, n) - sd_squircle_raw([p[0] - eps, p[1]], b, r, n);
-    let gy =
-        sd_squircle_raw([p[0], p[1] + eps], b, r, n) - sd_squircle_raw([p[0], p[1] - eps], b, r, n);
-    let g_len = (gx * gx + gy * gy).sqrt();
-    if g_len > 1e-4 { d / g_len.max(0.5) } else { d }
 }
 
 fn dim(color: u32) -> u32 {
@@ -272,31 +203,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn light_hover_is_the_bar_card_fill() {
-        assert_eq!(
-            light(InactiveCardStyle::SoftCharcoal).hover,
-            palette::card_background(InactiveCardStyle::SoftCharcoal)
-        );
-        assert_eq!(
-            light(InactiveCardStyle::ClearMist).hover,
-            palette::card_background(InactiveCardStyle::ClearMist)
-        );
-        assert_ne!(
-            light(InactiveCardStyle::SoftCharcoal).hover,
-            light(InactiveCardStyle::ClearMist).hover
-        );
-        let light = light(InactiveCardStyle::SoftCharcoal);
+    fn light_text_hierarchy_is_distinct() {
+        let light = light();
         assert_eq!(light.text_secondary, palette::TEXT_SECONDARY);
         assert_ne!(light.text, light.text_secondary);
         assert_ne!(light.text_disabled, light.text_secondary);
-        let painted = with_strength(light.hover, light.hover_strength);
-        assert_eq!(painted & 0xffff_ff00, light.hover & 0xffff_ff00);
-        assert!(painted & 0xff > light.hover & 0xff);
     }
 
     #[test]
     fn light_glass_is_volume_liquid_glass_with_a_soft_shadow() {
-        let light = light(InactiveCardStyle::SoftCharcoal);
+        let light = light();
         assert!(light.tint[3] <= 0.25);
         assert!(light.blur_radius <= 8.0);
         assert!(light.saturation > 1.2);
@@ -313,26 +229,5 @@ mod tests {
             crate::layout::BarLayout::default().corner_radius,
             corners().radius
         );
-    }
-
-    #[test]
-    fn squircle_corners_are_not_a_plain_circle() {
-        let radius = 16.0;
-        let left = 0.0;
-        let top = 0.0;
-        let right = 80.0;
-        let bottom = 40.0;
-        assert!(in_squircle(
-            40.0, 20.0, left, top, right, bottom, radius, 2.8
-        ));
-        assert!(!in_squircle(
-            -4.0, -4.0, left, top, right, bottom, radius, 2.8
-        ));
-        // Near the corner, off the diagonal: a circle cuts this off and the
-        // bar's 2.8 squircle still contains it.
-        let x = 78.0;
-        let y = 32.0;
-        assert!(in_squircle(x, y, left, top, right, bottom, radius, 2.8));
-        assert!(!in_squircle(x, y, left, top, right, bottom, radius, 2.0));
     }
 }

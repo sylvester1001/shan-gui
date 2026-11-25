@@ -92,8 +92,8 @@ fn planned_row(
     let row = match action {
         TrackMenuAction::RestoreOrMaximize => {
             let label = match windows.first().and_then(|window| window_chrome(window.0)) {
-                Some((iconic, zoomed)) if iconic || zoomed => "还原 (Restore)",
-                _ => "最大化 (Maximize)",
+                Some((iconic, zoomed)) if iconic || zoomed => "还原",
+                _ => "最大化",
             };
             GlassRow::item(id, label, true, false)
         }
@@ -102,18 +102,14 @@ fn planned_row(
                 .first()
                 .and_then(|window| window_chrome(window.0))
                 .is_some_and(|(iconic, _)| iconic);
-            GlassRow::item(id, "最小化 (Minimize)", !iconic, false)
+            GlassRow::item(id, "最小化", !iconic, false)
         }
-        TrackMenuAction::Close => GlassRow::item(id, "关闭窗口 (Close)", true, false),
-        TrackMenuAction::OpenNew => GlassRow::item(id, "打开新窗口 (New window)", true, false),
-        TrackMenuAction::Pin => GlassRow::item(id, "固定到任务栏 (Pin to taskbar)", true, false),
-        TrackMenuAction::Unpin => {
-            GlassRow::item(id, "从任务栏取消固定 (Unpin from taskbar)", true, false)
-        }
-        TrackMenuAction::MinimizeAll => {
-            GlassRow::item(id, "全部最小化 (Minimize all)", true, false)
-        }
-        TrackMenuAction::CloseAll => GlassRow::item(id, "全部关闭 (Close all)", true, false),
+        TrackMenuAction::Close => GlassRow::item(id, "关闭窗口", true, false),
+        TrackMenuAction::OpenNew => GlassRow::item(id, "打开新窗口", true, false),
+        TrackMenuAction::Pin => GlassRow::item(id, "固定到任务栏", true, false),
+        TrackMenuAction::Unpin => GlassRow::item(id, "从任务栏取消固定", true, false),
+        TrackMenuAction::MinimizeAll => GlassRow::item(id, "全部最小化", true, false),
+        TrackMenuAction::CloseAll => GlassRow::item(id, "全部关闭", true, false),
         TrackMenuAction::ActivateWindow(index) => {
             let (_, title, is_active) = windows.get(index)?;
             GlassRow::item(id, truncate_menu_label(title, 52), true, *is_active)
@@ -263,18 +259,8 @@ pub fn request_group_window_picker(
         ));
     }
     rows.push(GlassRow::separator());
-    rows.push(GlassRow::item(
-        CMD_MINIMIZE_ALL,
-        "全部最小化 (Minimize all)",
-        true,
-        false,
-    ));
-    rows.push(GlassRow::item(
-        CMD_CLOSE_ALL,
-        "全部关闭 (Close all)",
-        true,
-        false,
-    ));
+    rows.push(GlassRow::item(CMD_MINIMIZE_ALL, "全部最小化", true, false));
+    rows.push(GlassRow::item(CMD_CLOSE_ALL, "全部关闭", true, false));
 
     let cmd_entries = entries;
     glass_menu::open_glass_menu(rows, anchor, look, move |cmd| match cmd {
