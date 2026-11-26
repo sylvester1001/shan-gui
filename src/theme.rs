@@ -113,14 +113,14 @@ pub const fn bar_glass_override(kind: GlassThemeKind) -> BarGlassOverride {
             legibility_mode: 1.0,
         },
         GlassThemeKind::Clear => BarGlassOverride {
-            // Preserves user's crystal-clear glass_params.toml while guarding extreme bright pixels at 0ms.
+            // Preserves user's crystal-clear glass_params.toml while gently rolling off extreme #FFF.
             tint: None,
             saturation: None,
             brightness: None,
             blur_min: 0.0,
             rim_intensity_mul: 1.0,
             sheen_mul: 1.0,
-            legibility_mode: -0.62,
+            legibility_mode: -0.35,
         },
     }
 }
