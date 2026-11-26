@@ -254,18 +254,16 @@ float4 ps_main(VSOut inp) : SV_Target {
     float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
     if (legibility_mode < -0.01) {
         float strength = saturate(-legibility_mode);
-        // DarkSmoked (~1.0) starts compressing softly above 0.26 so #FFF becomes sleek obsidian (~0.36).
-        // Clear (~0.62) leaves dark/mid pixels (< 0.54) 100% untouched and smoothly dims ONLY bright/white
-        // pixels on the exact same GPU frame (0ms lag, zero whole-bar theme jumping).
-        float lo = lerp(0.72, 0.26, strength);
-        float hi = lerp(0.98, 0.88, strength);
-        float bright_excess = smoothstep(lo, hi, post_luma);
-        float target_luma = lerp(0.56, 0.36, strength);
-        float scale = (post_luma > 1e-4) ? min(1.0, lerp(post_luma, target_luma, bright_excess) / post_luma) : 1.0;
-        // Neutral-density attenuation preserves rich chroma (avoids muddy gray).
-        col *= lerp(1.0, scale, saturate(0.62 + 0.38 * strength));
-        // Whisper of deep cool-obsidian body only on extreme white highlights.
-        col = lerp(col, float3(0.06, 0.075, 0.11), bright_excess * strength * 0.22);
+        // Strictly monotonic C1 soft-knee highlight compression (df/dx > 0 everywhere):
+        // eliminates non-monotonic solarization halos around window edges and drop shadows.
+        float knee = lerp(0.76, 0.20, strength);
+        float ceil_luma = lerp(0.84, 0.42, strength);
+        float span = max(ceil_luma - knee, 0.04);
+        float mapped_luma = (post_luma <= knee)
+            ? post_luma
+            : knee + span * tanh((post_luma - knee) / span);
+        float scale = (post_luma > 1e-4) ? (mapped_luma / post_luma) : 1.0;
+        col *= scale;
     } else if (legibility_mode > 0.01) {
         float strength = saturate(legibility_mode);
         // LightFrosted (~1.0) softly lifts dark pixels below 0.62 into airy bright frost (~0.62).
