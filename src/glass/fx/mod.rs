@@ -87,6 +87,8 @@ pub(crate) struct FxRenderCtx<'a> {
     pub sharp_srv: Option<&'a ID3D11ShaderResourceView>,
     pub blur_srv: Option<&'a ID3D11ShaderResourceView>,
     pub sampler_clamp: &'a ID3D11SamplerState,
+    /// Theme-adapted highlight tint for click effects (3D water-ripple refraction stays unchanged).
+    pub wave_tint: [f32; 4],
 }
 
 /// Common interface implemented by each standalone click effect.

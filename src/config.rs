@@ -44,6 +44,16 @@ pub enum InactiveCardStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClickEffectKind {
     None,
     #[default]
@@ -118,6 +128,8 @@ pub struct BarConfig {
     pub combine_mode: CombineMode,
     pub inactive_card_style: InactiveCardStyle,
     #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
     pub click_effect: ClickEffectKind,
     pub font_preset: UiFontPreset,
     pub cjk_font_weight: u16,
@@ -144,6 +156,7 @@ impl Default for BarConfig {
             alignment: TaskbarAlignment::Inherit,
             combine_mode: CombineMode::Inherit,
             inactive_card_style: InactiveCardStyle::SoftCharcoal,
+            theme: ThemeMode::System,
             click_effect: ClickEffectKind::GlassWave,
             font_preset: UiFontPreset::Auto,
             cjk_font_weight: 400,

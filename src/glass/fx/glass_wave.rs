@@ -34,7 +34,7 @@ const FALLBACK_HLSL: &str = include_str!("../../../shaders/fx_glass_wave.hlsl");
 
 const MAX_ACTIVE_BURSTS: usize = 8;
 const CANCEL_FADE_SECS: f32 = 0.14;
-/// Neutral luminous silver-white tint (parameterized so future themes/presets can tint easily).
+#[cfg(test)]
 const DEFAULT_TINT: [f32; 4] = [0.95, 0.98, 1.0, 1.0];
 
 #[repr(C)]
@@ -71,7 +71,6 @@ struct GlassWaveBurst {
     max_radius: f32,
     corner_r: f32,
     dpi_scale: f32,
-    tint_rgb_a: [f32; 4],
 }
 
 impl GlassWaveBurst {
@@ -111,7 +110,6 @@ impl GlassWaveBurst {
             max_radius,
             corner_r: trigger.corner_radius_px,
             dpi_scale: dpi,
-            tint_rgb_a: DEFAULT_TINT,
         }
     }
 
@@ -134,7 +132,7 @@ impl GlassWaveBurst {
         }
     }
 
-    fn to_gpu(&self, now: Instant) -> Option<GlassWaveBurstGpu> {
+    fn to_gpu(&self, now: Instant, tint_rgb_a: [f32; 4]) -> Option<GlassWaveBurstGpu> {
         let age = now.saturating_duration_since(self.started).as_secs_f32();
         let fade_mul = self.cancel_fade(now);
         if fade_mul <= 0.002 || age >= self.total_dur {
@@ -142,7 +140,7 @@ impl GlassWaveBurst {
         }
         Some(GlassWaveBurstGpu {
             tab_rect: self.tab_rect,
-            tint_rgb_a: self.tint_rgb_a,
+            tint_rgb_a,
             origin_px: self.origin_px,
             progress: (age / self.total_dur).clamp(0.0, 1.0),
             age_secs: age,
@@ -308,7 +306,7 @@ impl TabClickEffect for GlassWaveEffect {
             if self.scratch.len() >= MAX_ACTIVE_BURSTS {
                 break;
             }
-            if let Some(gpu) = burst.to_gpu(now) {
+            if let Some(gpu) = burst.to_gpu(now, ctx.wave_tint) {
                 self.scratch.push(gpu);
             }
         }
@@ -483,13 +481,13 @@ mod tests {
         assert!(burst.max_radius > 140.0);
 
         let mid = burst
-            .to_gpu(t0 + Duration::from_millis(260))
+            .to_gpu(t0 + Duration::from_millis(260), DEFAULT_TINT)
             .expect("burst should be active mid-sweep");
         assert!(mid.progress > 0.35 && mid.progress < 0.60);
 
         let after_end = t0 + Duration::from_secs(1);
         assert!(!burst.is_alive(after_end));
-        assert!(burst.to_gpu(after_end).is_none());
+        assert!(burst.to_gpu(after_end, DEFAULT_TINT).is_none());
     }
 
     #[test]

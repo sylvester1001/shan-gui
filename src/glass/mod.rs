@@ -115,13 +115,20 @@ fn build_glass_cb(
         style_clear: 0.0,
         opacity: 1.0,
         noise: 0.0,
-        _pad: 0.0,
+        legibility_mode: 0.0,
     };
-    apply_params_to_cb(&mut cb, p, scale, false);
+    apply_params_to_cb(&mut cb, p, scale, false, bridge::current_theme());
     cb
 }
 
-fn apply_params_to_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_capture: bool) {
+fn apply_params_to_cb(
+    cb: &mut GlassParamsCb,
+    p: &GlassParams,
+    scale: f32,
+    has_capture: bool,
+    theme_kind: crate::theme::GlassThemeKind,
+) {
+    let ov = crate::theme::bar_glass_override(theme_kind);
     cb.has_capture = if has_capture { 1.0 } else { 0.0 };
     cb.debug_view = p.debug_view;
     cb.bezel = p.bezel * scale;
@@ -131,19 +138,19 @@ fn apply_params_to_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_c
     cb.lens_sign = p.lens_sign;
     cb.ca = p.ca;
     cb.sharp_mix = p.sharp_mix;
-    cb.saturation = p.saturation;
-    cb.brightness = p.brightness;
-    cb.tint = p.tint;
+    cb.saturation = ov.saturation.unwrap_or(p.saturation);
+    cb.brightness = ov.brightness.unwrap_or(p.brightness);
+    cb.tint = ov.tint.unwrap_or(p.tint);
     cb.light_dir = p.light_dir;
     cb.rim_width = p.rim_width * scale;
     cb.spec_power = p.spec_power;
-    cb.rim_intensity = p.rim_intensity;
+    cb.rim_intensity = p.rim_intensity * ov.rim_intensity_mul;
     cb.inner_glow = p.inner_glow;
     cb.shadow_sigma = p.shadow_sigma * scale;
     cb.shadow_alpha = p.shadow_alpha;
     cb.shadow_offset_y = p.shadow_offset_y * scale;
     cb.dpi_scale = scale;
-    cb.sheen_alpha = p.sheen_alpha;
+    cb.sheen_alpha = p.sheen_alpha * ov.sheen_mul;
     // The squircle is shared with menus. The toml field does not override it.
     cb.corner_power = crate::theme::corners().power;
     cb.style_clear = if p.glass_style == GlassStyle::Clear {
@@ -151,6 +158,7 @@ fn apply_params_to_cb(cb: &mut GlassParamsCb, p: &GlassParams, scale: f32, has_c
     } else {
         0.0
     };
+    cb.legibility_mode = ov.legibility_mode;
 }
 
 fn apply_glass_fullscreen_zorder(glass_hwnd: HWND, ui_hwnd: HWND, yield_to_fs: bool) {
@@ -185,20 +193,23 @@ fn render_backdrop_pass(
     cb: &mut GlassParamsCb,
     params: &GlassParams,
     scale: f32,
+    theme_kind: crate::theme::GlassThemeKind,
     run_blur: bool,
     src: Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)>,
     present_slot_ready: bool,
     fx: Option<(&mut fx::ClickFxEngine, fx::FxSpace, Instant)>,
 ) -> bool {
+    let ov = crate::theme::bar_glass_override(theme_kind);
     if run_blur {
         if let Some((tex, srv, fmt)) = src {
+            let blur_r = params.blur_radius.max(ov.blur_min) * scale;
             if let Err(err) = blur.run(
                 tex,
                 srv,
                 fmt,
                 &renderer.sampler_clamp,
                 &renderer.blend_state,
-                params.blur_radius * scale,
+                blur_r,
             ) {
                 log::warn!("Dual Kawase blur failed: {err:?}");
             }
@@ -219,7 +230,7 @@ fn render_backdrop_pass(
         return false;
     }
 
-    apply_params_to_cb(cb, params, scale, src.is_some());
+    apply_params_to_cb(cb, params, scale, src.is_some(), theme_kind);
     let sharp_srv = src.map(|(_, srv, _)| srv);
     let blur_srv = src.map(|_| blur.output_srv());
     latency::arm_present();
@@ -233,6 +244,7 @@ fn render_backdrop_pass(
                 sharp_srv,
                 blur_srv,
                 sampler_clamp: &renderer.sampler_clamp,
+                wave_tint: crate::theme::click_fx_tint(theme_kind),
             };
             renderer.render_frame_with_overlay(cb, sharp_srv, blur_srv, || {
                 engine.render(&fx_ctx, now);
@@ -392,6 +404,7 @@ impl GlassYieldController {
                                 cb,
                                 params,
                                 scale,
+                                bridge::current_theme(),
                                 true,
                                 Some(clean),
                                 true,
@@ -596,6 +609,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         capture.tex_format(),
     )?;
 
+    let mut last_theme = bridge::current_theme();
+
     let mut params_watcher = ParamsWatcher::new("glass_params.toml");
     let mut cb = build_glass_cb(
         glass_rect,
@@ -653,12 +668,17 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let fx_shader_changed = click_fx
             .as_mut()
             .is_some_and(|engine| engine.poll_hot_reload());
+        let theme_kind = bridge::current_theme();
+        let theme_changed = theme_kind != last_theme;
+        if theme_changed {
+            last_theme = theme_kind;
+        }
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
         // When click FX is running and we have a DWM-paced frame waitable, poll capture
         // non-blockingly so particle motion locks smoothly to display refresh rate.
         let cap_timeout = if fx_active && !renderer.waitable_obj.is_invalid() {
             0
-        } else if fast_poll {
+        } else if fast_poll || theme_changed {
             8
         } else {
             16
@@ -689,7 +709,11 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
 
         let run_blur = cap.has_frame
-            && (cap.updated || force_settled_render || params_changed || blur_shader_changed);
+            && (cap.updated
+                || force_settled_render
+                || params_changed
+                || blur_shader_changed
+                || theme_changed);
         // Never overwrite an already-rendered glass frame with an empty `has_capture = 0` frame
         // while `DuplicateOutput` is re-acquiring its first post-fullscreen desktop frame, and
         // hold rendering during the brief post-fullscreen settle window.
@@ -700,6 +724,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     || glass_shader_changed
                     || blur_shader_changed
                     || fx_shader_changed
+                    || theme_changed
                     || fx_active
                     || fx_clear)
                     && cap.has_frame)
@@ -729,6 +754,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     &mut cb,
                     params_watcher.params(),
                     geom.scale_factor,
+                    theme_kind,
                     run_blur,
                     src,
                     true,

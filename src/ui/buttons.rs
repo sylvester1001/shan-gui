@@ -10,7 +10,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, img, point, prelude::FluentBuilder, px, rgba,
 };
 
-use super::{IslandUiView, SlotAction, SlotKey, SlotPress, palette, typography::Typography};
+use super::{IslandUiView, SlotAction, SlotKey, SlotPress, typography::Typography};
 use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
@@ -30,7 +30,7 @@ use crate::{
 
 impl IslandUiView {
     pub(super) fn start_logo(&self) -> impl IntoElement {
-        let ink = rgba(palette::TEXT_PRIMARY);
+        let ink = rgba(self.ui_palette().text_primary);
         let pane = || div().w(px(6.6)).h(px(6.6)).rounded(px(0.8)).bg(ink);
         div()
             .flex()
@@ -69,8 +69,9 @@ impl IslandUiView {
         grabbed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hover_bg: Hsla = rgba(palette::ICON_HOVER_BG).into();
-        let active_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
+        let pal = self.ui_palette();
+        let hover_bg: Hsla = rgba(pal.icon_hover_bg).into();
+        let active_bg: Hsla = rgba(pal.icon_pressed_bg).into();
         let action = item.action.clone();
         let menu_action = action.clone();
         let tip_label = item.label.clone();
@@ -92,7 +93,10 @@ impl IslandUiView {
                     }
                 }
                 PinnedAction::Search => {
-                    if let Some(path) = search_icon_png(self.search_open, self.light_theme) {
+                    if let Some(path) = search_icon_png(
+                        self.search_open,
+                        self.resolved_glass_theme().uses_dark_ink(),
+                    ) {
                         self.file_icon(&path, 20.0)
                     } else {
                         self.fluent_glyph('\u{E721}', 16.0)
@@ -108,7 +112,7 @@ impl IslandUiView {
                 }
                 PinnedAction::LaunchPin(_) => div()
                     .text_size(px(20.0))
-                    .text_color(rgba(palette::TEXT_PRIMARY))
+                    .text_color(rgba(pal.text_primary))
                     .child("📁")
                     .into_any_element(),
             }
@@ -133,7 +137,7 @@ impl IslandUiView {
             }))
             .when(grabbed, |this| {
                 this.border_1()
-                    .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+                    .border_color(rgba(pal.pill_grab_border))
             });
         let button = if gesture {
             button
@@ -380,17 +384,18 @@ impl IslandUiView {
                 .next()
                 .map(|c| c.to_uppercase().to_string())
                 .unwrap_or_else(|| "?".to_string());
+            let pal = self.ui_palette();
             div()
                 .w(px(size_px))
                 .h(px(size_px))
                 .rounded(px(5.0))
-                .bg(rgba(palette::RIGHT_CAPSULE_BG))
+                .bg(rgba(pal.right_capsule_bg))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .text_xs()
-                .text_color(rgba(palette::TEXT_PRIMARY))
+                .text_color(rgba(pal.text_primary))
                 .child(initial)
                 .into_any_element()
         }
@@ -407,10 +412,11 @@ impl IslandUiView {
         if !is_active && !is_uac {
             return None;
         }
+        let pal = self.ui_palette();
         let (core, aura) = if is_uac {
-            (palette::UAC_GLOW_CORE, palette::UAC_GLOW_AURA)
+            (pal.uac_glow_core, pal.uac_glow_aura)
         } else {
-            (palette::ACTIVE_GLOW_CORE, palette::ACTIVE_GLOW_AURA)
+            (pal.active_glow_core, pal.active_glow_aura)
         };
         let emitter_w = if compact { px(22.0) } else { px(54.0) };
         Some(
@@ -451,24 +457,25 @@ impl IslandUiView {
         is_uac: bool,
         compact_dot: bool,
     ) -> AnyElement {
+        let pal = self.ui_palette();
         let (w, h, color, glow) = if is_uac {
             (
                 px(16.0),
                 px(2.5),
-                palette::INDICATOR_UAC,
-                Some(palette::INDICATOR_UAC_GLOW),
+                pal.indicator_uac,
+                Some(pal.indicator_uac_glow),
             )
         } else if is_active {
             (
                 px(16.0),
                 px(2.5),
-                palette::INDICATOR_ACTIVE,
-                Some(palette::INDICATOR_ACTIVE_GLOW),
+                pal.indicator_active,
+                Some(pal.indicator_active_glow),
             )
         } else if compact_dot {
-            (px(4.0), px(4.0), palette::INDICATOR_OPEN, None)
+            (px(4.0), px(4.0), pal.indicator_open, None)
         } else {
-            (px(6.0), px(2.5), palette::INDICATOR_OPEN, None)
+            (px(6.0), px(2.5), pal.indicator_open, None)
         };
         let pill = div()
             .w(w)
@@ -511,14 +518,15 @@ impl IslandUiView {
         let menu_window = item.clone();
         let menu_pin = pinned;
 
+        let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(if is_active {
-            palette::PILL_ACTIVE_HOVER_BG
+            pal.pill_active_hover_bg
         } else {
-            palette::PILL_HOVER_BG
+            pal.pill_hover_bg
         })
         .into();
-        let pressed_bg: Hsla = rgba(palette::PILL_PRESSED_BG).into();
-        let active_bg: Hsla = rgba(palette::PILL_ACTIVE_BG).into();
+        let pressed_bg: Hsla = rgba(pal.pill_pressed_bg).into();
+        let active_bg: Hsla = rgba(pal.pill_active_bg).into();
 
         let icon_el = self.render_app_icon(&item.icon, &item.title, 24.0);
         let sized = if centered {
@@ -537,9 +545,9 @@ impl IslandUiView {
 
         let styled = if item.is_uac {
             sized
-                .bg(rgba(palette::UAC_URGENT_BG))
+                .bg(rgba(pal.uac_urgent_bg))
                 .border_1()
-                .border_color(rgba(palette::UAC_URGENT_BORDER))
+                .border_color(rgba(pal.uac_urgent_border))
         } else if is_active {
             sized
                 .bg(active_bg)
@@ -547,7 +555,7 @@ impl IslandUiView {
                 .border_color(gpui::transparent_black())
         } else {
             let idle_base = sized.border_1().border_color(gpui::transparent_black());
-            idle_base.bg(rgba(palette::card_background(idle_style)))
+            idle_base.bg(rgba(pal.card_background(idle_style)))
         };
 
         styled
@@ -572,14 +580,14 @@ impl IslandUiView {
                     .overflow_hidden()
                     .child(self.crisp_label(
                         SharedString::from(item.title.clone()),
-                        palette::TEXT_PRIMARY,
+                        pal.text_primary,
                         typo,
                     )),
             )
             .child(self.render_window_indicator(is_active, item.is_uac, false))
             .when(grabbed, |this| {
                 this.border_2()
-                    .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+                    .border_color(rgba(pal.pill_grab_border))
             })
             .on_mouse_up(
                 MouseButton::Right,
@@ -609,14 +617,15 @@ impl IslandUiView {
         let menu_windows = group.windows.clone();
         let menu_pin = pinned;
 
+        let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(if is_active {
-            palette::ICON_ACTIVE_HOVER_BG
+            pal.icon_active_hover_bg
         } else {
-            palette::ICON_HOVER_BG
+            pal.icon_hover_bg
         })
         .into();
-        let pressed_bg: Hsla = rgba(palette::ICON_PRESSED_BG).into();
-        let active_bg: Hsla = rgba(palette::ICON_ACTIVE_BG).into();
+        let pressed_bg: Hsla = rgba(pal.icon_pressed_bg).into();
+        let active_bg: Hsla = rgba(pal.icon_active_bg).into();
         let icon_el = self.render_app_icon(&group.icon, &group.label, 24.0);
         let group_tip = group.label.clone();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -626,9 +635,9 @@ impl IslandUiView {
         let side = self.card_height();
         let base = div().id(("app-group", group_elem_id));
         let mut btn = if group.has_uac {
-            base.bg(rgba(palette::UAC_URGENT_BG))
+            base.bg(rgba(pal.uac_urgent_bg))
                 .border_1()
-                .border_color(rgba(palette::UAC_URGENT_BORDER))
+                .border_color(rgba(pal.uac_urgent_border))
         } else if is_active {
             base.bg(active_bg)
                 .border_1()
@@ -658,7 +667,7 @@ impl IslandUiView {
         }))
         .when(grabbed, |this| {
             this.border_2()
-                .border_color(rgba(palette::PILL_ACTIVE_BORDER))
+                .border_color(rgba(pal.pill_grab_border))
         })
         .on_mouse_up(
             MouseButton::Right,
@@ -682,10 +691,10 @@ impl IslandUiView {
                     .right(px(2.0))
                     .px(px(3.5))
                     .rounded(px(5.0))
-                    .bg(rgba(palette::BADGE_BG))
+                    .bg(rgba(pal.badge_bg))
                     .border_1()
-                    .border_color(rgba(palette::PILL_ACTIVE_BORDER))
-                    .text_color(rgba(palette::TEXT_PRIMARY))
+                    .border_color(rgba(pal.badge_border))
+                    .text_color(rgba(pal.badge_text))
                     .text_size(px(9.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{win_count}")),

@@ -785,6 +785,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
                 top + state.row_h - inset_y,
                 corner_radius,
                 state.corners.power,
+                state.material.hover_fill,
             );
         }
     }
@@ -922,6 +923,7 @@ fn sd_squircle_box(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
 
 /// Smooth anti-aliased borderless squircle highlight matching the menu's corner curve.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn fill_glass_pill(
     pixels: &mut [u32],
     width: i32,
@@ -932,6 +934,7 @@ fn fill_glass_pill(
     bottom: i32,
     corner_radius: f32,
     corner_power: f32,
+    fill_rgba: u32,
 ) {
     let l = left.max(0);
     let t = top.max(0);
@@ -949,7 +952,10 @@ fn fill_glass_pill(
     let cx = (lf + rf) * 0.5;
     let cy = (tf + bf) * 0.5;
     let radius = corner_radius.clamp(0.0, half_x.min(half_y));
-    const HOVER_FILL_ALPHA: f32 = 0.14;
+    let cr = ((fill_rgba >> 24) & 0xff) as f32;
+    let cg = ((fill_rgba >> 16) & 0xff) as f32;
+    let cb = ((fill_rgba >> 8) & 0xff) as f32;
+    let base_alpha = (fill_rgba & 0xff) as f32 / 255.0;
 
     for y in t..b {
         let py = y as f32 + 0.5;
@@ -960,12 +966,16 @@ fn fill_glass_pill(
             if cov <= 0.001 {
                 continue;
             }
-            let a = (HOVER_FILL_ALPHA * cov * 255.0).round() as u32;
+            let alpha = base_alpha * cov;
+            let a = (alpha * 255.0).round() as u32;
             if a == 0 {
                 continue;
             }
-            // Premultiplied borderless translucent highlight.
-            let src = a | (a << 8) | (a << 16) | (a << 24);
+            // Premultiplied BGRA borderless translucent highlight.
+            let pr = (cr * alpha).round().min(255.0) as u32;
+            let pg = (cg * alpha).round().min(255.0) as u32;
+            let pb = (cb * alpha).round().min(255.0) as u32;
+            let src = pb | (pg << 8) | (pr << 16) | (a << 24);
             let dst = pixels[(y * width + x) as usize];
             pixels[(y * width + x) as usize] = over(src, dst);
         }
@@ -1289,7 +1299,18 @@ mod tests {
         let w = 160;
         let h = 40;
         let mut pixels = vec![0u32; (w * h) as usize];
-        fill_glass_pill(&mut pixels, w, h, 8, 5, 152, 35, radius, corners.power);
+        fill_glass_pill(
+            &mut pixels,
+            w,
+            h,
+            8,
+            5,
+            152,
+            35,
+            radius,
+            corners.power,
+            0xffffff24,
+        );
 
         let center_a = pixels[(20 * w + 80) as usize] >> 24;
         assert!(center_a > 0);

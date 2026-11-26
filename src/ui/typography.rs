@@ -334,7 +334,7 @@ mod tests {
         let gs_typo = resolve_typography(UiFontPreset::GoogleSans, 400);
         assert_eq!(gs_typo.cjk.weight, FontWeight(400.0));
 
-        let color: Hsla = rgba(palette::TEXT_PRIMARY).into();
+        let color: Hsla = rgba(palette::TEXT_PRIMARY_LIGHT_INK).into();
         let sample = "设置 - Google Chrome";
         let runs = build_script_runs(sample, color, &gs_typo);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), sample.len());

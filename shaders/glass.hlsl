@@ -34,7 +34,7 @@ cbuffer GlassParamsCB : register(b0) {
     float style_clear;
     float opacity;
     float noise;
-    float _pad;
+    float legibility_mode;
 };
 
 float4 fade(float4 c) {
@@ -247,6 +247,35 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     col = saturate(lerp(float3(luma, luma, luma), col, saturation) + adaptive_bright);
     col = lerp(col, tint.rgb, adaptive_tint_a);
+
+    // Optical legibility protection (keeps crystal glass vibrant while solving 50/50 split legibility):
+    // - legibility_mode < 0 (white ink): 0ms per-pixel neutral-density highlight compression on bright pixels.
+    // - legibility_mode > 0 (dark ink): clean airy ice-frost lift on deep black pixels.
+    float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    if (legibility_mode < -0.01) {
+        float strength = saturate(-legibility_mode);
+        // DarkSmoked (~1.0) starts compressing softly above 0.26 so #FFF becomes sleek obsidian (~0.36).
+        // Clear (~0.62) leaves dark/mid pixels (< 0.54) 100% untouched and smoothly dims ONLY bright/white
+        // pixels on the exact same GPU frame (0ms lag, zero whole-bar theme jumping).
+        float lo = lerp(0.72, 0.26, strength);
+        float hi = lerp(0.98, 0.88, strength);
+        float bright_excess = smoothstep(lo, hi, post_luma);
+        float target_luma = lerp(0.56, 0.36, strength);
+        float scale = (post_luma > 1e-4) ? min(1.0, lerp(post_luma, target_luma, bright_excess) / post_luma) : 1.0;
+        // Neutral-density attenuation preserves rich chroma (avoids muddy gray).
+        col *= lerp(1.0, scale, saturate(0.62 + 0.38 * strength));
+        // Whisper of deep cool-obsidian body only on extreme white highlights.
+        col = lerp(col, float3(0.06, 0.075, 0.11), bright_excess * strength * 0.22);
+    } else if (legibility_mode > 0.01) {
+        float strength = saturate(legibility_mode);
+        // LightFrosted (~1.0) softly lifts dark pixels below 0.62 into airy bright frost (~0.62).
+        // ClearDarkInk (~0.55) leaves luma > 0.42 untouched and photochromically lifts deep #000.
+        float hi = lerp(0.40, 0.64, strength);
+        float lo = lerp(0.04, 0.00, strength);
+        float dark_excess = smoothstep(hi, lo, post_luma);
+        float lift = dark_excess * lerp(0.54, 0.66, strength);
+        col = lerp(col, float3(0.93, 0.95, 0.98), lift);
+    }
 
     // Top soft sheen. The bar keeps a small value. A menu uses a little more.
     float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));

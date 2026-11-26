@@ -1103,6 +1103,7 @@ fn apply_menu_material(params: &mut GlassParamsCb, material: &crate::theme::Mate
     params.sheen_alpha = material.sheen;
     params.style_clear = material.style_clear;
     params.noise = material.noise;
+    params.legibility_mode = material.legibility_mode;
 }
 
 fn create_plate_window(rect: PhysRect) -> Result<HWND> {

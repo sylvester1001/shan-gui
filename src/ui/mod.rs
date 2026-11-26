@@ -110,6 +110,7 @@ pub struct IslandUiView {
     sys_status: SystemStatus,
     search_open: bool,
     light_theme: bool,
+    last_glass_theme: crate::theme::GlassThemeKind,
     last_snapshot: WindowSnapshot,
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
@@ -170,6 +171,7 @@ impl IslandUiView {
             loop {
                 Timer::after(Duration::from_millis(150)).await;
                 let mut open_settings_req = false;
+                let mut settings_light_sync: Option<bool> = None;
                 let ok = this
                     .update(cx, |view, cx| {
                         use crate::taskbar::menu::diag;
@@ -210,9 +212,22 @@ impl IslandUiView {
                             view.search_open = search_open;
                         }
                         let light_theme = crate::taskbar::tasks::system_uses_light_theme();
-                        let theme_changed = light_theme != view.light_theme;
-                        if theme_changed {
+                        let sys_theme_changed = light_theme != view.light_theme;
+                        if sys_theme_changed {
                             view.light_theme = light_theme;
+                        }
+                        let resolved_glass = view.resolved_glass_theme();
+                        let glass_theme_changed = resolved_glass != view.last_glass_theme;
+                        if glass_theme_changed {
+                            view.last_glass_theme = resolved_glass;
+                            crate::glass::bridge::publish_theme(resolved_glass);
+                        }
+                        let theme_changed = sys_theme_changed || glass_theme_changed;
+                        if cfg_changed || theme_changed {
+                            settings_light_sync = Some(crate::theme::resolve_settings_is_light(
+                                view.config_watcher.config().theme,
+                                view.light_theme,
+                            ));
                         }
                         diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                         if fs_resumed
@@ -230,6 +245,9 @@ impl IslandUiView {
                 if !ok {
                     break;
                 }
+                if let Some(is_light) = settings_light_sync {
+                    let _ = cx.update(|cx| settings::sync_theme(is_light, cx));
+                }
                 if open_settings_req {
                     let _ = cx.update(settings::open_or_focus);
                 }
@@ -240,6 +258,14 @@ impl IslandUiView {
         let mut config_watcher = BarConfigWatcher::new("bar_config.toml");
         crate::taskbar::pins::import_native_pins_if_needed(&mut config_watcher);
         let pinned = items_for_config(config_watcher.config());
+        let light_theme = crate::taskbar::tasks::system_uses_light_theme();
+        let initial_glass_theme =
+            crate::theme::resolve_glass_theme(config_watcher.config().theme, light_theme);
+        crate::glass::bridge::publish_theme(initial_glass_theme);
+        settings::sync_theme(
+            crate::theme::resolve_settings_is_light(config_watcher.config().theme, light_theme),
+            cx,
+        );
 
         Self {
             ui_hwnd_raw,
@@ -259,7 +285,8 @@ impl IslandUiView {
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
             search_open: false,
-            light_theme: crate::taskbar::tasks::system_uses_light_theme(),
+            light_theme,
+            last_glass_theme: initial_glass_theme,
             last_snapshot: Vec::new(),
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
@@ -564,9 +591,21 @@ impl IslandUiView {
         crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_IDLE);
     }
 
+    pub(super) fn resolved_glass_theme(&self) -> crate::theme::GlassThemeKind {
+        crate::theme::resolve_glass_theme(self.config_watcher.config().theme, self.light_theme)
+    }
+
+    pub(super) fn ui_palette(&self) -> palette::UiPalette {
+        palette::UiPalette::for_glass(self.resolved_glass_theme())
+    }
+
     pub(super) fn menu_look(&self) -> crate::theme::MenuLook {
         let cfg = self.config_watcher.config();
-        crate::theme::menu_look(cfg.font_preset, cfg.cjk_font_weight)
+        crate::theme::menu_look(
+            cfg.font_preset,
+            cfg.cjk_font_weight,
+            self.resolved_glass_theme(),
+        )
     }
 
     fn menu_anchor_for_point(&self, at: Point<Pixels>) -> MenuAnchor {
@@ -730,10 +769,11 @@ impl Render for IslandUiView {
             .flex_shrink_0()
             .children(system_els);
 
+        let pal = self.ui_palette();
         let divider = div()
             .w(px(1.0))
             .h(px(26.0))
-            .bg(rgba(0xffffff22))
+            .bg(rgba(pal.divider))
             .flex_shrink_0();
 
         let task_gap = if compact_icons { px(4.0) } else { px(6.0) };
@@ -763,7 +803,7 @@ impl Render for IslandUiView {
                 .w(px(1.0))
                 .h(px(20.0))
                 .mx(px(2.0))
-                .bg(rgba(0xffffff16))
+                .bg(rgba(pal.capsule_divider))
                 .flex_shrink_0()
         };
 
@@ -771,9 +811,9 @@ impl Render for IslandUiView {
             .h(px(self.card_height()))
             .px(px(4.0))
             .rounded(px(self.card_radius()))
-            .bg(rgba(palette::RIGHT_CAPSULE_BG))
+            .bg(rgba(pal.right_capsule_bg))
             .border_1()
-            .border_color(rgba(palette::RIGHT_CAPSULE_BORDER))
+            .border_color(rgba(pal.right_capsule_border))
             .flex()
             .flex_row()
             .items_center()
@@ -793,7 +833,7 @@ impl Render for IslandUiView {
                 "btn-ime",
                 self.crisp_label(
                     self.sys_status.ime_label.into(),
-                    palette::TEXT_PRIMARY,
+                    pal.text_primary,
                     &typo,
                 ),
                 |_, _, _| {
