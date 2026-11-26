@@ -391,15 +391,49 @@ fn retarget(order: &mut TrackOrder, programs: &[ProgramRef]) {
 }
 
 fn append_new_programs(order: &mut TrackOrder, programs: &[ProgramRef]) {
-    for program in programs {
+    for (idx, program) in programs.iter().enumerate() {
         if anchor_index(order, &program.key).is_some() {
             continue;
         }
-        order.atoms.push(TrackAtom::Anchor {
+        let atom = TrackAtom::Anchor {
             key: program.key.clone(),
             app_key: program.app_key.clone(),
-        });
+        };
+        if !program.pinned {
+            order.atoms.push(atom);
+            continue;
+        }
+        let insert_at = pinned_insert_index(order, programs, idx);
+        order.atoms.insert(insert_at, atom);
     }
+}
+
+/// Finds where a newly appearing pinned program belongs in `order.atoms`, respecting
+/// `pinned_apps` order so restored or newly added pins never get dumped after unpinned windows.
+fn pinned_insert_index(order: &TrackOrder, programs: &[ProgramRef], idx: usize) -> usize {
+    for prev in programs[..idx].iter().rev() {
+        if !prev.pinned {
+            continue;
+        }
+        if let Some(pos) = anchor_index(order, &prev.key) {
+            let mut after = pos + 1;
+            while after < order.atoms.len()
+                && matches!(&order.atoms[after], TrackAtom::Window { key, .. } if key == &prev.key)
+            {
+                after += 1;
+            }
+            return after;
+        }
+    }
+    for next in &programs[idx + 1..] {
+        if !next.pinned {
+            continue;
+        }
+        if let Some(pos) = anchor_index(order, &next.key) {
+            return pos;
+        }
+    }
+    0
 }
 
 fn collapse(order: &mut TrackOrder) {
@@ -923,5 +957,57 @@ mod tests {
         let visual = reconcile(&mut order, &pinned, TrackMode::Group);
         assert_eq!(keys(&visual), vec!["pin-chrome"]);
         assert_eq!(pin_ids(&order, &pinned), vec!["pin-chrome"]);
+    }
+
+    #[test]
+    fn restored_pins_rejoin_pin_order_ahead_of_unpinned_windows() {
+        let mut order = TrackOrder::new();
+        let full = vec![
+            program("explorer", true, &[]),
+            program("antigravity", true, &[1]),
+            program("firefox", true, &[2, 3]),
+            program("terminal", true, &[]),
+            program("notepad", false, &[4]),
+            program("vscode", false, &[5]),
+        ];
+        let initial = reconcile(&mut order, &full, TrackMode::Separate);
+        assert_eq!(
+            keys(&initial),
+            vec![
+                "explorer",
+                "antigravity#1",
+                "firefox#2",
+                "firefox#3",
+                "terminal",
+                "notepad#4",
+                "vscode#5",
+            ]
+        );
+
+        // Simulate a transient config reload with empty pinned_apps:
+        // running apps survive via app_key, closed pins are temporarily dropped.
+        let transient_no_pins = vec![
+            program("antigravity", false, &[1]),
+            program("firefox", false, &[2, 3]),
+            program("notepad", false, &[4]),
+            program("vscode", false, &[5]),
+        ];
+        reconcile(&mut order, &transient_no_pins, TrackMode::Separate);
+
+        // Once pinned_apps returns, the two closed pins rejoin their saved slots
+        // before unpinned running windows instead of appending at the tail.
+        let restored = reconcile(&mut order, &full, TrackMode::Separate);
+        assert_eq!(
+            keys(&restored),
+            vec![
+                "explorer",
+                "antigravity#1",
+                "firefox#2",
+                "firefox#3",
+                "terminal",
+                "notepad#4",
+                "vscode#5",
+            ]
+        );
     }
 }

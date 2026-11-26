@@ -309,9 +309,28 @@ impl BarConfigWatcher {
         }
     }
 
-    /// Immediately reloads config from disk if it differs from the in-memory copy.
+    /// Immediately reloads config from disk if it parses cleanly and differs from memory.
+    /// Keeps the current in-memory config on transient read or parse errors so pinned apps
+    /// are never wiped out by a mid-write reload.
     pub fn reload_from_disk(&mut self) -> bool {
-        let parsed = BarConfig::load_or_default(self.watcher.path());
+        let path = self.watcher.path();
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                log::warn!("Failed to read {:?} on reload (keeping previous): {err}", path);
+                return false;
+            }
+        };
+        let parsed = match toml::from_str::<BarConfig>(&text) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                log::warn!(
+                    "Invalid TOML in {:?} on reload (keeping previous): {err}",
+                    path
+                );
+                return false;
+            }
+        };
         if parsed != self.config {
             self.config = parsed;
             true
