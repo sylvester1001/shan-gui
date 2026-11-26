@@ -127,8 +127,64 @@ pub fn execute_pinned_action(action: &PinnedAction) {
     }
 }
 
+/// If an elevated (Administrator) window currently holds foreground, initiates a handoff
+/// to our medium-integrity UI window (or the desktop shell window) so Windows UIPI will not
+/// drop `SendInput`. Returns `true` if a handoff was initiated and `SendInput` should be
+/// deferred briefly so `WM_LBUTTONUP` returns and `WM_ACTIVATE` finishes pumping first.
+#[cfg(target_os = "windows")]
+fn ensure_medium_foreground_for_send_input() -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, GetShellWindow, IsWindow,
+            SetForegroundWindow,
+        },
+    };
+
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || !super::tasks::window_needs_broker(fg.0 as isize) {
+        return false;
+    }
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    let ui_raw = crate::taskbar::fullscreen::ui_hwnd_raw();
+    if ui_raw != 0 {
+        let ui_hwnd = HWND(ui_raw as *mut core::ffi::c_void);
+        if unsafe { IsWindow(Some(ui_hwnd)) }.as_bool()
+            && unsafe { SetForegroundWindow(ui_hwnd) }.as_bool()
+        {
+            return true;
+        }
+    }
+
+    let shell = unsafe { GetShellWindow() };
+    if !shell.is_invalid() && unsafe { IsWindow(Some(shell)) }.as_bool() {
+        let _ = unsafe { SetForegroundWindow(shell) };
+        return true;
+    }
+
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn dispatch_inputs(inputs: &[INPUT], keys: &[VIRTUAL_KEY]) {
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        log::warn!(
+            "SendInput delivered {sent}/{} events for chord {:?}",
+            inputs.len(),
+            keys
+        );
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn send_key_chord(keys: &[VIRTUAL_KEY]) {
+    let handed_off = ensure_medium_foreground_for_send_input();
+
     let mut inputs = Vec::with_capacity(keys.len() * 2);
     for &vk in keys {
         inputs.push(INPUT {
@@ -158,9 +214,31 @@ pub(crate) fn send_key_chord(keys: &[VIRTUAL_KEY]) {
             },
         });
     }
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+
+    if !handed_off {
+        dispatch_inputs(&inputs, keys);
+        return;
     }
+
+    // Cross-process deactivation of an elevated foreground window completes asynchronously
+    // after our UI thread returns from `WM_LBUTTONUP` and pumps `WM_ACTIVATE`. Wait briefly
+    // off the UI thread until foreground is no longer elevated, then send the chord.
+    let keys_owned = keys.to_vec();
+    let _ = std::thread::Builder::new()
+        .name("send-key-chord".into())
+        .spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            for _ in 0..8 {
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.is_invalid() || !super::tasks::window_needs_broker(fg.0 as isize) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            dispatch_inputs(&inputs, &keys_owned);
+        });
 }
 
 #[cfg(target_os = "windows")]

@@ -153,6 +153,10 @@ pub fn register_ui_hwnd(hwnd_raw: isize) {
     lock_state().ui_hwnd = hwnd_raw;
 }
 
+pub fn ui_hwnd_raw() -> isize {
+    lock_state().ui_hwnd
+}
+
 pub fn register_glass_hwnd(hwnd_raw: isize) {
     lock_state().glass_hwnd = hwnd_raw;
 }
