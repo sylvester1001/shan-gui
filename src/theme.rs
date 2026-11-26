@@ -290,9 +290,9 @@ pub fn clear_light_ink_menu() -> Material {
         separator: 0xffffff22,
         hover_fill: 0xffffff24,
         legibility_mode: -0.68,
-        shadow_sigma: 22.0,
-        shadow_alpha: 0.20,
-        shadow_offset_y: 6.0,
+        shadow_sigma: 12.0,
+        shadow_alpha: 0.08,
+        shadow_offset_y: 4.0,
         sheen: 0.05,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
@@ -323,9 +323,9 @@ pub fn light_frosted_menu() -> Material {
         separator: 0x0f172a1e,
         hover_fill: 0x0f172a18,
         legibility_mode: 1.0,
-        shadow_sigma: 22.0,
-        shadow_alpha: 0.18,
-        shadow_offset_y: 6.0,
+        shadow_sigma: 12.0,
+        shadow_alpha: 0.08,
+        shadow_offset_y: 4.0,
         sheen: 0.07,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
@@ -356,9 +356,9 @@ pub fn dark_smoked_menu() -> Material {
         separator: 0xffffff22,
         hover_fill: 0xffffff24,
         legibility_mode: -1.0,
-        shadow_sigma: 24.0,
-        shadow_alpha: 0.28,
-        shadow_offset_y: 6.0,
+        shadow_sigma: 13.0,
+        shadow_alpha: 0.11,
+        shadow_offset_y: 4.0,
         sheen: 0.04,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
@@ -432,8 +432,8 @@ mod tests {
         assert!(m.refraction_px >= 16.0);
         assert!(m.lens_depth >= 40.0);
         assert!(m.style_clear < 0.5);
-        assert!(m.shadow_sigma > 16.0);
-        assert!(m.shadow_alpha <= 0.30);
+        assert!(m.shadow_sigma >= 10.0 && m.shadow_sigma <= 16.0);
+        assert!(m.shadow_alpha <= 0.12);
         assert!(shadow_pad(m) > 8.0);
         assert_eq!(corners().radius, 18.0);
         assert!(menu_corners().radius >= 22.0);
