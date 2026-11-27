@@ -44,7 +44,12 @@ struct FxWaveGlobalCb {
     cap_origin: [f32; 2],
     cap_size: [f32; 2],
     has_capture: f32,
-    _pad: f32,
+    dark_mode: f32,
+    glass_tint: [f32; 4],
+    glass_saturation: f32,
+    glass_brightness: f32,
+    glass_legibility: f32,
+    glass_style_clear: f32,
 }
 
 #[repr(C)]
@@ -321,7 +326,12 @@ impl TabClickEffect for GlassWaveEffect {
                 cap_origin: ctx.cap_origin,
                 cap_size: ctx.cap_size,
                 has_capture: if ctx.has_capture { 1.0 } else { 0.0 },
-                _pad: 0.0,
+                dark_mode: if ctx.glass.is_dark { 1.0 } else { 0.0 },
+                glass_tint: ctx.glass.tint,
+                glass_saturation: ctx.glass.saturation,
+                glass_brightness: ctx.glass.brightness,
+                glass_legibility: ctx.glass.legibility_mode,
+                glass_style_clear: ctx.glass.style_clear,
             };
             let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
             if self
@@ -492,6 +502,7 @@ mod tests {
 
     #[test]
     fn glass_wave_hlsl_compiles_cleanly() {
+        assert_eq!(std::mem::size_of::<FxWaveGlobalCb>(), 64);
         compile_blob(FALLBACK_HLSL, s!("vs_main"), s!("vs_5_0"))
             .expect("fx_glass_wave vs_main should compile");
         compile_blob(FALLBACK_HLSL, s!("ps_main"), s!("ps_5_0"))

@@ -125,12 +125,12 @@ pub const fn bar_glass_override(kind: GlassThemeKind) -> BarGlassOverride {
     }
 }
 
-/// Luminous tint used by `GlassWave` click FX; 3D water-ripple refraction is identical across themes.
+/// Luminous tint used by `GlassWave` click FX; 3D water-ripple refraction adapts to glass grading.
 pub const fn click_fx_tint(kind: GlassThemeKind) -> [f32; 4] {
-    if kind.uses_dark_ink() {
-        [0.36, 0.62, 1.0, 1.0]
-    } else {
-        [0.95, 0.98, 1.0, 1.0]
+    match kind {
+        GlassThemeKind::Frost => [0.36, 0.62, 1.0, 1.0],
+        GlassThemeKind::DarkSmoked => [0.84, 0.91, 1.0, 1.0],
+        GlassThemeKind::Clear => [0.95, 0.98, 1.0, 1.0],
     }
 }
 
