@@ -424,3 +424,16 @@ fn compile_blur_shaders(
         Ok((vs.unwrap(), ps.unwrap()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_hlsl_compiles_cleanly() {
+        compile_blob(BLUR_HLSL, s!("vs_main"), s!("vs_5_0"))
+            .expect("blur.hlsl vs_main should compile");
+        compile_blob(BLUR_HLSL, s!("ps_gaussian"), s!("ps_5_0"))
+            .expect("blur.hlsl ps_gaussian should compile");
+    }
+}

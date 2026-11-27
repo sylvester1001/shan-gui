@@ -65,6 +65,10 @@ pub struct DesktopCapture {
     last_reinit_attempt: Option<Instant>,
     has_frame: bool,
     use_wgc: bool,
+    /// Declared before `wgc` so the held frame always closes before the WGC pool drops.
+    /// Reused directly when a popup menu opens on a static desktop, avoiding a separate
+    /// half-screen strip cache texture and per-frame full-strip GPU copies in WGC mode.
+    last_wgc_frame: Option<super::wgc::LatestFrame>,
     wgc: Option<super::wgc::WgcSession>,
     /// How long WGC waits for a frame when none is queued. The glass loop
     /// shortens this while a popup fade is running so the clock can redraw.
@@ -160,6 +164,7 @@ impl DesktopCapture {
             last_reinit_attempt: Some(Instant::now()),
             has_frame: false,
             use_wgc,
+            last_wgc_frame: None,
             wgc,
             idle_wait_ms: 200,
             plate_region: None,
@@ -179,8 +184,8 @@ impl DesktopCapture {
     }
 
     /// Screen rect to copy out of the same display frame. `None` stops the extra copy.
-    /// Immediately populates `plate_tex` from the cached bottom strip so opening a
-    /// menu on a completely static desktop never stalls waiting for a new WGC frame.
+    /// Immediately populates `plate_tex` from the held WGC frame (or the DDA bottom
+    /// strip cache) so opening a menu on a completely static desktop never stalls.
     pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
         self.plate_region = region;
         let Some(region) = region else {
@@ -189,6 +194,15 @@ impl DesktopCapture {
             self.plate_srv = None;
             return;
         };
+        if self.use_wgc {
+            if let Some((src, w, h)) = self.last_wgc_frame.as_ref().map(|frame| {
+                let desc = frame.desc();
+                (frame.texture().clone(), desc.Width, desc.Height)
+            }) {
+                self.copy_plate(&src, w, h);
+            }
+            return;
+        }
         let mon_h = self.mon_rect.height().max(1) as u32;
         let needed_from_bottom = (self.mon_rect.bottom - region.top).max(0) as u32;
         if needed_from_bottom > self.strip_min_height {
@@ -283,6 +297,7 @@ impl DesktopCapture {
     /// games and fullscreen video players face zero DWM/DXGI duplication contention.
     pub fn pause(&mut self) {
         if self.use_wgc {
+            self.last_wgc_frame = None;
             if let Some(wgc) = self.wgc.as_mut() {
                 wgc.pause();
             }
@@ -299,6 +314,7 @@ impl DesktopCapture {
     /// yield so stale fullscreen frames never flash onto the glass bar.
     pub fn discard_stale_frames(&mut self) -> bool {
         if self.use_wgc {
+            self.last_wgc_frame = None;
             if let Some(wgc) = self.wgc.as_mut() {
                 if wgc.is_running() {
                     return wgc.drain_latest().ok().flatten().is_some();
@@ -386,6 +402,7 @@ impl DesktopCapture {
         {
             return true;
         }
+        self.last_wgc_frame = None;
         let device = self.device.clone();
         let mon_rect = self.mon_rect;
         let restarted = match self.wgc.as_mut() {
@@ -411,6 +428,9 @@ impl DesktopCapture {
         let Some(latest) = latest else {
             return Ok(false);
         };
+        // Release the previously held buffer back to DWM immediately once a newer
+        // frame has arrived, before issuing GPU copies on the new frame.
+        self.last_wgc_frame = None;
         let desc = latest.desc();
         if desc.Format != self.tex_format {
             match create_backdrop_texture(
@@ -458,17 +478,20 @@ impl DesktopCapture {
             );
         }
         self.has_frame = true;
-        self.cache_monitor_frame(latest.texture(), desc.Width, desc.Height);
         self.copy_plate(latest.texture(), desc.Width, desc.Height);
         if let Some(stamp) = latest.system_relative_ticks() {
             super::latency::observe_frame(stamp);
         }
+        // Hold this newest frame for zero-copy static menu crops; dropping the previous
+        // `LatestFrame` immediately returns the other pool buffer to DWM.
+        self.last_wgc_frame = Some(latest);
         Ok(true)
     }
 
     fn fallback_to_dda(&mut self, reason: &str) -> CaptureUpdate {
         log::warn!("capture backend=dda fallback={reason}");
         self.use_wgc = false;
+        self.last_wgc_frame = None;
         self.wgc = None;
         crate::win32::set_bar_capture_exclusion(true);
         self.duplication = try_duplicate(&self.output1, &self.device);

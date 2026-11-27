@@ -2,9 +2,10 @@
 //!
 //! The pool is `CreateFreeThreaded` so a new frame can signal an event while the
 //! render thread is blocked. `Create` (STA) delivers that callback on the render
-//! thread itself, which cannot wake its own wait. The other settings match the
-//! exclusion experiment: 3 buffers, poll and drain to the latest frame,
-//! `MinUpdateInterval` of 1 ms, dirty region report-only, cursor capture off,
+//! thread itself, which cannot wake its own wait. Double-buffered (`2` buffers):
+//! the capture loop holds the newest frame for zero-copy static menu crops while
+//! the second buffer stays free for DWM, with `MinUpdateInterval` of 1 ms so DWM
+//! never skips a vblank on jitter, dirty region report-only, cursor capture off,
 //! border not required. The session excludes every registered bar window.
 
 #![allow(non_snake_case)]
@@ -127,7 +128,7 @@ impl WgcSession {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
+            2,
             size,
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
@@ -172,7 +173,7 @@ impl WgcSession {
 
         session.StartCapture().context("StartCapture")?;
         log::info!(
-            "WGC session started pool=free-threaded buffers=3 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
+            "WGC session started pool=free-threaded buffers=2 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
         );
 
         Ok(Self {
