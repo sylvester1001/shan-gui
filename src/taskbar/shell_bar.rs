@@ -74,7 +74,7 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
 }
 
 pub fn takeover_bottom_taskbar(target_workarea: PhysRect) {
-    if std::env::var_os("TEST_BAR_NO_SHELL_TAKEOVER").is_some() {
+    if std::env::var_os("SHAN_GUI_NO_SHELL_TAKEOVER").is_some() {
         return;
     }
 

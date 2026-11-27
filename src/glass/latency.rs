@@ -1,4 +1,4 @@
-//! Env-gated timing for `LIQUID_BAR_LATENCY=<phase>`.
+//! Env-gated timing for `SHAN_GUI_LATENCY=<phase>`.
 //!
 //! Off unless that variable is set. It does not change the render waits. The
 //! glass thread records WGC `SystemRelativeTime` through Present, plus the
@@ -76,7 +76,7 @@ fn probe_slot() -> std::sync::MutexGuard<'static, Option<Probe>> {
 }
 
 pub fn install() {
-    let Ok(phase) = std::env::var("LIQUID_BAR_LATENCY") else {
+    let Ok(phase) = std::env::var("SHAN_GUI_LATENCY") else {
         return;
     };
     if phase.is_empty() {

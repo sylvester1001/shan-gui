@@ -31,7 +31,7 @@ pub fn current_user_sid_string() -> io::Result<String> {
 
 pub fn pipe_name() -> io::Result<String> {
     let sid = current_user_sid_string()?;
-    Ok(format!(r"\\.\pipe\test-bar-broker-v1-{sid}"))
+    Ok(format!(r"\\.\pipe\shan-gui-broker-v1-{sid}"))
 }
 
 pub fn process_image_path(pid: u32) -> Option<PathBuf> {
@@ -62,8 +62,8 @@ pub fn process_image_path(pid: u32) -> Option<PathBuf> {
 }
 
 /// Release builds require the normalized paths to match, ignoring case.
-/// Debug builds also accept `test-bar*.exe` in the same directory, because `cargo`
-/// locks `test-bar.exe` and the helper is run from a copy such as `test-bar-broker.exe`.
+/// Debug builds also accept `ShanGui*.exe` in the same directory, because `cargo`
+/// locks `ShanGui.exe` and the helper is run from a copy such as `ShanGui-broker.exe`.
 pub fn is_trusted_peer(peer_pid: u32) -> bool {
     let (Ok(self_exe), Some(peer)) = (std::env::current_exe(), process_image_path(peer_pid)) else {
         return false;
@@ -83,7 +83,7 @@ pub(crate) fn paths_trusted(self_exe: &Path, peer: &Path, debug: bool) -> bool {
         let name_ok = peer
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.to_ascii_lowercase().starts_with("test-bar"));
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("shangui"));
         same_dir && ext_ok && name_ok
     } else {
         self_exe == peer
@@ -159,22 +159,22 @@ mod tests {
 
     #[test]
     fn release_match_ignores_case_and_verbatim_prefix() {
-        let installed = Path::new(r"C:\Program Files\test-bar\test-bar.exe");
-        let verbatim = Path::new(r"\\?\c:\Program Files\test-bar\TEST-BAR.EXE");
+        let installed = Path::new(r"C:\Program Files\ShanGui\ShanGui.exe");
+        let verbatim = Path::new(r"\\?\c:\Program Files\ShanGui\SHANGUI.EXE");
         assert!(paths_trusted(installed, verbatim, false));
-        let copy = Path::new(r"C:\Program Files\test-bar\test-bar-broker.exe");
+        let copy = Path::new(r"C:\Program Files\ShanGui\ShanGui-broker.exe");
         assert!(!paths_trusted(installed, copy, false));
     }
 
     #[test]
     fn debug_allows_sibling_helper_executables_only() {
-        let ui = Path::new(r"D:\work\target\debug\test-bar.exe");
-        let broker = Path::new(r"D:\work\target\debug\test-bar-broker.exe");
+        let ui = Path::new(r"D:\work\target\debug\ShanGui.exe");
+        let broker = Path::new(r"D:\work\target\debug\ShanGui-broker.exe");
         assert!(paths_trusted(ui, broker, true));
         assert!(paths_trusted(ui, ui, true));
         assert!(paths_trusted(
             ui,
-            Path::new(r"\\?\D:\work\target\debug\Test-Bar-Broker.EXE"),
+            Path::new(r"\\?\D:\work\target\debug\ShanGui-Broker.EXE"),
             true
         ));
         assert!(!paths_trusted(
@@ -184,27 +184,27 @@ mod tests {
         ));
         assert!(!paths_trusted(
             ui,
-            Path::new(r"D:\work\target\release\test-bar-broker.exe"),
+            Path::new(r"D:\work\target\release\ShanGui-broker.exe"),
             true
         ));
         assert!(!paths_trusted(
             ui,
-            Path::new(r"D:\work\target\debug\test-bar-broker.dll"),
+            Path::new(r"D:\work\target\debug\ShanGui-broker.dll"),
             true
         ));
         assert!(!paths_trusted(
             ui,
-            Path::new(r"D:\work\target\debug\not-test-bar.exe"),
+            Path::new(r"D:\work\target\debug\not-ShanGui.exe"),
             true
         ));
     }
 
     #[test]
     fn dot_segments_do_not_escape_the_directory_check() {
-        let ui = Path::new(r"D:\work\target\debug\test-bar.exe");
-        let disguised = Path::new(r"D:\work\target\debug\..\debug\test-bar-broker.exe");
+        let ui = Path::new(r"D:\work\target\debug\ShanGui.exe");
+        let disguised = Path::new(r"D:\work\target\debug\..\debug\ShanGui-broker.exe");
         assert!(paths_trusted(ui, disguised, true));
-        let escaped = Path::new(r"D:\work\target\debug\..\release\test-bar.exe");
+        let escaped = Path::new(r"D:\work\target\debug\..\release\ShanGui.exe");
         assert!(!paths_trusted(ui, escaped, true));
     }
 }

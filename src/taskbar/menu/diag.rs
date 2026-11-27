@@ -1,9 +1,9 @@
 //! Opt-in file-backed diagnostics and stall watchdog for menu/bar troubleshooting.
 //!
 //! Disabled by default (zero background threads, zero file I/O, zero formatting
-//! overhead). Set `TEST_BAR_MENU_DIAG=1` to write lifecycle traces and >1.5s
-//! thread-stall reports to `%TEMP%\test-bar-menu.log` (rotating the prior run
-//! to `%TEMP%\test-bar-menu.prev.log`).
+//! overhead). Set `SHAN_GUI_MENU_DIAG=1` to write lifecycle traces and >1.5s
+//! thread-stall reports to `%TEMP%\shan-gui-menu.log` (rotating the prior run
+//! to `%TEMP%\shan-gui-menu.prev.log`).
 
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
@@ -81,7 +81,7 @@ fn glass_phase_name(phase: usize) -> &'static str {
 
 pub(crate) fn is_enabled() -> bool {
     *ENABLED.get_or_init(|| {
-        std::env::var("TEST_BAR_MENU_DIAG")
+        std::env::var("SHAN_GUI_MENU_DIAG")
             .map(|v| {
                 let v = v.trim();
                 v == "1" || v.eq_ignore_ascii_case("true")
@@ -168,8 +168,8 @@ fn ensure_watchdog() {
 
 fn init_logger() -> Mutex<DiagLogger> {
     let dir = std::env::temp_dir();
-    let path = dir.join("test-bar-menu.log");
-    let prev = dir.join("test-bar-menu.prev.log");
+    let path = dir.join("shan-gui-menu.log");
+    let prev = dir.join("shan-gui-menu.prev.log");
     if path.exists() {
         let _ = std::fs::copy(&path, &prev);
     }
@@ -187,7 +187,7 @@ fn init_logger() -> Mutex<DiagLogger> {
     };
     if let Some(f) = logger.file.as_mut() {
         let header = format!(
-            "=== test-bar menu diag started pid={} ===\n",
+            "=== Shan Gui menu diag started pid={} ===\n",
             std::process::id()
         );
         if f.write_all(header.as_bytes()).is_ok() {
@@ -198,7 +198,7 @@ fn init_logger() -> Mutex<DiagLogger> {
     Mutex::new(logger)
 }
 
-/// Logs `msg()` to `%TEMP%\test-bar-menu.log` only when `TEST_BAR_MENU_DIAG=1`.
+/// Logs `msg()` to `%TEMP%\shan-gui-menu.log` only when `SHAN_GUI_MENU_DIAG=1`.
 #[inline]
 pub(crate) fn trace<M: Display>(tag: &str, msg: impl FnOnce() -> M) {
     if !is_enabled() {

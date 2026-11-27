@@ -2,7 +2,7 @@
 //!
 //! `DesktopCapture` is the only capture type the renderer calls. Windows Graphics
 //! Capture is the primary backend. Desktop Duplication is the fallback, including
-//! when `LIQUID_BAR_CAPTURE=dda` is set. The renderer does not choose a backend.
+//! when `SHAN_GUI_CAPTURE=dda` is set. The renderer does not choose a backend.
 
 use std::time::{Duration, Instant};
 
@@ -127,7 +127,7 @@ impl DesktopCapture {
         );
 
         let (use_wgc, wgc, duplication) = if dda_forced() {
-            log::info!("capture backend=dda reason=LIQUID_BAR_CAPTURE=dda");
+            log::info!("capture backend=dda reason=SHAN_GUI_CAPTURE=dda");
             crate::win32::set_bar_capture_exclusion(true);
             (false, None, try_duplicate(&output1, &device))
         } else {
@@ -766,7 +766,7 @@ impl DesktopCapture {
 }
 
 fn dda_forced() -> bool {
-    std::env::var("LIQUID_BAR_CAPTURE")
+    std::env::var("SHAN_GUI_CAPTURE")
         .map(|value| value.eq_ignore_ascii_case("dda"))
         .unwrap_or(false)
 }

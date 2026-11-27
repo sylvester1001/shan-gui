@@ -1,7 +1,14 @@
 [package]
-name = "test-bar"
+name = "shan-gui"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "ShanGui"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [dependencies]
 anyhow = "1.0"
