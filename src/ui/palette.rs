@@ -50,7 +50,7 @@ impl UiPalette {
     pub const fn for_glass(kind: GlassThemeKind) -> Self {
         match kind {
             GlassThemeKind::DarkSmoked => Self::dark_smoked(),
-            GlassThemeKind::LightFrosted => Self::light_frosted(),
+            GlassThemeKind::Frost => Self::frost(),
             GlassThemeKind::Clear => Self::clear_light_ink(),
         }
     }
@@ -153,8 +153,8 @@ impl UiPalette {
         }
     }
 
-    /// Clean ice-white frosted / bright clear glass: crisp dark charcoal ink with airy frost capsules.
-    pub const fn light_frosted() -> Self {
+    /// Airy ice-light frost glass: crisp dark charcoal ink with subtle crystal glass capsules.
+    pub const fn frost() -> Self {
         Self {
             text_primary: 0x14161aff,
             text_secondary: 0x1e2430b8,
@@ -162,22 +162,22 @@ impl UiPalette {
             divider: 0x0f172a1c,
             capsule_divider: 0x0f172a16,
 
-            icon_hover_bg: 0x0f172a12,
-            icon_active_hover_bg: 0xffffff7a,
-            icon_pressed_bg: 0x0f172a1e,
-            icon_active_bg: 0xffffff5c,
+            icon_hover_bg: 0x0f172a0f,
+            icon_active_hover_bg: 0x0f172a20,
+            icon_pressed_bg: 0x0f172a24,
+            icon_active_bg: 0x0f172a16,
 
-            pill_active_bg: 0xffffff62,
-            pill_active_hover_bg: 0xffffff78,
-            pill_grab_border: 0x0f172a38,
-            pill_hover_bg: 0xffffff42,
-            pill_pressed_bg: 0x0f172a18,
-            pill_idle_charcoal_bg: 0xffffff2e,
-            pill_idle_mist_bg: 0xffffff18,
+            pill_active_bg: 0x0f172a14,
+            pill_active_hover_bg: 0x0f172a1e,
+            pill_grab_border: 0x0f172a34,
+            pill_hover_bg: 0x0f172a0e,
+            pill_pressed_bg: 0x0f172a22,
+            pill_idle_charcoal_bg: 0x0f172a09,
+            pill_idle_mist_bg: 0x0f172a04,
 
-            right_capsule_bg: 0xffffff48,
+            right_capsule_bg: 0x0f172a0d,
             right_capsule_border: 0x0f172a14,
-            right_item_hover: 0x0f172a12,
+            right_item_hover: 0x0f172a10,
             right_item_pressed: 0x0f172a1e,
 
             indicator_active: 0x2563ebff,
@@ -201,5 +201,5 @@ impl UiPalette {
 
 pub const TEXT_PRIMARY_LIGHT_INK: u32 = UiPalette::dark_smoked().text_primary;
 pub const TEXT_SECONDARY_LIGHT_INK: u32 = UiPalette::dark_smoked().text_secondary;
-pub const TEXT_PRIMARY_DARK_INK: u32 = UiPalette::light_frosted().text_primary;
-pub const TEXT_SECONDARY_DARK_INK: u32 = UiPalette::light_frosted().text_secondary;
+pub const TEXT_PRIMARY_DARK_INK: u32 = UiPalette::frost().text_primary;
+pub const TEXT_SECONDARY_DARK_INK: u32 = UiPalette::frost().text_secondary;

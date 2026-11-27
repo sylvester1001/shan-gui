@@ -47,9 +47,10 @@ pub enum InactiveCardStyle {
 pub enum ThemeMode {
     #[default]
     System,
-    Dark,
-    Light,
     Clear,
+    Dark,
+    #[serde(alias = "light")]
+    Frost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -475,5 +476,17 @@ flush_bottom_left = false
         let text = toml::to_string(&cfg).unwrap();
         let back: BarConfig = toml::from_str(&text).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn theme_mode_frost_and_legacy_light_alias_parse() {
+        let frost: BarConfig = toml::from_str(r#"theme = "frost""#).unwrap();
+        assert_eq!(frost.theme, ThemeMode::Frost);
+
+        let legacy: BarConfig = toml::from_str(r#"theme = "light""#).unwrap();
+        assert_eq!(legacy.theme, ThemeMode::Frost);
+
+        let clear: BarConfig = toml::from_str(r#"theme = "clear""#).unwrap();
+        assert_eq!(clear.theme, ThemeMode::Clear);
     }
 }

@@ -2,11 +2,11 @@
 //! click effects, and the settings window.
 //!
 //! Four user-facing modes (`ThemeMode` in `config.rs`):
-//! - `dark`   -> iOS-style deep obsidian smoked Liquid Glass + white ink
-//! - `light`  -> airy ice-white frosted Liquid Glass + dark charcoal ink
+//! - `system` -> follows Windows light/dark theme (`clear` on light, `dark` on dark)
 //! - `clear`  -> ultra-transparent crystal glass + consistent white ink
 //!               + 0ms per-pixel GPU photochromic highlight guard on bright windows
-//! - `system` -> follows Windows light/dark theme (`light` / `dark`)
+//! - `dark`   -> iOS-style deep obsidian smoked Liquid Glass + white ink
+//! - `frost`  -> airy light frost glass + dark charcoal ink (tailored for bright/light desktops)
 
 use crate::config::{ThemeMode, UiFontPreset};
 use crate::ui::palette::{
@@ -21,8 +21,8 @@ use crate::ui::typography::{MenuFonts, menu_fonts};
 pub enum GlassThemeKind {
     /// iOS-style deep smoked obsidian Liquid Glass with crisp snow-white ink.
     DarkSmoked = 0,
-    /// Airy ice-white frosted Liquid Glass with deep charcoal ink.
-    LightFrosted = 1,
+    /// Airy ice-light frost glass with deep charcoal ink (best over bright/light wallpapers).
+    Frost = 1,
     /// Ultra-clear crystal glass with consistent white ink + 0ms GPU photochromic bright-pixel guard.
     Clear = 2,
 }
@@ -35,15 +35,15 @@ impl GlassThemeKind {
     pub const fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::DarkSmoked,
-            1 => Self::LightFrosted,
+            1 => Self::Frost,
             2 => Self::Clear,
             _ => Self::DarkSmoked,
         }
     }
 
-    /// True when foreground text/icons are dark charcoal (light glass surface).
+    /// True when foreground text/icons are dark charcoal (frost glass surface).
     pub const fn uses_dark_ink(self) -> bool {
-        matches!(self, Self::LightFrosted)
+        matches!(self, Self::Frost)
     }
 }
 
@@ -51,10 +51,10 @@ impl GlassThemeKind {
 pub const fn resolve_glass_theme(mode: ThemeMode, system_light: bool) -> GlassThemeKind {
     match mode {
         ThemeMode::Dark => GlassThemeKind::DarkSmoked,
-        ThemeMode::Light => GlassThemeKind::LightFrosted,
+        ThemeMode::Frost => GlassThemeKind::Frost,
         ThemeMode::System => {
             if system_light {
-                GlassThemeKind::LightFrosted
+                GlassThemeKind::Clear
             } else {
                 GlassThemeKind::DarkSmoked
             }
@@ -66,7 +66,7 @@ pub const fn resolve_glass_theme(mode: ThemeMode, system_light: bool) -> GlassTh
 /// Resolves whether opaque windows (like the Settings window) use Light or Dark appearance.
 pub const fn resolve_settings_is_light(mode: ThemeMode, system_light: bool) -> bool {
     match mode {
-        ThemeMode::Light => true,
+        ThemeMode::Frost => true,
         ThemeMode::Dark => false,
         ThemeMode::System | ThemeMode::Clear => system_light,
     }
@@ -102,15 +102,15 @@ pub const fn bar_glass_override(kind: GlassThemeKind) -> BarGlassOverride {
             sheen_mul: 0.70,
             legibility_mode: -1.0,
         },
-        GlassThemeKind::LightFrosted => BarGlassOverride {
-            // Airy ice-white frosted Liquid Glass: crisp refraction without milky opacity.
-            tint: Some([0.96, 0.98, 1.0, 0.34]),
-            saturation: Some(1.26),
-            brightness: Some(0.05),
-            blur_min: 2.4,
-            rim_intensity_mul: 0.92,
-            sheen_mul: 1.25,
-            legibility_mode: 1.0,
+        GlassThemeKind::Frost => BarGlassOverride {
+            // Crystal-clear Frost Liquid Glass: matches Clear sharpness with cool refractive clarity.
+            tint: Some([0.98, 0.99, 1.0, 0.07]),
+            saturation: Some(1.36),
+            brightness: Some(0.03),
+            blur_min: 0.0,
+            rim_intensity_mul: 1.15,
+            sheen_mul: 0.75,
+            legibility_mode: 0.65,
         },
         GlassThemeKind::Clear => BarGlassOverride {
             // Preserves user's crystal-clear glass_params.toml while gently rolling off extreme #FFF.
@@ -261,7 +261,7 @@ pub fn plate_outset_px(material: Material, scale: f32) -> i32 {
 pub fn menu_material(kind: GlassThemeKind) -> Material {
     match kind {
         GlassThemeKind::DarkSmoked => dark_smoked_menu(),
-        GlassThemeKind::LightFrosted => light_frosted_menu(),
+        GlassThemeKind::Frost => frost_menu(),
         GlassThemeKind::Clear => clear_light_ink_menu(),
     }
 }
@@ -299,34 +299,34 @@ pub fn clear_light_ink_menu() -> Material {
     }
 }
 
-/// Airy ice-white frosted glass menu with deep charcoal text.
-pub fn light_frosted_menu() -> Material {
+/// Crystal-clear Frost Liquid Glass menu with deep charcoal text.
+pub fn frost_menu() -> Material {
     Material {
-        tint: [0.96, 0.98, 1.0, 0.38],
-        blur_radius: 4.5,
-        saturation: 1.26,
-        brightness: 0.05,
+        tint: [0.98, 0.99, 1.0, 0.10],
+        blur_radius: 2.2,
+        saturation: 1.35,
+        brightness: 0.03,
         rim_width: 1.25,
-        rim_intensity: 0.44,
+        rim_intensity: 0.50,
         spec_power: 3.0,
         refraction_px: 18.0,
         bezel_height: 18.0,
         lens_ior: 1.50,
         lens_depth: 48.0,
         ca: 0.04,
-        sharp_mix: 0.25,
+        sharp_mix: 0.40,
         style_clear: 0.18,
         inner_glow: 0.13,
         text: TEXT_PRIMARY_DARK_INK,
         text_secondary: TEXT_SECONDARY_DARK_INK,
         text_disabled: dim(TEXT_SECONDARY_DARK_INK),
         separator: 0x0f172a1e,
-        hover_fill: 0x0f172a18,
-        legibility_mode: 1.0,
+        hover_fill: 0x0f172a16,
+        legibility_mode: 0.72,
         shadow_sigma: 12.0,
         shadow_alpha: 0.08,
         shadow_offset_y: 4.0,
-        sheen: 0.07,
+        sheen: 0.04,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
     }
@@ -451,12 +451,12 @@ mod tests {
             GlassThemeKind::DarkSmoked
         );
         assert_eq!(
-            resolve_glass_theme(ThemeMode::Light, false),
-            GlassThemeKind::LightFrosted
+            resolve_glass_theme(ThemeMode::Frost, false),
+            GlassThemeKind::Frost
         );
         assert_eq!(
             resolve_glass_theme(ThemeMode::System, true),
-            GlassThemeKind::LightFrosted
+            GlassThemeKind::Clear
         );
         assert_eq!(
             resolve_glass_theme(ThemeMode::System, false),
@@ -473,13 +473,13 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_light_menus_use_opposing_ink_and_legibility_polarity() {
+    fn dark_and_frost_menus_use_opposing_ink_and_legibility_polarity() {
         let dark = menu_material(GlassThemeKind::DarkSmoked);
-        let light = menu_material(GlassThemeKind::LightFrosted);
+        let frost = menu_material(GlassThemeKind::Frost);
         assert!(dark.legibility_mode < 0.0);
-        assert!(light.legibility_mode > 0.0);
+        assert!(frost.legibility_mode > 0.0);
         assert_eq!(dark.text, TEXT_PRIMARY_LIGHT_INK);
-        assert_eq!(light.text, TEXT_PRIMARY_DARK_INK);
-        assert_ne!(dark.hover_fill, light.hover_fill);
+        assert_eq!(frost.text, TEXT_PRIMARY_DARK_INK);
+        assert_ne!(dark.hover_fill, frost.hover_fill);
     }
 }

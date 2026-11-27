@@ -266,13 +266,20 @@ float4 ps_main(VSOut inp) : SV_Target {
         col *= scale;
     } else if (legibility_mode > 0.01) {
         float strength = saturate(legibility_mode);
-        // LightFrosted (~1.0) softly lifts dark pixels below 0.62 into airy bright frost (~0.62).
-        // ClearDarkInk (~0.55) leaves luma > 0.42 untouched and photochromically lifts deep #000.
-        float hi = lerp(0.40, 0.64, strength);
-        float lo = lerp(0.04, 0.00, strength);
-        float dark_excess = smoothstep(hi, lo, post_luma);
-        float lift = dark_excess * lerp(0.54, 0.66, strength);
-        col = lerp(col, float3(0.93, 0.95, 0.98), lift);
+        // Strictly monotonic C1 soft-knee floor lift (df/dx > 0 everywhere):
+        // leaves bright/mid wallpapers 100% untouched for crystal refraction, and lifts dark
+        // backdrops with chroma-preserving exposure rather than chalky white fog.
+        float knee = lerp(0.38, 0.62, strength);
+        float floor_luma = lerp(0.30, 0.48, strength);
+        float span = max(knee - floor_luma, 0.04);
+        float mapped_luma = (post_luma >= knee)
+            ? post_luma
+            : knee - span * tanh((knee - post_luma) / span);
+        float delta = max(mapped_luma - post_luma, 0.0);
+        float lift = saturate(delta / max(0.968 - post_luma, 1e-4));
+        float3 crystal_lift = saturate(col + delta * float3(0.98, 0.995, 1.02));
+        float3 frost_lift = lerp(col, float3(0.95, 0.97, 1.0), lift);
+        col = lerp(crystal_lift, frost_lift, 0.25);
     }
 
     // Top soft sheen. The bar keeps a small value. A menu uses a little more.
