@@ -245,6 +245,14 @@ fn render_backdrop_pass(
                 blur_srv,
                 sampler_clamp: &renderer.sampler_clamp,
                 wave_tint: crate::theme::click_fx_tint(theme_kind),
+                glass: fx::FxGlassGrading {
+                    tint: cb.tint,
+                    saturation: cb.saturation,
+                    brightness: cb.brightness,
+                    legibility_mode: cb.legibility_mode,
+                    style_clear: cb.style_clear,
+                    is_dark: theme_kind == crate::theme::GlassThemeKind::DarkSmoked,
+                },
             };
             renderer.render_frame_with_overlay(cb, sharp_srv, blur_srv, || {
                 engine.render(&fx_ctx, now);

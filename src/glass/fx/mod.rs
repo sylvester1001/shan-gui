@@ -78,6 +78,18 @@ impl FxSpace {
     }
 }
 
+/// Active bar glass optical grading passed to click effects so refracted ripples
+/// stay optically continuous with the bar surface (especially in Dark Smoked mode).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FxGlassGrading {
+    pub tint: [f32; 4],
+    pub saturation: f32,
+    pub brightness: f32,
+    pub legibility_mode: f32,
+    pub style_clear: f32,
+    pub is_dark: bool,
+}
+
 /// Shared D3D11 frame resources available to every click effect during the overlay pass.
 pub(crate) struct FxRenderCtx<'a> {
     pub space: FxSpace,
@@ -87,8 +99,10 @@ pub(crate) struct FxRenderCtx<'a> {
     pub sharp_srv: Option<&'a ID3D11ShaderResourceView>,
     pub blur_srv: Option<&'a ID3D11ShaderResourceView>,
     pub sampler_clamp: &'a ID3D11SamplerState,
-    /// Theme-adapted highlight tint for click effects (3D water-ripple refraction stays unchanged).
+    /// Theme-adapted highlight tint for click effects.
     pub wave_tint: [f32; 4],
+    /// Resolved optical grading of the underlying bar glass.
+    pub glass: FxGlassGrading,
 }
 
 /// Common interface implemented by each standalone click effect.

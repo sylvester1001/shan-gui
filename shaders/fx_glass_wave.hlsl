@@ -26,7 +26,12 @@ cbuffer FxWaveGlobalCB : register(b0) {
     float2 cap_origin;
     float2 cap_size;
     float  has_capture;
-    float  _cb_pad;
+    float  dark_mode;
+    float4 glass_tint;
+    float  glass_saturation;
+    float  glass_brightness;
+    float  glass_legibility;
+    float  glass_style_clear;
 };
 
 StructuredBuffer<GlassWaveBurstGpu> bursts : register(t0);
@@ -93,6 +98,34 @@ float3 sampleBackdrop(float2 p_px, float sharp_mix) {
     }
     float3 sharp_c = backdrop_sharp.SampleLevel(linear_clamp, uv, 0).rgb;
     return lerp(blur_c, sharp_c, sharp_mix);
+}
+
+// Matches `shaders/glass.hlsl`'s Dark Smoked optical grading so the refracted water dome
+// bends the obsidian glass itself instead of punching a raw un-smoked bright hole through it.
+float3 gradeDarkGlass(float3 col) {
+    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    float bright_bg = smoothstep(0.10, 0.65, luma);
+    float adaptive_bright = glass_brightness * lerp(1.0, lerp(0.35, 1.0, bright_bg), glass_style_clear);
+    float adaptive_tint_a = saturate(glass_tint.a) * lerp(1.0, lerp(0.45, 1.0, bright_bg), glass_style_clear);
+
+    col = saturate(lerp(float3(luma, luma, luma), col, glass_saturation) + adaptive_bright);
+    // Keep the moving wave dome ~12% more optically translucent than resting glass
+    // so curved-lens refraction reads cleanly while staying unmistakably obsidian.
+    col = lerp(col, glass_tint.rgb, adaptive_tint_a * 0.88);
+
+    float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    if (glass_legibility < -0.01) {
+        float strength = saturate(-glass_legibility);
+        float knee = lerp(0.76, 0.22, strength);
+        float ceil_luma = lerp(0.84, 0.48, strength);
+        float span = max(ceil_luma - knee, 0.04);
+        float mapped_luma = (post_luma <= knee)
+            ? post_luma
+            : knee + span * tanh((post_luma - knee) / span);
+        float scale = (post_luma > 1e-4) ? (mapped_luma / post_luma) : 1.0;
+        col *= scale;
+    }
+    return saturate(col);
 }
 
 // Whisper-thin, ultra-sparse micro-starlight glints in the inner wake (~10% presence).
@@ -190,6 +223,7 @@ float4 ps_main(VSOut inp) : SV_Target {
     // -------------------------------------------------------------------------
     // 2. Real 3D Liquid-Glass Water-Ripple Refraction (clearly visible!)
     // -------------------------------------------------------------------------
+    float  is_dark     = saturate(dark_mode);
     float3 refract_rgb = float3(0.0, 0.0, 0.0);
     float  refract_a   = 0.0;
     // Directional 3D specular & shadow trough across the curved ripple surface.
@@ -198,23 +232,36 @@ float4 ps_main(VSOut inp) : SV_Target {
     float  ndotl       = dot(wave_normal, light_dir);
     // Bright caustic glint on the lit side of the ripple dome, delicate depth dip on the shadowed side.
     float  caustic_spec = pow(saturate(ndotl * 1.15 - 0.15), 3.0) * total_wave_zone;
+    // Tight glossy wet-meniscus catchlight for obsidian liquid surface relief in Dark mode.
+    float  wet_meniscus = pow(saturate(ndotl * 1.18 - 0.22), 5.5) * total_wave_zone;
     float  trough_shade = saturate(-total_slope * 0.85) * total_wave_zone;
 
     if (has_capture > 0.5 && total_wave_zone * ring_env > 0.008) {
         // Strong curved-lens displacement on SHARP+BLUR backdrop so background visibly ripples!
-        float2 disp = rad_dir * total_slope * (28.0 * dpi) * ring_env;
-        float sharp_w = saturate(0.68 * wave_band + 0.35 * ripple_echo);
+        float disp_px   = lerp(28.0, 35.0, is_dark);
+        float ca_spread = lerp(0.18, 0.24, is_dark);
+        float2 disp = rad_dir * total_slope * (disp_px * dpi) * ring_env;
+        float sharp_w = saturate(
+            lerp(0.68, 0.78, is_dark) * wave_band
+          + lerp(0.35, 0.44, is_dark) * ripple_echo
+        );
 
         // Subtle glass prismatic chromatic dispersion across the curved water ripple.
-        float rr = sampleBackdrop(inp.pos.xy + disp * 1.18, sharp_w).r;
-        float rg = sampleBackdrop(inp.pos.xy + disp,        sharp_w).g;
-        float rb = sampleBackdrop(inp.pos.xy + disp * 0.82, sharp_w).b;
+        float rr = sampleBackdrop(inp.pos.xy + disp * (1.0 + ca_spread), sharp_w).r;
+        float rg = sampleBackdrop(inp.pos.xy + disp,                     sharp_w).g;
+        float rb = sampleBackdrop(inp.pos.xy + disp * (1.0 - ca_spread), sharp_w).b;
 
-        // Subtle refractive contrast: lit slope slightly brighter, shadowed trough slightly deeper.
+        // Refractive contrast: lit slope brighter, shadowed trough deeper;
+        // Dark mode grades through the same smoked obsidian glass medium first.
         float3 refr = float3(rr, rg, rb);
-        refr = refr * (1.0 + caustic_spec * 0.22 - trough_shade * 0.14);
+        if (is_dark > 0.5) {
+            refr = gradeDarkGlass(refr);
+            refr = refr * (1.0 + caustic_spec * 0.32 + wet_meniscus * 0.48 - trough_shade * 0.40);
+        } else {
+            refr = refr * (1.0 + caustic_spec * 0.22 - trough_shade * 0.14);
+        }
         refract_rgb = saturate(refr);
-        refract_a = saturate(total_wave_zone * 0.80 * ring_env);
+        refract_a = saturate(total_wave_zone * lerp(0.80, 0.88, is_dark) * ring_env);
     }
 
     // -------------------------------------------------------------------------
@@ -227,9 +274,9 @@ float4 ps_main(VSOut inp) : SV_Target {
     float lobe_raw = saturate(0.54 + 0.30 * s1 + 0.14 * s2);
     float lobe = smoothstep(0.18, 0.88, lobe_raw);
 
-    // Gentle inward penetration depth (2.4px in quiet troughs .. 8.5px in smooth swells)
-    // so the glow hugs the glass bevel cleanly without encroaching on icon/title text.
-    float rim_depth = lerp(2.4, 8.5, lobe) * dpi;
+    // Gentle inward penetration depth (slightly tighter on Dark Smoked obsidian so the
+    // traveling tab bevel gleam stays crisp and liquid instead of milky).
+    float rim_depth = lerp(lerp(2.4, 8.5, lobe), lerp(1.8, 5.8, lobe), is_dark) * dpi;
     float rim_plush = exp(-inner_dist / max(rim_depth, 1.0));
 
     // Soft glass-chamfer highlight (broken by caustic troughs so it never forms a rigid outline).
@@ -262,24 +309,32 @@ float4 ps_main(VSOut inp) : SV_Target {
     float3 base_tint  = inp.tint.rgb;
     float3 core_white = float3(1.0, 1.0, 1.0);
 
-    // Wavefront light: keep translucent so the real 3D glass refraction shines through!
-    float3 wave_light =
+    // Clear/Frost: translucent glass wavefront light over bright refractive backdrop.
+    float3 wave_light_clear =
         base_tint  * ((wave_band * 0.11 + ripple_echo * 0.08) * ring_env)
       + core_white * ((wave_crest * 0.14 + caustic_spec * 0.16) * ring_env);
 
-    // Broad, clean traveling rim caustics: velvety, fluid, never muddy or noisy.
-    float3 rim_light =
-        core_white * (rim_chamfer * border_lit * 0.18)
-      + base_tint  * (rim_plush   * plush_lit  * 0.20);
+    // Dark Smoked: tame wide white wash so the curved obsidian water refraction leads,
+    // keeping a subtle cool-silver ridge + directional glossy wet-meniscus gleam.
+    float3 wave_light_dark =
+        base_tint  * ((wave_band * 0.024 + ripple_echo * 0.030 + wave_crest * 0.055) * ring_env)
+      + core_white * ((caustic_spec * 0.055 + wet_meniscus * 0.135) * ring_env);
 
-    float3 dust_light = core_white * (dust * 0.18);
+    float3 wave_light = lerp(wave_light_clear, wave_light_dark, is_dark);
+
+    // Broad, clean traveling rim caustics: velvety, fluid, tighter & more restrained in Dark.
+    float3 rim_light =
+        core_white * (rim_chamfer * border_lit * lerp(0.18, 0.135, is_dark))
+      + base_tint  * (rim_plush   * plush_lit  * lerp(0.20, 0.085, is_dark));
+
+    float3 dust_light = core_white * (dust * lerp(0.18, 0.11, is_dark));
 
     // Premultiplied (ONE, INV_SRC_ALPHA) with alpha preserved:
     // - `refract_a` smoothly replaces the underlying glass pixel with the curved-lens
     //   displaced desktop sample right on the moving ripple dome.
-    // - Subtle trough darkening (`trough_a`) adds tactile 3D glass wave relief even on flat backgrounds.
+    // - Deeper trough darkening in Dark adds tactile 3D obsidian wave relief even on dark walls.
     // - Restrained luminous caustics add translucent glass gleam without whiteout.
-    float trough_a = trough_shade * 0.10 * ring_env;
+    float trough_a = trough_shade * lerp(0.10, 0.26, is_dark) * ring_env;
     float out_a = saturate(refract_a + trough_a * (1.0 - refract_a)) * tab_mask;
     float3 out_rgb = (refract_rgb * refract_a + wave_light + rim_light + dust_light) * tab_mask;
 
