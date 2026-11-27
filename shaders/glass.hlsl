@@ -241,30 +241,42 @@ float4 ps_main(VSOut inp) : SV_Target {
     // Saturation, brightness & tint:
     // Volume keeps full body presence; Clear tones down dark-bg brightness/tint and adds bright-bg contour.
     float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    float raw_peak = max(col.r, max(col.g, col.b));
     float bright_bg = smoothstep(0.10, 0.65, luma);
     float adaptive_bright = brightness * lerp(1.0, lerp(0.35, 1.0, bright_bg), style_clear);
     float adaptive_tint_a = saturate(tint.a) * lerp(1.0, lerp(0.45, 1.0, bright_bg), style_clear);
 
-    col = saturate(lerp(float3(luma, luma, luma), col, saturation) + adaptive_bright);
+    // Relax over-saturation only on bright high-peak colors (e.g. vivid web logos on white pages)
+    // while keeping dark/mid wallpapers at full saturation. Purely per-pixel -> zero ghosting.
+    float effective_sat = (legibility_mode < -0.01)
+        ? lerp(saturation, min(saturation, 1.05), smoothstep(0.55, 0.92, raw_peak))
+        : saturation;
+
+    col = saturate(lerp(float3(luma, luma, luma), col, effective_sat) + adaptive_bright);
     col = lerp(col, tint.rgb, adaptive_tint_a);
 
-    // Optical legibility protection (keeps crystal glass vibrant while solving 50/50 split legibility):
-    // - legibility_mode < 0 (white ink): 0ms per-pixel neutral-density highlight compression on bright pixels.
+    // Optical legibility protection (strictly per-pixel -> zero spatial ghosting or halos):
+    // - legibility_mode < 0 (white ink): peak-weighted C1 rational shoulder compression.
+    //   Using peak RGB (`max(r,g,b)`) ensures vivid red/blue logos scale in lockstep with
+    //   white paper (no neon overexposure), and the wide rational slope preserves gray-on-white
+    //   text contrast instead of crushing highlights flat.
     // - legibility_mode > 0 (dark ink): clean airy ice-frost lift on deep black pixels.
-    float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
     if (legibility_mode < -0.01) {
         float strength = saturate(-legibility_mode);
-        // Strictly monotonic C1 soft-knee highlight compression (df/dx > 0 everywhere):
-        // eliminates non-monotonic solarization halos around window edges and drop shadows.
-        float knee = lerp(0.76, 0.20, strength);
-        float ceil_luma = lerp(0.84, 0.42, strength);
-        float span = max(ceil_luma - knee, 0.04);
-        float mapped_luma = (post_luma <= knee)
-            ? post_luma
-            : knee + span * tanh((post_luma - knee) / span);
-        float scale = (post_luma > 1e-4) ? (mapped_luma / post_luma) : 1.0;
-        col *= scale;
+        float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+        float post_peak = max(col.r, max(col.g, col.b));
+        float metric = lerp(post_luma, post_peak, 0.85);
+        float knee = lerp(0.34, 0.14, strength);
+        float ceil_v = lerp(0.86, 0.44, strength);
+        if (metric > knee) {
+            float r = clamp((ceil_v - knee) / max(1.0 - knee, 1e-4), 0.05, 0.98);
+            float a = r / max(1.0 - r, 1e-4);
+            float u = (metric - knee) / max(1.0 - knee, 1e-4);
+            float mapped = knee + (ceil_v - knee) * (u * (1.0 + a)) / (u + a);
+            col *= (mapped / max(metric, 1e-4));
+        }
     } else if (legibility_mode > 0.01) {
+        float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
         float strength = saturate(legibility_mode);
         // Strictly monotonic C1 soft-knee floor lift (df/dx > 0 everywhere):
         // leaves bright/mid wallpapers 100% untouched for crystal refraction, and lifts dark
