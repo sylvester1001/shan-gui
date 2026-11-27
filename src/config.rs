@@ -44,6 +44,17 @@ pub enum InactiveCardStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Clear,
+    Dark,
+    #[serde(alias = "light")]
+    Frost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClickEffectKind {
     None,
     #[default]
@@ -118,6 +129,8 @@ pub struct BarConfig {
     pub combine_mode: CombineMode,
     pub inactive_card_style: InactiveCardStyle,
     #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
     pub click_effect: ClickEffectKind,
     pub font_preset: UiFontPreset,
     pub cjk_font_weight: u16,
@@ -144,6 +157,7 @@ impl Default for BarConfig {
             alignment: TaskbarAlignment::Inherit,
             combine_mode: CombineMode::Inherit,
             inactive_card_style: InactiveCardStyle::SoftCharcoal,
+            theme: ThemeMode::System,
             click_effect: ClickEffectKind::GlassWave,
             font_preset: UiFontPreset::Auto,
             cjk_font_weight: 400,
@@ -462,5 +476,17 @@ flush_bottom_left = false
         let text = toml::to_string(&cfg).unwrap();
         let back: BarConfig = toml::from_str(&text).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn theme_mode_frost_and_legacy_light_alias_parse() {
+        let frost: BarConfig = toml::from_str(r#"theme = "frost""#).unwrap();
+        assert_eq!(frost.theme, ThemeMode::Frost);
+
+        let legacy: BarConfig = toml::from_str(r#"theme = "light""#).unwrap();
+        assert_eq!(legacy.theme, ThemeMode::Frost);
+
+        let clear: BarConfig = toml::from_str(r#"theme = "clear""#).unwrap();
+        assert_eq!(clear.theme, ThemeMode::Clear);
     }
 }

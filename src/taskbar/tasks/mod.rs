@@ -20,6 +20,7 @@ mod win_util;
 pub use action::WindowAction;
 pub(crate) use action::{DirectController, WindowController};
 pub use control::{activate_or_toggle_minimize, activate_window_foreground, perform_action};
+pub(crate) use elevation::window_needs_broker;
 pub use enumerate::enumerate_taskbar_windows;
 pub(crate) use enumerate::is_valid_task_window;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};

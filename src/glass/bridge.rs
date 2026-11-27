@@ -4,6 +4,7 @@
 //! `signal_menu` wakes the capture wait so a fade does not sit behind the
 //! idle timeout.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::{
@@ -12,7 +13,21 @@ use windows::Win32::{
 };
 
 use crate::layout::PhysRect;
-use crate::theme::Material;
+use crate::theme::{GlassThemeKind, Material};
+
+static BAR_THEME: AtomicU8 = AtomicU8::new(GlassThemeKind::DarkSmoked as u8);
+
+/// Publishes the resolved glass theme to the D3D11 render thread and wakes it immediately.
+pub fn publish_theme(kind: GlassThemeKind) {
+    let prev = BAR_THEME.swap(kind.to_u8(), Ordering::AcqRel);
+    if prev != kind.to_u8() {
+        signal_menu();
+    }
+}
+
+pub fn current_theme() -> GlassThemeKind {
+    GlassThemeKind::from_u8(BAR_THEME.load(Ordering::Acquire))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlateRequest {

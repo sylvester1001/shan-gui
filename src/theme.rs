@@ -1,16 +1,140 @@
-//! Shared surface for the bar and later windows.
+//! Shared theme & glass material definitions across the bar, floating menus,
+//! click effects, and the settings window.
 //!
-//! Light is what the menu uses now. Dark is a stub so a later switch has a
-//! place to land; nothing in the UI reads it yet.
-//!
-//! Corner shape lives here. The bar, the menu, and later windows read
-//! [`corners`] unless that choice is changed on purpose.
+//! Four user-facing modes (`ThemeMode` in `config.rs`):
+//! - `system` -> follows Windows light/dark theme (`clear` on light, `dark` on dark)
+//! - `clear`  -> ultra-transparent crystal glass + consistent white ink
+//!               + 0ms per-pixel GPU photochromic highlight guard on bright windows
+//! - `dark`   -> iOS-style deep obsidian smoked Liquid Glass + white ink
+//! - `frost`  -> airy light frost glass + dark charcoal ink (tailored for bright/light desktops)
 
-use crate::config::UiFontPreset;
-use crate::ui::palette;
+use crate::config::{ThemeMode, UiFontPreset};
+use crate::ui::palette::{
+    TEXT_PRIMARY_DARK_INK, TEXT_PRIMARY_LIGHT_INK, TEXT_SECONDARY_DARK_INK,
+    TEXT_SECONDARY_LIGHT_INK,
+};
 use crate::ui::typography::{MenuFonts, menu_fonts};
 
-/// Glass and chrome values. Lengths are logical pixels. Colors are `0xRRGGBBAA`.
+/// Concrete resolved appearance for glass surfaces (bar, menus, click FX).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GlassThemeKind {
+    /// iOS-style deep smoked obsidian Liquid Glass with crisp snow-white ink.
+    DarkSmoked = 0,
+    /// Airy ice-light frost glass with deep charcoal ink (best over bright/light wallpapers).
+    Frost = 1,
+    /// Ultra-clear crystal glass with consistent white ink + 0ms GPU photochromic bright-pixel guard.
+    Clear = 2,
+}
+
+impl GlassThemeKind {
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::DarkSmoked,
+            1 => Self::Frost,
+            2 => Self::Clear,
+            _ => Self::DarkSmoked,
+        }
+    }
+
+    /// True when foreground text/icons are dark charcoal (frost glass surface).
+    pub const fn uses_dark_ink(self) -> bool {
+        matches!(self, Self::Frost)
+    }
+}
+
+/// Resolves the active glass appearance from user `ThemeMode` and Windows system theme.
+pub const fn resolve_glass_theme(mode: ThemeMode, system_light: bool) -> GlassThemeKind {
+    match mode {
+        ThemeMode::Dark => GlassThemeKind::DarkSmoked,
+        ThemeMode::Frost => GlassThemeKind::Frost,
+        ThemeMode::System => {
+            if system_light {
+                GlassThemeKind::Clear
+            } else {
+                GlassThemeKind::DarkSmoked
+            }
+        }
+        ThemeMode::Clear => GlassThemeKind::Clear,
+    }
+}
+
+/// Resolves whether opaque windows (like the Settings window) use Light or Dark appearance.
+pub const fn resolve_settings_is_light(mode: ThemeMode, system_light: bool) -> bool {
+    match mode {
+        ThemeMode::Frost => true,
+        ThemeMode::Dark => false,
+        ThemeMode::System | ThemeMode::Clear => system_light,
+    }
+}
+
+/// Theme-level optical adjustments applied on top of `glass_params.toml` for the main bar.
+#[derive(Clone, Copy, Debug)]
+pub struct BarGlassOverride {
+    /// Overrides `glass_params.toml` tint when `Some`; `None` preserves user's clear tint.
+    pub tint: Option<[f32; 4]>,
+    pub saturation: Option<f32>,
+    pub brightness: Option<f32>,
+    /// Minimum optical blur radius (logical px) so scrolling text stays clean on smoked/frosted glass.
+    pub blur_min: f32,
+    pub rim_intensity_mul: f32,
+    pub sheen_mul: f32,
+    /// Passed to `shaders/glass.hlsl`:
+    /// - `-1.0`  = strong dark-smoked highlight compression (white ink stays crisp over #FFF)
+    /// - `+1.0`  = light-frosted shadow lift (dark ink stays crisp over #000)
+    /// - `-0.62` = 0ms per-pixel photochromic highlight guard ONLY on bright pixels in `Clear` mode
+    pub legibility_mode: f32,
+}
+
+pub const fn bar_glass_override(kind: GlassThemeKind) -> BarGlassOverride {
+    match kind {
+        GlassThemeKind::DarkSmoked => BarGlassOverride {
+            // iOS-style deep obsidian smoked glass: rich saturation + crisp bright rim + dark depth.
+            tint: Some([0.05, 0.065, 0.095, 0.44]),
+            saturation: Some(1.38),
+            brightness: Some(-0.04),
+            blur_min: 2.6,
+            rim_intensity_mul: 1.08,
+            sheen_mul: 0.70,
+            legibility_mode: -1.0,
+        },
+        GlassThemeKind::Frost => BarGlassOverride {
+            // Crystal-clear Frost Liquid Glass: matches Clear sharpness with cool refractive clarity.
+            tint: Some([0.98, 0.99, 1.0, 0.07]),
+            saturation: Some(1.36),
+            brightness: Some(0.03),
+            blur_min: 0.0,
+            rim_intensity_mul: 1.15,
+            sheen_mul: 0.75,
+            legibility_mode: 0.65,
+        },
+        GlassThemeKind::Clear => BarGlassOverride {
+            // Preserves user's crystal-clear glass_params.toml while gently rolling off extreme #FFF.
+            tint: None,
+            saturation: None,
+            brightness: None,
+            blur_min: 0.0,
+            rim_intensity_mul: 1.0,
+            sheen_mul: 1.0,
+            legibility_mode: -0.35,
+        },
+    }
+}
+
+/// Luminous tint used by `GlassWave` click FX; 3D water-ripple refraction is identical across themes.
+pub const fn click_fx_tint(kind: GlassThemeKind) -> [f32; 4] {
+    if kind.uses_dark_ink() {
+        [0.36, 0.62, 1.0, 1.0]
+    } else {
+        [0.95, 0.98, 1.0, 1.0]
+    }
+}
+
+/// Glass and chrome values for floating glass menus. Lengths are logical pixels. Colors are `0xRRGGBBAA`.
 #[derive(Clone, Copy, Debug)]
 pub struct Material {
     pub tint: [f32; 4],
@@ -36,11 +160,14 @@ pub struct Material {
     pub style_clear: f32,
     pub inner_glow: f32,
     pub text: u32,
-    /// Secondary labels. Reserved for the upcoming settings window.
     #[allow(dead_code)]
     pub text_secondary: u32,
     pub text_disabled: u32,
     pub separator: u32,
+    /// Borderless hover highlight color (`0xRRGGBBAA`).
+    pub hover_fill: u32,
+    /// Optical legibility mode passed to `glass.hlsl`.
+    pub legibility_mode: f32,
     pub shadow_sigma: f32,
     pub shadow_alpha: f32,
     /// Positive moves the shadow down. Negative leaves more of it above the plate.
@@ -78,9 +205,9 @@ pub struct MenuLook {
     pub spacing: MenuSpacing,
 }
 
-pub fn menu_look(preset: UiFontPreset, cjk_weight: u16) -> MenuLook {
+pub fn menu_look(preset: UiFontPreset, cjk_weight: u16, kind: GlassThemeKind) -> MenuLook {
     MenuLook {
-        material: light(),
+        material: menu_material(kind),
         fonts: menu_fonts(preset, cjk_weight),
         corners: menu_corners(),
         spacing: menu_spacing(),
@@ -131,10 +258,19 @@ pub fn plate_outset_px(material: Material, scale: f32) -> i32 {
     (shadow_pad(material) * scale.max(1.0)).round().max(1.0) as i32
 }
 
-pub fn light() -> Material {
+pub fn menu_material(kind: GlassThemeKind) -> Material {
+    match kind {
+        GlassThemeKind::DarkSmoked => dark_smoked_menu(),
+        GlassThemeKind::Frost => frost_menu(),
+        GlassThemeKind::Clear => clear_light_ink_menu(),
+    }
+}
+
+/// Clear volume liquid glass with white ink + 0ms GPU photochromic white-page guard.
+pub fn clear_light_ink_menu() -> Material {
     Material {
         tint: [1.0, 1.0, 1.0, 0.04],
-        blur_radius: 2.0,
+        blur_radius: 2.5,
         saturation: 1.25,
         brightness: 0.0,
         rim_width: 1.25,
@@ -148,48 +284,125 @@ pub fn light() -> Material {
         sharp_mix: 0.35,
         style_clear: 0.15,
         inner_glow: 0.12,
-        text: palette::TEXT_PRIMARY,
-        text_secondary: palette::TEXT_SECONDARY,
-        text_disabled: dim(palette::TEXT_SECONDARY),
+        text: TEXT_PRIMARY_LIGHT_INK,
+        text_secondary: TEXT_SECONDARY_LIGHT_INK,
+        text_disabled: dim(TEXT_SECONDARY_LIGHT_INK),
         separator: 0xffffff22,
-        shadow_sigma: 22.0,
-        shadow_alpha: 0.20,
-        shadow_offset_y: 6.0,
+        hover_fill: 0xffffff24,
+        legibility_mode: -0.68,
+        shadow_sigma: 12.0,
+        shadow_alpha: 0.08,
+        shadow_offset_y: 4.0,
         sheen: 0.05,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
     }
 }
 
-/// Reserved for the upcoming dark glass theme switch.
-#[allow(dead_code)]
-pub fn dark() -> Material {
+/// Crystal-clear Frost Liquid Glass menu with deep charcoal text.
+pub fn frost_menu() -> Material {
     Material {
-        tint: [0.08, 0.09, 0.12, 0.36],
-        blur_radius: 10.0,
-        saturation: 1.32,
-        brightness: 0.0,
-        rim_width: 1.2,
-        rim_intensity: 0.44,
+        tint: [0.98, 0.99, 1.0, 0.10],
+        blur_radius: 2.2,
+        saturation: 1.35,
+        brightness: 0.03,
+        rim_width: 1.25,
+        rim_intensity: 0.50,
         spec_power: 3.0,
-        refraction_px: 22.0,
-        bezel_height: 20.0,
-        lens_ior: 1.52,
-        lens_depth: 52.0,
+        refraction_px: 18.0,
+        bezel_height: 18.0,
+        lens_ior: 1.50,
+        lens_depth: 48.0,
         ca: 0.04,
-        sharp_mix: 0.15,
-        style_clear: 0.25,
+        sharp_mix: 0.40,
+        style_clear: 0.18,
         inner_glow: 0.13,
-        text: 0xf4f4f5ff,
-        text_secondary: 0xe4e4e7b0,
-        text_disabled: 0xe4e4e766,
-        separator: 0xffffff22,
-        shadow_sigma: 24.0,
-        shadow_alpha: 0.26,
-        shadow_offset_y: 6.0,
-        sheen: 0.05,
+        text: TEXT_PRIMARY_DARK_INK,
+        text_secondary: TEXT_SECONDARY_DARK_INK,
+        text_disabled: dim(TEXT_SECONDARY_DARK_INK),
+        separator: 0x0f172a1e,
+        hover_fill: 0x0f172a16,
+        legibility_mode: 0.72,
+        shadow_sigma: 12.0,
+        shadow_alpha: 0.08,
+        shadow_offset_y: 4.0,
+        sheen: 0.04,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
+    }
+}
+
+/// iOS-style deep smoked obsidian glass menu with crisp snow-white text.
+pub fn dark_smoked_menu() -> Material {
+    Material {
+        tint: [0.05, 0.065, 0.095, 0.46],
+        blur_radius: 5.0,
+        saturation: 1.38,
+        brightness: -0.04,
+        rim_width: 1.25,
+        rim_intensity: 0.50,
+        spec_power: 3.0,
+        refraction_px: 20.0,
+        bezel_height: 18.0,
+        lens_ior: 1.52,
+        lens_depth: 50.0,
+        ca: 0.04,
+        sharp_mix: 0.22,
+        style_clear: 0.18,
+        inner_glow: 0.13,
+        text: TEXT_PRIMARY_LIGHT_INK,
+        text_secondary: TEXT_SECONDARY_LIGHT_INK,
+        text_disabled: dim(TEXT_SECONDARY_LIGHT_INK),
+        separator: 0xffffff22,
+        hover_fill: 0xffffff24,
+        legibility_mode: -1.0,
+        shadow_sigma: 13.0,
+        shadow_alpha: 0.11,
+        shadow_offset_y: 4.0,
+        sheen: 0.04,
+        noise: 0.004,
+        light_dir: [-0.62, -0.78],
+    }
+}
+
+/// Backwards-compatible alias used in unit tests.
+#[cfg(test)]
+pub fn light() -> Material {
+    clear_light_ink_menu()
+}
+
+/// Semantic colors for opaque windows (the upcoming Settings window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsPalette {
+    pub window_bg: u32,
+    pub card_bg: u32,
+    pub card_border: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub accent: u32,
+}
+
+impl SettingsPalette {
+    pub const fn for_light(is_light: bool) -> Self {
+        if is_light {
+            Self {
+                window_bg: 0xf5f6f8ff,
+                card_bg: 0xffffffff,
+                card_border: 0x0f172a14,
+                text_primary: 0x14161aff,
+                text_secondary: 0x57606aff,
+                accent: 0x2563ebff,
+            }
+        } else {
+            Self {
+                window_bg: 0x12141aff,
+                card_bg: 0x1b1f29ff,
+                card_border: 0xffffff14,
+                text_primary: 0xf4f6faff,
+                text_secondary: 0x9aa3b2ff,
+                accent: 0x60a5faff,
+            }
+        }
     }
 }
 
@@ -204,24 +417,24 @@ mod tests {
 
     #[test]
     fn light_text_hierarchy_is_distinct() {
-        let light = light();
-        assert_eq!(light.text_secondary, palette::TEXT_SECONDARY);
-        assert_ne!(light.text, light.text_secondary);
-        assert_ne!(light.text_disabled, light.text_secondary);
+        let m = light();
+        assert_eq!(m.text_secondary, TEXT_SECONDARY_LIGHT_INK);
+        assert_ne!(m.text, m.text_secondary);
+        assert_ne!(m.text_disabled, m.text_secondary);
     }
 
     #[test]
     fn light_glass_is_volume_liquid_glass_with_a_soft_shadow() {
-        let light = light();
-        assert!(light.tint[3] <= 0.25);
-        assert!(light.blur_radius <= 8.0);
-        assert!(light.saturation > 1.2);
-        assert!(light.refraction_px >= 16.0);
-        assert!(light.lens_depth >= 40.0);
-        assert!(light.style_clear < 0.5);
-        assert!(light.shadow_sigma > 16.0);
-        assert!(light.shadow_alpha <= 0.30);
-        assert!(shadow_pad(light) > 8.0);
+        let m = light();
+        assert!(m.tint[3] <= 0.25);
+        assert!(m.blur_radius <= 8.0);
+        assert!(m.saturation > 1.2);
+        assert!(m.refraction_px >= 16.0);
+        assert!(m.lens_depth >= 40.0);
+        assert!(m.style_clear < 0.5);
+        assert!(m.shadow_sigma >= 10.0 && m.shadow_sigma <= 16.0);
+        assert!(m.shadow_alpha <= 0.12);
+        assert!(shadow_pad(m) > 8.0);
         assert_eq!(corners().radius, 18.0);
         assert!(menu_corners().radius >= 22.0);
         assert!((corners().power - 2.8).abs() < 1e-4);
@@ -229,5 +442,44 @@ mod tests {
             crate::layout::BarLayout::default().corner_radius,
             corners().radius
         );
+    }
+
+    #[test]
+    fn theme_resolution_maps_all_four_modes_cleanly() {
+        assert_eq!(
+            resolve_glass_theme(ThemeMode::Dark, true),
+            GlassThemeKind::DarkSmoked
+        );
+        assert_eq!(
+            resolve_glass_theme(ThemeMode::Frost, false),
+            GlassThemeKind::Frost
+        );
+        assert_eq!(
+            resolve_glass_theme(ThemeMode::System, true),
+            GlassThemeKind::Clear
+        );
+        assert_eq!(
+            resolve_glass_theme(ThemeMode::System, false),
+            GlassThemeKind::DarkSmoked
+        );
+        assert_eq!(
+            resolve_glass_theme(ThemeMode::Clear, false),
+            GlassThemeKind::Clear
+        );
+        assert_eq!(
+            resolve_glass_theme(ThemeMode::Clear, true),
+            GlassThemeKind::Clear
+        );
+    }
+
+    #[test]
+    fn dark_and_frost_menus_use_opposing_ink_and_legibility_polarity() {
+        let dark = menu_material(GlassThemeKind::DarkSmoked);
+        let frost = menu_material(GlassThemeKind::Frost);
+        assert!(dark.legibility_mode < 0.0);
+        assert!(frost.legibility_mode > 0.0);
+        assert_eq!(dark.text, TEXT_PRIMARY_LIGHT_INK);
+        assert_eq!(frost.text, TEXT_PRIMARY_DARK_INK);
+        assert_ne!(dark.hover_fill, frost.hover_fill);
     }
 }

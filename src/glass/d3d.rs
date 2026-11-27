@@ -77,7 +77,8 @@ pub struct GlassParamsCb {
     pub opacity: f32,
     /// Fine grain on the frost. The bar passes 0.
     pub noise: f32,
-    pub _pad: f32,
+    /// Optical legibility protection: `< 0` dark-glass highlight compression, `> 0` light-glass shadow lift.
+    pub legibility_mode: f32,
 }
 
 pub struct D3DGlassRenderer {
@@ -468,5 +469,18 @@ fn compile_shaders(
             .context("CreatePixelShader")?;
 
         Ok((vs.unwrap(), ps.unwrap()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_hlsl_compiles_cleanly() {
+        compile_blob(FALLBACK_HLSL, s!("vs_main"), s!("vs_5_0"))
+            .expect("glass.hlsl vs_main should compile");
+        compile_blob(FALLBACK_HLSL, s!("ps_main"), s!("ps_5_0"))
+            .expect("glass.hlsl ps_main should compile");
     }
 }

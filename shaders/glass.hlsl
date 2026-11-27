@@ -34,7 +34,7 @@ cbuffer GlassParamsCB : register(b0) {
     float style_clear;
     float opacity;
     float noise;
-    float _pad;
+    float legibility_mode;
 };
 
 float4 fade(float4 c) {
@@ -247,6 +247,40 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     col = saturate(lerp(float3(luma, luma, luma), col, saturation) + adaptive_bright);
     col = lerp(col, tint.rgb, adaptive_tint_a);
+
+    // Optical legibility protection (keeps crystal glass vibrant while solving 50/50 split legibility):
+    // - legibility_mode < 0 (white ink): 0ms per-pixel neutral-density highlight compression on bright pixels.
+    // - legibility_mode > 0 (dark ink): clean airy ice-frost lift on deep black pixels.
+    float post_luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    if (legibility_mode < -0.01) {
+        float strength = saturate(-legibility_mode);
+        // Strictly monotonic C1 soft-knee highlight compression (df/dx > 0 everywhere):
+        // eliminates non-monotonic solarization halos around window edges and drop shadows.
+        float knee = lerp(0.76, 0.20, strength);
+        float ceil_luma = lerp(0.84, 0.42, strength);
+        float span = max(ceil_luma - knee, 0.04);
+        float mapped_luma = (post_luma <= knee)
+            ? post_luma
+            : knee + span * tanh((post_luma - knee) / span);
+        float scale = (post_luma > 1e-4) ? (mapped_luma / post_luma) : 1.0;
+        col *= scale;
+    } else if (legibility_mode > 0.01) {
+        float strength = saturate(legibility_mode);
+        // Strictly monotonic C1 soft-knee floor lift (df/dx > 0 everywhere):
+        // leaves bright/mid wallpapers 100% untouched for crystal refraction, and lifts dark
+        // backdrops with chroma-preserving exposure rather than chalky white fog.
+        float knee = lerp(0.38, 0.62, strength);
+        float floor_luma = lerp(0.30, 0.48, strength);
+        float span = max(knee - floor_luma, 0.04);
+        float mapped_luma = (post_luma >= knee)
+            ? post_luma
+            : knee - span * tanh((knee - post_luma) / span);
+        float delta = max(mapped_luma - post_luma, 0.0);
+        float lift = saturate(delta / max(0.968 - post_luma, 1e-4));
+        float3 crystal_lift = saturate(col + delta * float3(0.98, 0.995, 1.02));
+        float3 frost_lift = lerp(col, float3(0.95, 0.97, 1.0), lift);
+        col = lerp(crystal_lift, frost_lift, 0.25);
+    }
 
     // Top soft sheen. The bar keeps a small value. A menu uses a little more.
     float y_frac = saturate((rel.y + half_size.y) / max(half_size.y * 2.0, 1.0));

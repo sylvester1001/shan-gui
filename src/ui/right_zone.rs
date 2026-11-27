@@ -6,7 +6,7 @@ use gpui::{
     Styled, Window, div, font, px, rgba,
 };
 
-use super::{IslandUiView, palette};
+use super::IslandUiView;
 use crate::taskbar::{
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
@@ -16,11 +16,12 @@ use crate::taskbar::{
 
 impl IslandUiView {
     pub(super) fn fluent_glyph(&self, glyph: char, size: f32) -> AnyElement {
+        let pal = self.ui_palette();
         div()
             .font(font("Segoe Fluent Icons"))
             .text_size(px(size))
             .line_height(px(size))
-            .text_color(rgba(palette::TEXT_PRIMARY))
+            .text_color(rgba(pal.text_primary))
             .flex_shrink_0()
             .child(SharedString::from(glyph.to_string()))
             .into_any_element()
@@ -33,8 +34,9 @@ impl IslandUiView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
-        let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
+        let pal = self.ui_palette();
+        let hover_bg: Hsla = rgba(pal.right_item_hover).into();
+        let active_bg: Hsla = rgba(pal.right_item_pressed).into();
         div()
             .id(id)
             .px(px(9.0))
@@ -57,8 +59,9 @@ impl IslandUiView {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
-        let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
+        let pal = self.ui_palette();
+        let hover_bg: Hsla = rgba(pal.right_item_hover).into();
+        let active_bg: Hsla = rgba(pal.right_item_pressed).into();
         let net = self.fluent_glyph(network_glyph(self.sys_status.network), 16.0);
         let vol = self.fluent_glyph(
             volume_glyph(self.sys_status.muted, self.sys_status.volume_pct),
@@ -124,8 +127,9 @@ impl IslandUiView {
         font_weight: FontWeight,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover_bg: Hsla = rgba(palette::RIGHT_ITEM_HOVER).into();
-        let active_bg: Hsla = rgba(palette::RIGHT_ITEM_PRESSED).into();
+        let pal = self.ui_palette();
+        let hover_bg: Hsla = rgba(pal.right_item_hover).into();
+        let active_bg: Hsla = rgba(pal.right_item_pressed).into();
         let time_text = SharedString::from(self.sys_status.time_text.clone());
         let date_text = SharedString::from(self.sys_status.date_text.clone());
 
@@ -147,7 +151,7 @@ impl IslandUiView {
                     .text_xs()
                     .line_height(px(14.0))
                     .font_weight(font_weight)
-                    .text_color(rgba(palette::TEXT_PRIMARY))
+                    .text_color(rgba(pal.text_primary))
                     .child(time_text),
             )
             .child(
@@ -155,7 +159,7 @@ impl IslandUiView {
                     .text_xs()
                     .line_height(px(14.0))
                     .font_weight(font_weight)
-                    .text_color(rgba(palette::TEXT_SECONDARY))
+                    .text_color(rgba(pal.text_secondary))
                     .child(date_text),
             )
             .on_click(cx.listener(|_, _, _, _| {
