@@ -33,7 +33,7 @@ use crate::taskbar::{
 use crate::win32::{FLYOUT_NONE, current_foreground_flyout};
 
 pub fn spawn_tray_probe_once() {
-    if std::env::var_os("TEST_BAR_NO_SHELL_TAKEOVER").is_some() {
+    if std::env::var_os("SHAN_GUI_NO_SHELL_TAKEOVER").is_some() {
         return;
     }
 

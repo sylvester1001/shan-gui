@@ -418,7 +418,7 @@ mod tests {
 
     fn start(mock: Arc<Mock>, peer_ok: fn(u32) -> bool) -> Running {
         let name = format!(
-            r"\\.\pipe\test-bar-broker-test-{}-{}",
+            r"\\.\pipe\shan-gui-broker-test-{}-{}",
             std::process::id(),
             NEXT_PIPE.fetch_add(1, Ordering::SeqCst)
         );
