@@ -47,9 +47,13 @@ pub fn spawn_glass_thread(ui_hwnd_raw: isize, geom: ResolvedGeometry, layout: Ba
         .spawn(move || {
             let ui_hwnd = HWND(ui_hwnd_raw as *mut core::ffi::c_void);
             match run_glass_loop(ui_hwnd, geom, layout) {
-                Ok(()) => crate::taskbar::menu::diag::trace("glass", || "glass loop exited cleanly"),
+                Ok(()) => {
+                    crate::taskbar::menu::diag::trace("glass", || "glass loop exited cleanly")
+                }
                 Err(err) => {
-                    crate::taskbar::menu::diag::trace("glass", || format!("glass loop error: {err:?}"));
+                    crate::taskbar::menu::diag::trace("glass", || {
+                        format!("glass loop error: {err:?}")
+                    });
                     log::error!("Glass thread error: {err:?}");
                 }
             }
@@ -87,8 +91,7 @@ fn build_glass_cb(
             (glass_rect.top - cap_rect.top) as f32,
         ],
         cap_size: [cap_rect.width() as f32, cap_rect.height() as f32],
-        corner_radius: (crate::theme::corners().radius * scale)
-            .min(bar_rect.height() as f32 * 0.5),
+        corner_radius: (crate::theme::corners().radius * scale).min(bar_rect.height() as f32 * 0.5),
         has_capture: 0.0,
         debug_view: 0,
         bezel: 0.0,
@@ -494,7 +497,8 @@ impl GlassYieldController {
                 200
             };
             unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let _ =
+                    MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
         paused
@@ -599,7 +603,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         dpi_scale: geom.scale_factor,
     };
 
-    let capture_pad_phys = (96.0 * geom.scale_factor).round().max(96.0) as i32;
+    let capture_pad_phys = (36.0 * geom.scale_factor).round().max(36.0) as i32;
     let mut capture = DesktopCapture::new(
         renderer.device.clone(),
         renderer.context.clone(),
@@ -753,9 +757,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     .has_frame
                     .then(|| (capture.tex(), capture.srv(), capture.tex_format()));
                 let fx_now = Instant::now();
-                let fx_pass = click_fx
-                    .as_mut()
-                    .map(|engine| (engine, fx_space, fx_now));
+                let fx_pass = click_fx.as_mut().map(|engine| (engine, fx_space, fx_now));
                 if render_backdrop_pass(
                     &renderer,
                     &mut blur,
@@ -772,7 +774,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     freshly_rendered = cap.has_frame;
                     // Guard against runaway frame rates if the waitable object returned
                     // immediately during an animation with a static desktop backdrop.
-                    if fx_active && !cap.updated && wait_started.elapsed() < Duration::from_millis(2)
+                    if fx_active
+                        && !cap.updated
+                        && wait_started.elapsed() < Duration::from_millis(2)
                     {
                         let _ = unsafe { DwmFlush() };
                     }
@@ -809,9 +813,15 @@ mod tests {
         gate.arm(t0, Duration::from_millis(120));
         assert!(gate.is_active(t0 + Duration::from_millis(10)));
         // Teardown black frame at 10ms is absorbed without rendering.
-        assert_eq!(gate.step(t0 + Duration::from_millis(10), true), (true, false));
+        assert_eq!(
+            gate.step(t0 + Duration::from_millis(10), true),
+            (true, false)
+        );
         // Clean desktop frame at 50ms updates backdrop_sharp but waits for settle end.
-        assert_eq!(gate.step(t0 + Duration::from_millis(50), true), (true, false));
+        assert_eq!(
+            gate.step(t0 + Duration::from_millis(50), true),
+            (true, false)
+        );
         // Once settled at 120ms, even with no brand-new frame, forces one clean render.
         assert_eq!(
             gate.step(t0 + Duration::from_millis(120), false),
