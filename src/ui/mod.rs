@@ -822,7 +822,7 @@ impl Render for IslandUiView {
             .flex_shrink_0()
             .child(self.render_utility_button(
                 "btn-tray-overflow",
-                self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 12.0),
+                self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
                 |view, _, _| {
                     crate::taskbar::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),

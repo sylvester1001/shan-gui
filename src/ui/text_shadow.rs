@@ -25,8 +25,9 @@ use windows::{
             DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_DEFAULT,
             DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
             DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TRIMMING,
             DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
             DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteInlineObject,
@@ -46,27 +47,33 @@ const SHADOW_R: f32 = 8.0 / 255.0;
 const SHADOW_G: f32 = 14.0 / 255.0;
 const SHADOW_B: f32 = 24.0 / 255.0;
 
-/// Layer 1: tight contact Gaussian shadow hugs white glyph strokes without a wide smoky cloud.
+/// Layer 1: centered tight contact shadow (zero vertical drop so no gray shelf hangs beneath text).
 const SIGMA_TIGHT_LOG: f32 = 0.85;
-const OFFSET_TIGHT_Y_LOG: f32 = 0.5;
+const OFFSET_TIGHT_Y_LOG: f32 = 0.0;
 const ALPHA_TIGHT: f32 = 0.44;
 
-/// Layer 2: soft airy Gaussian lift eliminates any hard/cyberpunk edge feel.
+/// Layer 2: centered soft Gaussian feathering.
 const SIGMA_SOFT_LOG: f32 = 2.0;
-const OFFSET_SOFT_Y_LOG: f32 = 1.0;
+const OFFSET_SOFT_Y_LOG: f32 = 0.0;
 const ALPHA_SOFT: f32 = 0.24;
 
-/// Logical padding around the text box so Gaussian tails decay smoothly to zero without clipping.
-const PAD_LOG: f32 = 6.0;
+/// C1 soft ceiling on blurred mask density: leaves Gaussian tails and sparse Latin strokes
+/// (`v <= KNEE`) 100% untouched while curbing ink buildup inside dense CJK character cavities.
+const DENSITY_CAP_KNEE: f32 = 0.42;
+const DENSITY_CAP_CEIL: f32 = 0.68;
 
-/// Hard LRU cache ceiling for rasterized labels (< ~2 MB worst-case even at 4K 200% DPI).
-const MAX_CACHE_ENTRIES: usize = 32;
+/// Logical padding around the text box so Gaussian tails decay smoothly to zero without clipping.
+const PAD_LOG: f32 = 7.0;
+
+/// Hard LRU cache ceiling for rasterized labels & utility glyphs (< ~2 MB worst-case at 4K).
+const MAX_CACHE_ENTRIES: usize = 40;
 /// Hard ceiling for intrinsic width measurements (tiny 4-byte entries).
 const MAX_WIDTH_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TextAlign {
     Leading,
+    Center,
     Trailing,
 }
 
@@ -87,12 +94,28 @@ impl ShadowFontSpec {
         cjk_family: String,
         cjk_weight: i32,
     ) -> Self {
+        Self::with_size(
+            latin_family,
+            latin_weight,
+            cjk_family,
+            cjk_weight,
+            DEFAULT_FONT_PX,
+        )
+    }
+
+    pub(super) fn with_size(
+        latin_family: String,
+        latin_weight: i32,
+        cjk_family: String,
+        cjk_weight: i32,
+        font_px: f32,
+    ) -> Self {
         Self {
             latin_family,
             latin_weight,
             cjk_family,
             cjk_weight,
-            font_px_x100: (DEFAULT_FONT_PX * 100.0).round() as u16,
+            font_px_x100: (font_px * 100.0).round() as u16,
         }
     }
 
@@ -263,6 +286,13 @@ pub(super) fn shadowed_label_element(
                 TextAlign::Leading => {
                     (f32::from(bounds.origin.x) * scale).round() - label.pad_phys as f32
                 }
+                TextAlign::Center => {
+                    let center_phys = (f32::from(bounds.origin.x) * scale).round()
+                        + ((f32::from(bounds.size.width) * scale - label.content_w_phys as f32)
+                            * 0.5)
+                            .round();
+                    center_phys - label.pad_phys as f32
+                }
                 TextAlign::Trailing => {
                     let right_phys =
                         (f32::from(bounds.origin.x + bounds.size.width) * scale).round();
@@ -322,13 +352,20 @@ fn rasterize_shadowed_label(
 ) -> Result<CachedLabel> {
     let pad_phys = (PAD_LOG * scale).ceil() as i32;
     let (content_w_phys, img_w, img_h, raw_mask, fg_mask) = with_draw_context(|draw| {
-        let layout = draw.layout(text, font, scale, max_w_phys as f32, align, true)?;
+        let trim_ellipsis = align != TextAlign::Center;
+        let layout = draw.layout(text, font, scale, max_w_phys as f32, align, trim_ellipsis)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut metrics) }.context("shadow layout metrics")?;
 
         // Shrink the allocated texture to the actual drawn text width (+1px safety margin)
         // so short labels like "Grok Bot" only occupy ~20 KB instead of full tab width.
-        let content_w = (metrics.width.ceil() as i32 + 1).clamp(1, max_w_phys.max(1));
+        // Centered icons keep the full target box so DirectWrite centering stays exact.
+        let content_w = match align {
+            TextAlign::Center => max_w_phys.max(1),
+            TextAlign::Leading | TextAlign::Trailing => {
+                (metrics.width.ceil() as i32 + 1).clamp(1, max_w_phys.max(1))
+            }
+        };
         let img_w = content_w + pad_phys * 2;
         let img_h = h_phys.max(1) + pad_phys * 2;
         let mut raw_mask = vec![0.0f32; (img_w * img_h) as usize];
@@ -352,7 +389,7 @@ fn rasterize_shadowed_label(
         // Re-align inside the tight `content_w` texture box:
         // for trailing alignment, shift the layout origin left so right edge lands at `pad + content_w`.
         let draw_x = match align {
-            TextAlign::Leading => pad_phys as f32,
+            TextAlign::Leading | TextAlign::Center => pad_phys as f32,
             TextAlign::Trailing => (pad_phys + content_w - max_w_phys) as f32,
         };
         let draw_y = pad_phys as f32 + ((h_phys as f32 - metrics.height) * 0.5).round();
@@ -415,10 +452,10 @@ fn compose_shadowed_bgra(
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
-            let s1 = (sample_y_linear(&blur_tight, w, h, x, y as f32 - off1_y) * ALPHA_TIGHT)
-                .clamp(0.0, 1.0);
-            let s2 = (sample_y_linear(&blur_soft, w, h, x, y as f32 - off2_y) * ALPHA_SOFT)
-                .clamp(0.0, 1.0);
+            let raw_s1 = sample_y_linear(&blur_tight, w, h, x, y as f32 - off1_y);
+            let raw_s2 = sample_y_linear(&blur_soft, w, h, x, y as f32 - off2_y);
+            let s1 = (soft_cap_density(raw_s1) * ALPHA_TIGHT).clamp(0.0, 1.0);
+            let s2 = (soft_cap_density(raw_s2) * ALPHA_SOFT).clamp(0.0, 1.0);
             let sa = (1.0 - (1.0 - s1) * (1.0 - s2)) * fg_a_scale;
             let fa = fg_mask[idx].clamp(0.0, 1.0);
 
@@ -443,6 +480,15 @@ fn compose_shadowed_bgra(
         }
     }
     out
+}
+
+fn soft_cap_density(v: f32) -> f32 {
+    if v <= DENSITY_CAP_KNEE {
+        v.max(0.0)
+    } else {
+        let span = DENSITY_CAP_CEIL - DENSITY_CAP_KNEE;
+        DENSITY_CAP_KNEE + span * ((v - DENSITY_CAP_KNEE) / span).tanh()
+    }
 }
 
 fn sample_y_linear(buf: &[f32], w: usize, h: usize, x: usize, yf: f32) -> f32 {
@@ -586,6 +632,7 @@ impl DrawContext {
             layout
                 .SetTextAlignment(match align {
                     TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                    TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                     TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
                 })
                 .context("text alignment")?;
@@ -950,5 +997,17 @@ mod tests {
             dark_shadow > 80,
             "expected smooth feathered dark Gaussian shadow pixels"
         );
+    }
+
+    #[test]
+    fn soft_cap_density_leaves_tails_linear_and_caps_dense_overlap() {
+        // Below knee: 100% linear (no halo widening on tails or sparse strokes).
+        assert_eq!(soft_cap_density(0.0), 0.0);
+        assert!((soft_cap_density(0.15) - 0.15).abs() < 1e-6);
+        assert!((soft_cap_density(DENSITY_CAP_KNEE) - DENSITY_CAP_KNEE).abs() < 1e-6);
+        // Above knee: strictly monotonic and smoothly capped below DENSITY_CAP_CEIL.
+        let mid = soft_cap_density(0.70);
+        let high = soft_cap_density(0.95);
+        assert!(mid > DENSITY_CAP_KNEE && mid < high && high < DENSITY_CAP_CEIL);
     }
 }

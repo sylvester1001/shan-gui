@@ -7,8 +7,9 @@ use gpui::{
 };
 
 use super::IslandUiView;
-use super::text_shadow::TextAlign;
+use super::text_shadow::{self, ShadowFontSpec, TextAlign};
 use super::typography::Typography;
+use crate::theme::GlassThemeKind;
 use crate::taskbar::{
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
@@ -19,13 +20,31 @@ use crate::taskbar::{
 impl IslandUiView {
     pub(super) fn fluent_glyph(&self, glyph: char, size: f32) -> AnyElement {
         let pal = self.ui_palette();
+        let text = SharedString::from(glyph.to_string());
+        if self.resolved_glass_theme() == GlassThemeKind::Clear {
+            let spec = ShadowFontSpec::with_size(
+                "Segoe Fluent Icons".to_string(),
+                400,
+                "Segoe Fluent Icons".to_string(),
+                400,
+                size,
+            );
+            return text_shadow::shadowed_label_element(
+                text,
+                pal.text_primary,
+                spec,
+                size,
+                TextAlign::Center,
+                Some(size),
+            );
+        }
         div()
             .font(font("Segoe Fluent Icons"))
             .text_size(px(size))
             .line_height(px(size))
             .text_color(rgba(pal.text_primary))
             .flex_shrink_0()
-            .child(SharedString::from(glyph.to_string()))
+            .child(text)
             .into_any_element()
     }
 
@@ -136,6 +155,13 @@ impl IslandUiView {
         let time_text = SharedString::from(self.sys_status.time_text.clone());
         let date_text = SharedString::from(self.sys_status.date_text.clone());
 
+        let date_color = if self.resolved_glass_theme() == GlassThemeKind::Clear {
+            // Keep date 100% opaque white in Clear so it never blends with its dark shadow into gray.
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+
         div()
             .id("btn-clock")
             .px(px(9.0))
@@ -159,7 +185,7 @@ impl IslandUiView {
             ))
             .child(self.crisp_inline_label_weighted(
                 date_text,
-                pal.text_secondary,
+                date_color,
                 typo,
                 Some(font_weight),
                 14.0,
