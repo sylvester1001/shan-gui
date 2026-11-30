@@ -47,23 +47,18 @@ const SHADOW_R: f32 = 8.0 / 255.0;
 const SHADOW_G: f32 = 14.0 / 255.0;
 const SHADOW_B: f32 = 24.0 / 255.0;
 
-/// Layer 1: centered tight contact shadow (zero vertical drop so no gray shelf hangs beneath text).
+/// Layer 1: tight contact Gaussian shadow hugs white glyph strokes without a wide smoky cloud.
 const SIGMA_TIGHT_LOG: f32 = 0.85;
-const OFFSET_TIGHT_Y_LOG: f32 = 0.0;
+const OFFSET_TIGHT_Y_LOG: f32 = 0.5;
 const ALPHA_TIGHT: f32 = 0.44;
 
-/// Layer 2: centered soft Gaussian feathering.
+/// Layer 2: soft airy Gaussian lift eliminates any hard/cyberpunk edge feel.
 const SIGMA_SOFT_LOG: f32 = 2.0;
-const OFFSET_SOFT_Y_LOG: f32 = 0.0;
+const OFFSET_SOFT_Y_LOG: f32 = 1.0;
 const ALPHA_SOFT: f32 = 0.24;
 
-/// C1 soft ceiling on blurred mask density: leaves Gaussian tails and sparse Latin strokes
-/// (`v <= KNEE`) 100% untouched while curbing ink buildup inside dense CJK character cavities.
-const DENSITY_CAP_KNEE: f32 = 0.42;
-const DENSITY_CAP_CEIL: f32 = 0.68;
-
 /// Logical padding around the text box so Gaussian tails decay smoothly to zero without clipping.
-const PAD_LOG: f32 = 7.0;
+const PAD_LOG: f32 = 6.0;
 
 /// Hard LRU cache ceiling for rasterized labels & utility glyphs (< ~2 MB worst-case at 4K).
 const MAX_CACHE_ENTRIES: usize = 40;
@@ -452,10 +447,10 @@ fn compose_shadowed_bgra(
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
-            let raw_s1 = sample_y_linear(&blur_tight, w, h, x, y as f32 - off1_y);
-            let raw_s2 = sample_y_linear(&blur_soft, w, h, x, y as f32 - off2_y);
-            let s1 = (soft_cap_density(raw_s1) * ALPHA_TIGHT).clamp(0.0, 1.0);
-            let s2 = (soft_cap_density(raw_s2) * ALPHA_SOFT).clamp(0.0, 1.0);
+            let s1 = (sample_y_linear(&blur_tight, w, h, x, y as f32 - off1_y) * ALPHA_TIGHT)
+                .clamp(0.0, 1.0);
+            let s2 = (sample_y_linear(&blur_soft, w, h, x, y as f32 - off2_y) * ALPHA_SOFT)
+                .clamp(0.0, 1.0);
             let sa = (1.0 - (1.0 - s1) * (1.0 - s2)) * fg_a_scale;
             let fa = fg_mask[idx].clamp(0.0, 1.0);
 
@@ -480,15 +475,6 @@ fn compose_shadowed_bgra(
         }
     }
     out
-}
-
-fn soft_cap_density(v: f32) -> f32 {
-    if v <= DENSITY_CAP_KNEE {
-        v.max(0.0)
-    } else {
-        let span = DENSITY_CAP_CEIL - DENSITY_CAP_KNEE;
-        DENSITY_CAP_KNEE + span * ((v - DENSITY_CAP_KNEE) / span).tanh()
-    }
 }
 
 fn sample_y_linear(buf: &[f32], w: usize, h: usize, x: usize, yf: f32) -> f32 {
@@ -997,17 +983,5 @@ mod tests {
             dark_shadow > 80,
             "expected smooth feathered dark Gaussian shadow pixels"
         );
-    }
-
-    #[test]
-    fn soft_cap_density_leaves_tails_linear_and_caps_dense_overlap() {
-        // Below knee: 100% linear (no halo widening on tails or sparse strokes).
-        assert_eq!(soft_cap_density(0.0), 0.0);
-        assert!((soft_cap_density(0.15) - 0.15).abs() < 1e-6);
-        assert!((soft_cap_density(DENSITY_CAP_KNEE) - DENSITY_CAP_KNEE).abs() < 1e-6);
-        // Above knee: strictly monotonic and smoothly capped below DENSITY_CAP_CEIL.
-        let mid = soft_cap_density(0.70);
-        let high = soft_cap_density(0.95);
-        assert!(mid > DENSITY_CAP_KNEE && mid < high && high < DENSITY_CAP_CEIL);
     }
 }
