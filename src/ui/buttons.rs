@@ -581,10 +581,21 @@ impl IslandUiView {
                     } else {
                         label_wrap.overflow_hidden()
                     };
+                let pill_bg_rgba = if item.is_uac {
+                    pal.uac_urgent_bg
+                } else if is_active {
+                    pal.pill_active_bg
+                } else {
+                    pal.card_background(idle_style)
+                };
+                // Account for the pill fill alpha (+ a small margin for the active under-glow).
+                let dst_alpha = ((pill_bg_rgba & 0xff) as f32 / 255.0)
+                    + if is_active || item.is_uac { 0.03 } else { 0.0 };
                 label_wrap.child(self.crisp_label(
                     SharedString::from(item.title.clone()),
                     pal.text_primary,
                     typo,
+                    dst_alpha,
                 ))
             })
             .child(self.render_window_indicator(is_active, item.is_uac, false))

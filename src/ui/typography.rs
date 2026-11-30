@@ -300,6 +300,7 @@ impl IslandUiView {
         text: SharedString,
         color: u32,
         typo: &Typography,
+        dst_alpha: f32,
     ) -> AnyElement {
         if self.resolved_glass_theme() == GlassThemeKind::Clear {
             let spec = Self::shadow_font_spec(typo, None);
@@ -310,6 +311,7 @@ impl IslandUiView {
                 18.0,
                 TextAlign::Leading,
                 None,
+                dst_alpha,
             );
         }
         Self::plain_crisp_label(text, color, typo)
@@ -322,8 +324,9 @@ impl IslandUiView {
         typo: &Typography,
         line_height: f32,
         align: TextAlign,
+        dst_alpha: f32,
     ) -> AnyElement {
-        self.crisp_inline_label_weighted(text, color, typo, None, line_height, align)
+        self.crisp_inline_label_weighted(text, color, typo, None, line_height, align, dst_alpha)
     }
 
     pub(super) fn crisp_inline_label_weighted(
@@ -334,6 +337,7 @@ impl IslandUiView {
         latin_weight_override: Option<FontWeight>,
         line_height: f32,
         align: TextAlign,
+        dst_alpha: f32,
     ) -> AnyElement {
         if self.resolved_glass_theme() == GlassThemeKind::Clear {
             let spec = Self::shadow_font_spec(typo, latin_weight_override);
@@ -345,6 +349,7 @@ impl IslandUiView {
                 line_height,
                 align,
                 Some(width),
+                dst_alpha,
             );
         }
         if let Some(weight) = latin_weight_override {

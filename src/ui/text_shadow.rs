@@ -128,6 +128,10 @@ struct CacheKey {
     h_phys: i32,
     align: TextAlign,
     scale_x100: u16,
+    /// Alpha (0..255) already written into GPUI's transparent backbuffer behind this label
+    /// (e.g. tab pill fill or right-zone capsule). Used to compensate GPUI Windows's
+    /// `DestBlendAlpha = ONE` blend state so anti-aliased glyph edges never over-darken.
+    dst_alpha_u8: u8,
 }
 
 #[derive(Clone)]
@@ -241,6 +245,8 @@ pub(super) fn measure_logical_width(text: &str, font: &ShadowFontSpec, scale: f3
 /// Pass `intrinsic_width_log = None` for flex-growing labels (e.g. taskbar tabs, which use the
 /// flex container's exact laid-out width with DirectWrite ellipsis trimming), or `Some(w)` for
 /// shrink-wrapped inline labels (e.g. IME and clock).
+/// `dst_alpha` (`0.0..=1.0`) is the alpha already painted beneath this label inside GPUI's
+/// transparent swapchain (tab pill / right capsule), compensating GPUI's additive alpha blend.
 pub(super) fn shadowed_label_element(
     text: SharedString,
     color: u32,
@@ -248,8 +254,10 @@ pub(super) fn shadowed_label_element(
     line_height_log: f32,
     align: TextAlign,
     intrinsic_width_log: Option<f32>,
+    dst_alpha: f32,
 ) -> AnyElement {
     let text_str = text.to_string();
+    let dst_alpha_u8 = (dst_alpha.clamp(0.0, 0.95) * 255.0).round() as u8;
     let el = canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, (), window, _cx| {
@@ -267,6 +275,7 @@ pub(super) fn shadowed_label_element(
                 h_phys,
                 align,
                 scale_x100: (scale * 100.0).round() as u16,
+                dst_alpha_u8,
             };
 
             let (cached, evicted) = get_or_rasterize(key, scale);
@@ -296,13 +305,13 @@ pub(super) fn shadowed_label_element(
             };
             let origin_y_phys =
                 (f32::from(bounds.origin.y) * scale).round() - label.pad_phys as f32;
-            let paint_bounds = Bounds {
-                origin: point(px(origin_x_phys / scale), px(origin_y_phys / scale)),
-                size: size(
-                    px(label.img_w as f32 / scale),
-                    px(label.img_h as f32 / scale),
-                ),
-            };
+            let paint_bounds = exact_paint_bounds(
+                origin_x_phys,
+                origin_y_phys,
+                label.img_w,
+                label.img_h,
+                scale,
+            );
             let _ = window.paint_image(paint_bounds, Corners::default(), label.image, 0, false);
         },
     );
@@ -314,6 +323,28 @@ pub(super) fn shadowed_label_element(
             .into_any_element()
     } else {
         el.w_full().h(px(line_height_log)).into_any_element()
+    }
+}
+
+/// Compute logical `Bounds<Pixels>` that survive GPUI's `paint_image` physical-pixel snapping
+/// (`bounds.scale(scale).map_origin(floor).map_size(ceil)`) with 100% exact 1:1 texel alignment
+/// at fractional DPI scales (1.25, 1.5, 1.75, 2.25, etc.) — preventing +1px bilinear stretching.
+fn exact_paint_bounds(
+    origin_x_phys: f32,
+    origin_y_phys: f32,
+    img_w: i32,
+    img_h: i32,
+    scale: f32,
+) -> Bounds<gpui::Pixels> {
+    Bounds {
+        origin: point(
+            px((origin_x_phys + 0.25) / scale),
+            px((origin_y_phys + 0.25) / scale),
+        ),
+        size: size(
+            px((img_w as f32 - 0.25) / scale),
+            px((img_h as f32 - 0.25) / scale),
+        ),
     }
 }
 
@@ -329,6 +360,7 @@ fn get_or_rasterize(key: CacheKey, scale: f32) -> (Option<CachedLabel>, Vec<Arc<
         key.h_phys,
         key.align,
         scale,
+        key.dst_alpha_u8 as f32 / 255.0,
     ) else {
         return (None, Vec::new());
     };
@@ -344,6 +376,7 @@ fn rasterize_shadowed_label(
     h_phys: i32,
     align: TextAlign,
     scale: f32,
+    dst_alpha: f32,
 ) -> Result<CachedLabel> {
     let pad_phys = (PAD_LOG * scale).ceil() as i32;
     let (content_w_phys, img_w, img_h, raw_mask, fg_mask) = with_draw_context(|draw| {
@@ -402,7 +435,15 @@ fn rasterize_shadowed_label(
         Ok((content_w, img_w, img_h, raw_mask, fg_mask))
     })?;
 
-    let bgra = compose_shadowed_bgra(&raw_mask, &fg_mask, img_w as usize, img_h as usize, color, scale);
+    let bgra = compose_shadowed_bgra(
+        &raw_mask,
+        &fg_mask,
+        img_w as usize,
+        img_h as usize,
+        color,
+        scale,
+        dst_alpha,
+    );
     let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(img_w as u32, img_h as u32, bgra)
         .context("shadow label buffer dimensions")?;
     let image = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
@@ -426,12 +467,14 @@ fn compose_shadowed_bgra(
     h: usize,
     color: u32,
     scale: f32,
+    dst_alpha: f32,
 ) -> Vec<u8> {
     let (fg_r_u, fg_g_u, fg_b_u, fg_a_u) = unpack_rgba(color);
     let fg_r = fg_r_u as f32 / 255.0;
     let fg_g = fg_g_u as f32 / 255.0;
     let fg_b = fg_b_u as f32 / 255.0;
     let fg_a_scale = fg_a_u as f32 / 255.0;
+    let inv_dst_a = (1.0 - dst_alpha.clamp(0.0, 0.95)).max(0.05);
 
     let blur_tight = separable_gaussian_blur(raw_mask, w, h, SIGMA_TIGHT_LOG * scale);
     let blur_soft = separable_gaussian_blur(raw_mask, w, h, SIGMA_SOFT_LOG * scale);
@@ -454,27 +497,61 @@ fn compose_shadowed_bgra(
             let sa = (1.0 - (1.0 - s1) * (1.0 - s2)) * fg_a_scale;
             let fa = fg_mask[idx].clamp(0.0, 1.0);
 
-            let out_a = fa + sa * (1.0 - fa);
+            let (r, g, b, a) =
+                compensate_gpui_additive_alpha(fg_r, fg_g, fg_b, fa, sa, inv_dst_a);
             let dst = idx * 4;
-            if out_a <= 1e-4 {
+            if a <= 1e-4 {
                 // Keep shadow RGB in fully transparent pixels so linear atlas filtering has no fringe.
                 out[dst] = sh_b_u;
                 out[dst + 1] = sh_g_u;
                 out[dst + 2] = sh_r_u;
                 out[dst + 3] = 0;
             } else {
-                let inv_fa = 1.0 - fa;
-                let pm_r = fg_r * fa + SHADOW_R * sa * inv_fa;
-                let pm_g = fg_g * fa + SHADOW_G * sa * inv_fa;
-                let pm_b = fg_b * fa + SHADOW_B * sa * inv_fa;
-                out[dst] = ((pm_b / out_a) * 255.0).round().clamp(0.0, 255.0) as u8;
-                out[dst + 1] = ((pm_g / out_a) * 255.0).round().clamp(0.0, 255.0) as u8;
-                out[dst + 2] = ((pm_r / out_a) * 255.0).round().clamp(0.0, 255.0) as u8;
-                out[dst + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[dst] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[dst + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[dst + 2] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[dst + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
     out
+}
+
+/// Compensate GPUI Windows's `SrcBlendAlpha = ONE, DestBlendAlpha = ONE` blend state on
+/// transparent DirectComposition windows.
+///
+/// Without compensation, `final_a = min(1, out_a + dst_a)` over-adds `dst_a * out_a` onto
+/// every anti-aliased glyph edge, crushing mid-coverage edge pixels dark over white backdrops
+/// (most visibly on active tabs where `dst_a ~ 0.18..0.22`). Scaling the emitted alpha by
+/// `(1 - dst_a)` restores exact Porter-Duff `out_a + dst_a * (1 - out_a)` across the entire
+/// anti-aliased gradient while clamping `c_a >= max(pm_rgb)` so solid white cores stay 100% bright.
+fn compensate_gpui_additive_alpha(
+    fg_r: f32,
+    fg_g: f32,
+    fg_b: f32,
+    fa: f32,
+    sa: f32,
+    inv_dst_a: f32,
+) -> (f32, f32, f32, f32) {
+    let out_a = fa + sa * (1.0 - fa);
+    if out_a <= 1e-4 {
+        return (SHADOW_R, SHADOW_G, SHADOW_B, 0.0);
+    }
+    let inv_fa = 1.0 - fa;
+    let pm_r = fg_r * fa + SHADOW_R * sa * inv_fa;
+    let pm_g = fg_g * fa + SHADOW_G * sa * inv_fa;
+    let pm_b = fg_b * fa + SHADOW_B * sa * inv_fa;
+    let max_pm = pm_r.max(pm_g).max(pm_b);
+    let c_a = (out_a * inv_dst_a).max(max_pm).clamp(0.0, 1.0);
+    if c_a <= 1e-4 {
+        return (SHADOW_R, SHADOW_G, SHADOW_B, 0.0);
+    }
+    (
+        (pm_r / c_a).clamp(0.0, 1.0),
+        (pm_g / c_a).clamp(0.0, 1.0),
+        (pm_b / c_a).clamp(0.0, 1.0),
+        c_a,
+    )
 }
 
 fn sample_y_linear(buf: &[f32], w: usize, h: usize, x: usize, yf: f32) -> f32 {
@@ -708,7 +785,7 @@ impl windows::Win32::Graphics::DirectWrite::IDWriteTextRenderer_Impl for MaskRen
         }
         stamp_masks(
             ctx,
-            baselineoriginx.round(),
+            baselineoriginx,
             baselineoriginy.round(),
             glyphrun,
         )
@@ -935,6 +1012,7 @@ mod tests {
             h_phys: 24,
             align: TextAlign::Leading,
             scale_x100: 100,
+            dst_alpha_u8: 0,
         };
         let dummy_img = || {
             let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(2, 2, vec![0; 16]).unwrap();
@@ -963,9 +1041,17 @@ mod tests {
     #[test]
     fn shadowed_label_rasterizes_crisp_white_glyph_with_soft_dark_halo() {
         let font = ShadowFontSpec::new("Segoe UI".into(), 600, "Segoe UI".into(), 600);
-        let label =
-            rasterize_shadowed_label("Grok Bot", 0xf8fafcff, &font, 240, 36, TextAlign::Leading, 2.0)
-                .expect("rasterize shadowed label");
+        let label = rasterize_shadowed_label(
+            "Grok Bot",
+            0xf8fafcff,
+            &font,
+            240,
+            36,
+            TextAlign::Leading,
+            2.0,
+            0.18,
+        )
+        .expect("rasterize shadowed label");
         let bytes = label.image.as_bytes(0).expect("frame bytes");
 
         let mut white_core = 0usize;
@@ -982,6 +1068,48 @@ mod tests {
         assert!(
             dark_shadow > 80,
             "expected smooth feathered dark Gaussian shadow pixels"
+        );
+    }
+
+    #[test]
+    fn exact_paint_bounds_locks_one_to_one_pixels_across_fractional_dpi() {
+        for &scale in &[1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            for px_val in 1..=600 {
+                let b = exact_paint_bounds(px_val as f32, px_val as f32, px_val, px_val, scale);
+                let ox = (f32::from(b.origin.x) * scale).floor() as i32;
+                let oy = (f32::from(b.origin.y) * scale).floor() as i32;
+                let sw = (f32::from(b.size.width) * scale).ceil() as i32;
+                let sh = (f32::from(b.size.height) * scale).ceil() as i32;
+                assert_eq!(ox, px_val, "origin.x drifted at scale={scale}, px={px_val}");
+                assert_eq!(oy, px_val, "origin.y drifted at scale={scale}, px={px_val}");
+                assert_eq!(sw, px_val, "size.width drifted at scale={scale}, px={px_val}");
+                assert_eq!(sh, px_val, "size.height drifted at scale={scale}, px={px_val}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpui_additive_alpha_compensation_keeps_antialiased_edge_smooth_over_white() {
+        let dst_a = 0.20f32;
+        let dst_rgb = 0.06 * dst_a;
+        let sa = 0.45f32;
+        let eval_screen_on_white = |fa: f32| {
+            let (r, _g, _b, a) =
+                compensate_gpui_additive_alpha(0.98, 0.98, 0.98, fa, sa, 1.0 - dst_a);
+            // Simulate GPUI's exact D3D11 blend state (SRC_ALPHA/INV_SRC_ALPHA, ONE/ONE)
+            // followed by DWM premultiplied compositing over pure white (1.0).
+            let final_rgb = r * a + dst_rgb * (1.0 - a);
+            let final_a = (a + dst_a).min(1.0);
+            final_rgb + 1.0 * (1.0 - final_a)
+        };
+        let s0 = eval_screen_on_white(0.0);
+        let s50 = eval_screen_on_white(0.5);
+        let s100 = eval_screen_on_white(1.0);
+        // Mid-coverage AA pixel must sit smoothly near the midpoint (not crushed down to shadow).
+        let mid = 0.5 * (s0 + s100);
+        assert!(
+            (s50 - mid).abs() < 0.05,
+            "AA midpoint should stay smooth: s0={s0:.3}, s50={s50:.3}, s100={s100:.3}, mid={mid:.3}"
         );
     }
 }

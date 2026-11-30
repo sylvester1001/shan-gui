@@ -36,6 +36,7 @@ impl IslandUiView {
                 size,
                 TextAlign::Center,
                 Some(size),
+                (pal.right_capsule_bg & 0xff) as f32 / 255.0,
             );
         }
         div()
@@ -162,6 +163,8 @@ impl IslandUiView {
             pal.text_secondary
         };
 
+        let capsule_alpha = (pal.right_capsule_bg & 0xff) as f32 / 255.0;
+
         div()
             .id("btn-clock")
             .px(px(9.0))
@@ -182,6 +185,7 @@ impl IslandUiView {
                 Some(font_weight),
                 14.0,
                 TextAlign::Trailing,
+                capsule_alpha,
             ))
             .child(self.crisp_inline_label_weighted(
                 date_text,
@@ -190,6 +194,7 @@ impl IslandUiView {
                 Some(font_weight),
                 14.0,
                 TextAlign::Trailing,
+                capsule_alpha,
             ))
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_notification_center();

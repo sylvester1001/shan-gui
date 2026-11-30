@@ -838,6 +838,7 @@ impl Render for IslandUiView {
                     &typo,
                     16.0,
                     text_shadow::TextAlign::Leading,
+                    (pal.right_capsule_bg & 0xff) as f32 / 255.0,
                 ),
                 |_, _, _| {
                     toggle_ime();
