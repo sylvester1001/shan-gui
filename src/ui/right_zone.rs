@@ -7,6 +7,8 @@ use gpui::{
 };
 
 use super::IslandUiView;
+use super::text_shadow::TextAlign;
+use super::typography::Typography;
 use crate::taskbar::{
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
@@ -125,6 +127,7 @@ impl IslandUiView {
     pub(super) fn render_clock_button(
         &self,
         font_weight: FontWeight,
+        typo: &Typography,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = self.ui_palette();
@@ -146,22 +149,22 @@ impl IslandUiView {
             .items_end()
             .justify_center()
             .flex_shrink_0()
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(14.0))
-                    .font_weight(font_weight)
-                    .text_color(rgba(pal.text_primary))
-                    .child(time_text),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(14.0))
-                    .font_weight(font_weight)
-                    .text_color(rgba(pal.text_secondary))
-                    .child(date_text),
-            )
+            .child(self.crisp_inline_label_weighted(
+                time_text,
+                pal.text_primary,
+                typo,
+                Some(font_weight),
+                14.0,
+                TextAlign::Trailing,
+            ))
+            .child(self.crisp_inline_label_weighted(
+                date_text,
+                pal.text_secondary,
+                typo,
+                Some(font_weight),
+                14.0,
+                TextAlign::Trailing,
+            ))
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_notification_center();
             }))

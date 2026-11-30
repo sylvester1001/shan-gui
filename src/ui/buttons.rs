@@ -573,17 +573,20 @@ impl IslandUiView {
             .overflow_hidden()
             .children(self.render_active_under_glow(is_active, item.is_uac, false))
             .child(icon_el)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(self.crisp_label(
-                        SharedString::from(item.title.clone()),
-                        pal.text_primary,
-                        typo,
-                    )),
-            )
+            .child({
+                let label_wrap = div().flex_1().min_w_0();
+                let label_wrap =
+                    if self.resolved_glass_theme() == crate::theme::GlassThemeKind::Clear {
+                        label_wrap
+                    } else {
+                        label_wrap.overflow_hidden()
+                    };
+                label_wrap.child(self.crisp_label(
+                    SharedString::from(item.title.clone()),
+                    pal.text_primary,
+                    typo,
+                ))
+            })
             .child(self.render_window_indicator(is_active, item.is_uac, false))
             .when(grabbed, |this| {
                 this.border_2()

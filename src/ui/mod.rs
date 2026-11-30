@@ -38,6 +38,7 @@ mod focus;
 pub(crate) mod palette;
 mod right_zone;
 mod settings;
+mod text_shadow;
 pub(crate) mod typography;
 
 use focus::{
@@ -831,10 +832,12 @@ impl Render for IslandUiView {
             ))
             .child(self.render_utility_button(
                 "btn-ime",
-                self.crisp_label(
+                self.crisp_inline_label(
                     self.sys_status.ime_label.into(),
                     pal.text_primary,
                     &typo,
+                    16.0,
+                    text_shadow::TextAlign::Leading,
                 ),
                 |_, _, _| {
                     toggle_ime();
@@ -844,7 +847,7 @@ impl Render for IslandUiView {
             .child(capsule_divider())
             .child(self.render_quick_settings_button(cx))
             .child(capsule_divider())
-            .child(self.render_clock_button(font_weight, cx));
+            .child(self.render_clock_button(font_weight, &typo, cx));
 
         let right_zone = div()
             .flex()
