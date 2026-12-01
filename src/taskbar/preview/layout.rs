@@ -28,12 +28,11 @@ pub const CARD_WIDTH_LOGICAL: f32 = 224.0;
 pub const CARD_MAX_WIDTH_LOGICAL: f32 = 240.0;
 /// Inner card padding on left, right, and bottom (logical px), concentric with `16px -> 8px`.
 pub const CARD_PAD_LOGICAL: f32 = 8.0;
-/// Top padding above the card header row inside the card (logical px).
-pub const CARD_TOP_PAD_LOGICAL: f32 = 6.0;
-/// Card header height (logical px): 16px icon + title + 20px close button.
-pub const CARD_HEADER_H_LOGICAL: f32 = 28.0;
-/// Gap between the card header row and the thumbnail well (logical px).
-pub const CARD_HEADER_GAP_LOGICAL: f32 = 4.0;
+/// Header band height inside the card above the thumbnail well (logical px).
+/// Together with `OUTER_PAD_LOGICAL` (`8px`), this gives a `44px` top band (`0..44`) in which
+/// the icon, title, and close `×` button are strictly vertically centered between the outer
+/// glass edge (`0`) and the thumbnail top edge (`44`).
+pub const CARD_HEADER_BAND_LOGICAL: f32 = 36.0;
 /// Thumbnail well height (logical px): exact `16:9` for `224 - 2*8 = 208` (`208 * 9 / 16 = 117`).
 pub const CARD_THUMB_H_LOGICAL: f32 = 117.0;
 /// Header app icon size (logical px).
@@ -42,8 +41,8 @@ pub const ICON_SIZE_LOGICAL: f32 = 16.0;
 pub const ICON_TITLE_GAP_LOGICAL: f32 = 6.0;
 /// Minimized-window fallback centered icon size (logical px).
 pub const FALLBACK_ICON_SIZE_LOGICAL: f32 = 36.0;
-/// Red circular close `×` button diameter (logical px).
-pub const CLOSE_BTN_SIZE_LOGICAL: f32 = 20.0;
+/// Red circular close `×` button diameter (logical px), matching the 16px app icon height.
+pub const CLOSE_BTN_SIZE_LOGICAL: f32 = 16.0;
 /// Gap between title text right edge and close button when hovered (logical px).
 pub const TITLE_CLOSE_GAP_LOGICAL: f32 = 6.0;
 /// Horizontal safe margin from monitor work-area edges (logical px).
@@ -258,16 +257,15 @@ fn build_cards_layout(
     let outer_pad = px(OUTER_PAD_LOGICAL, scale);
     let card_gap = px(CARD_GAP_LOGICAL, scale);
     let card_pad = px(CARD_PAD_LOGICAL, scale);
-    let top_pad = px(CARD_TOP_PAD_LOGICAL, scale);
-    let header_h = px(CARD_HEADER_H_LOGICAL, scale);
-    let header_gap = px(CARD_HEADER_GAP_LOGICAL, scale);
+    let header_band = px(CARD_HEADER_BAND_LOGICAL, scale);
     let thumb_h = px(CARD_THUMB_H_LOGICAL, scale);
     let icon_sz = px(ICON_SIZE_LOGICAL, scale);
     let icon_gap = px(ICON_TITLE_GAP_LOGICAL, scale);
     let close_sz = px(CLOSE_BTN_SIZE_LOGICAL, scale);
     let title_close_gap = px(TITLE_CLOSE_GAP_LOGICAL, scale);
 
-    let card_h = top_pad + header_h + header_gap + thumb_h + card_pad;
+    let well_top = outer_pad + header_band;
+    let card_h = header_band + thumb_h + card_pad;
     let total_h = card_h + outer_pad * 2;
 
     let content = place_menu(anchor_button, total_w, total_h, safe_work, bar_top, gap);
@@ -289,14 +287,15 @@ fn build_cards_layout(
         cursor_x = right + card_gap;
 
         let thumb_w = (card_w - card_pad * 2).max(1);
-        let header_top = top + top_pad;
+        // Vertically center icon, title, and close button in the exact band between
+        // the outer glass top edge (`0`) and the thumbnail top edge (`well_top`).
         let icon_left = left + card_pad;
-        let icon_top = header_top + (header_h - icon_sz) / 2;
+        let icon_top = (well_top - icon_sz) / 2;
         let icon_rect = LocalRect::new(icon_left, icon_top, icon_left + icon_sz, icon_top + icon_sz);
 
         let close_right = right - card_pad;
         let close_left = close_right - close_sz;
-        let close_top = header_top + (header_h - close_sz) / 2;
+        let close_top = (well_top - close_sz) / 2;
         let close_rect = LocalRect::new(close_left, close_top, close_right, close_top + close_sz);
 
         let title_left = icon_rect.right + icon_gap;
@@ -304,7 +303,6 @@ fn build_cards_layout(
         let title_right_hovered = (close_left - title_close_gap).max(title_left);
 
         let well_left = left + card_pad;
-        let well_top = header_top + header_h + header_gap;
         let thumb_well = LocalRect::new(well_left, well_top, well_left + thumb_w, well_top + thumb_h);
 
         items.push(PreviewItemLayout {
@@ -312,8 +310,8 @@ fn build_cards_layout(
             bounds: LocalRect::new(left, top, right, bottom),
             icon_rect,
             title_left,
-            title_top: header_top,
-            title_height: header_h,
+            title_top: 0,
+            title_height: well_top,
             title_right_idle,
             title_right_hovered,
             close_rect,
@@ -534,8 +532,17 @@ mod tests {
         // 16:9 at 150% DPI: thumb_h = round(117 * 1.5) = 176 -> fitted_w = round(176 * 16/9) = 313 -> +24 = 337.
         for item in &layout.items {
             assert_eq!(item.bounds.width(), 337);
-            assert!(item.thumb_well.is_some());
+            let well = item.thumb_well.expect("card has thumb_well");
             assert!(item.title_right_idle > item.title_right_hovered);
+            // Header elements sit strictly vertically centered between outer glass top (0) and thumbnail top (well.top).
+            assert_eq!(item.title_top, 0);
+            assert_eq!(item.title_height, well.top);
+            let icon_top_gap = item.icon_rect.top;
+            let icon_bot_gap = well.top - item.icon_rect.bottom;
+            assert!((icon_top_gap - icon_bot_gap).abs() <= 1);
+            let close_top_gap = item.close_rect.top;
+            let close_bot_gap = well.top - item.close_rect.bottom;
+            assert!((close_top_gap - close_bot_gap).abs() <= 1);
         }
     }
 

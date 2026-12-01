@@ -65,7 +65,8 @@ pub fn rasterize_preview(
     };
 
     let mut labels = Vec::with_capacity(layout.items.len());
-    let (_, sample_text_h) = text::text_size("Ag中", fonts, scale).unwrap_or((16, (16.0 * scale) as i32));
+    let (_, sample_text_h) =
+        text::text_size("Mg", fonts, scale).unwrap_or((16, (16.0 * scale) as i32));
 
     for item_layout in &layout.items {
         let Some(data) = items.get(item_layout.index) else {
@@ -342,8 +343,8 @@ fn draw_close_button(
     let circle_alpha = (circle_rgba & 0xff) as f32 / 255.0;
 
     // Cross arm half-length & stroke half-thickness in physical px.
-    let arm = (radius * 0.38).max(2.5);
-    let stroke_half = (0.78 * scale).max(0.75);
+    let arm = (radius * 0.34).max(2.0);
+    let stroke_half = (0.62 * scale).max(0.65);
 
     for y in t..b {
         let py = y as f32 + 0.5 - cy;
