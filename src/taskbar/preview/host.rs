@@ -62,7 +62,7 @@ use windows::{
 };
 
 use crate::config::{BarConfig, PinnedAppConfig};
-use crate::glass::bridge::{self, PlateRequest};
+use crate::glass::bridge::{self, HoverGlowTarget, PlateRequest};
 use crate::layout::PhysRect;
 use crate::taskbar::menu::place::{MenuAnchor, inflate};
 use crate::taskbar::menu::{AppContextMenu, request_app_context_menu};
@@ -885,12 +885,14 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
 
     // 3. Initial hover state if pointer is already inside the newly placed rect.
     let mut initial_hover = PreviewHit::None;
+    let mut initial_cursor_local: Option<(i32, i32)> = None;
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_ok() {
         let lx = pt.x - content.left;
         let ly = pt.y - content.top;
         if lx >= 0 && lx < width && ly >= 0 && ly < height {
             initial_hover = hit_test(&layout, lx, ly);
+            initial_cursor_local = Some((lx, ly));
         }
     }
 
@@ -920,6 +922,9 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
         height,
         pixels,
     );
+    if let Some((lx, ly)) = initial_cursor_local {
+        bridge::publish_hover_glow(generation, hover_glow_for_hit(&layout, initial_hover, lx, ly));
+    }
 
     let (prev_lbtn, prev_rbtn) = unsafe {
         (
@@ -990,6 +995,33 @@ fn republish_overlay(active: &ActivePreview) {
     );
 }
 
+fn hover_glow_for_hit(
+    layout: &PreviewLayout,
+    hit: PreviewHit,
+    lx: i32,
+    ly: i32,
+) -> Option<HoverGlowTarget> {
+    if layout.mode != PreviewMode::Cards {
+        return None;
+    }
+    let idx = match hit {
+        PreviewHit::Item(i) | PreviewHit::CloseButton(i) => i,
+        PreviewHit::None => return None,
+    };
+    let item = layout.items.get(idx)?;
+    // Center strictly on the invisible hovered card layout region so the flowing ribbon
+    // sweeps behind both the title band and the thumbnail and fades out before neighbors.
+    let cx = (item.bounds.left + item.bounds.right) as f32 * 0.5;
+    let cy = layout.content.height() as f32 * 0.5;
+    let half_w = (item.bounds.width() as f32 * 0.5).max(32.0);
+    let half_h = (layout.content.height() as f32 * 0.5).max(32.0);
+    Some(HoverGlowTarget {
+        center: [cx, cy],
+        half_size: [half_w, half_h],
+        cursor: [lx as f32, ly as f32],
+    })
+}
+
 fn on_hit_mouse_move(state: &mut HostState, lx: i32, ly: i32) {
     let Some(active) = state.active.as_mut() else {
         return;
@@ -1004,6 +1036,10 @@ fn on_hit_mouse_move(state: &mut HostState, lx: i32, ly: i32) {
         }
     }
     let next = hit_test(&active.layout, lx, ly);
+    bridge::publish_hover_glow(
+        active.generation,
+        hover_glow_for_hit(&active.layout, next, lx, ly),
+    );
     if next != active.hover {
         active.hover = next;
         republish_overlay(active);
@@ -1017,6 +1053,7 @@ fn on_hit_mouse_leave(state: &mut HostState) {
     if active.closing_since.is_some() {
         return;
     }
+    bridge::publish_hover_glow(active.generation, None);
     if active.hover != PreviewHit::None {
         active.hover = PreviewHit::None;
         republish_overlay(active);
@@ -1245,12 +1282,19 @@ fn on_tick(state: &mut HostState) {
                     let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
                 }
             }
-            let next = hit_test(&active.layout, cursor.0 - content.left, cursor.1 - content.top);
+            let lx = cursor.0 - content.left;
+            let ly = cursor.1 - content.top;
+            let next = hit_test(&active.layout, lx, ly);
+            bridge::publish_hover_glow(
+                active.generation,
+                hover_glow_for_hit(&active.layout, next, lx, ly),
+            );
             if next != active.hover {
                 active.hover = next;
                 republish_overlay(active);
             }
         } else {
+            bridge::publish_hover_glow(active.generation, None);
             if active.hover != PreviewHit::None {
                 active.hover = PreviewHit::None;
                 republish_overlay(active);

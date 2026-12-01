@@ -51,6 +51,14 @@ pub struct OverlayBitmap {
     pub pixels: Arc<Vec<u32>>,
 }
 
+/// Borderless flowing hover-light target in content-local physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoverGlowTarget {
+    pub center: [f32; 2],
+    pub half_size: [f32; 2],
+    pub cursor: [f32; 2],
+}
+
 struct Bridge {
     generation: u64,
     show: Option<PlateRequest>,
@@ -58,6 +66,7 @@ struct Bridge {
     opacity: f32,
     overlay_revision: u64,
     overlay: Option<OverlayBitmap>,
+    hover_glow: Option<HoverGlowTarget>,
 }
 
 static BRIDGE: Mutex<Bridge> = Mutex::new(Bridge {
@@ -67,6 +76,7 @@ static BRIDGE: Mutex<Bridge> = Mutex::new(Bridge {
     opacity: 0.0,
     overlay_revision: 0,
     overlay: None,
+    hover_glow: None,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, Bridge> {
@@ -80,6 +90,7 @@ pub fn publish_open(request: PlateRequest) -> u64 {
     let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
+    bridge.hover_glow = None;
     drop(bridge);
     signal_menu();
     generation
@@ -99,6 +110,7 @@ pub fn publish_open_with_overlay(
     let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
+    bridge.hover_glow = None;
     if width > 0 && height > 0 {
         bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
         let revision = bridge.overlay_revision;
@@ -112,6 +124,23 @@ pub fn publish_open_with_overlay(
     drop(bridge);
     signal_menu();
     generation
+}
+
+/// Publishes a borderless flowing hover-light target for the active preview generation.
+pub fn publish_hover_glow(generation: u64, glow: Option<HoverGlowTarget>) {
+    if generation == 0 {
+        return;
+    }
+    let mut bridge = lock();
+    if bridge.generation != generation || bridge.closing {
+        return;
+    }
+    if bridge.hover_glow == glow {
+        return;
+    }
+    bridge.hover_glow = glow;
+    drop(bridge);
+    signal_menu();
 }
 
 /// Publishes a hover/keyboard overlay update only if `generation` is still the
@@ -200,6 +229,7 @@ pub struct PlateSnapshot {
     pub show: Option<PlateRequest>,
     pub closing: bool,
     pub overlay_revision: u64,
+    pub hover_glow: Option<HoverGlowTarget>,
 }
 
 pub fn snapshot() -> PlateSnapshot {
@@ -209,6 +239,7 @@ pub fn snapshot() -> PlateSnapshot {
         show: bridge.show,
         closing: bridge.closing,
         overlay_revision: bridge.overlay_revision,
+        hover_glow: bridge.hover_glow,
     }
 }
 

@@ -75,8 +75,10 @@ pub fn rasterize_preview(
         let is_hovered = hovered_index == Some(item_layout.index);
         let is_close_hot = close_hot_index == Some(item_layout.index);
 
-        // 1. Borderless concentric squircle hover fill (same SDF & color as `glass_menu`).
-        if is_hovered {
+        // 1. CompactList rows mirror `glass_menu` with a concentric squircle hover pill.
+        //    Cards mode intentionally has NO hard-edged hover box; hover feedback is rendered
+        //    by the borderless flowing Liquid Glass light field in `GlassPlate`.
+        if is_hovered && layout.mode == PreviewMode::CompactList {
             fill_squircle(
                 &mut pixels,
                 width,

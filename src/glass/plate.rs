@@ -71,7 +71,11 @@ cbuffer OverlayCB : register(b0) {
     float2 offset_px;
     float2 size_px;
     float opacity;
-    float3 _pad;
+    float corner_radius;
+    float corner_power;
+    float glow_strength;
+    float4 glow_box;          // xy = center (content-local px), zw = half-size (px)
+    float4 glow_cursor_time;  // xy = cursor (content-local px), z = time_sec, w = theme_mode (-1 dark, 0 clear, +1 frost)
 };
 
 struct VSOut {
@@ -85,13 +89,117 @@ VSOut vs_overlay(uint vid : SV_VertexID) {
     return o;
 }
 
+float sd_squircle_raw(float2 p, float2 b, float r, float n) {
+    float2 q = abs(p) - b + r;
+    float2 qp = max(q, 0.0);
+    float pe = clamp(n, 2.0, 6.0);
+    float s = pow(qp.x, pe) + pow(qp.y, pe);
+    float corner = (s > 0.0) ? pow(s, 1.0 / pe) : 0.0;
+    return min(max(q.x, q.y), 0.0) + corner - r;
+}
+
+float sd_squircle_box(float2 p, float2 b, float r, float n) {
+    float d = sd_squircle_raw(p, b, r, n);
+    float eps = 0.5;
+    float gx = sd_squircle_raw(p + float2(eps, 0.0), b, r, n) - sd_squircle_raw(p - float2(eps, 0.0), b, r, n);
+    float gy = sd_squircle_raw(p + float2(0.0, eps), b, r, n) - sd_squircle_raw(p - float2(0.0, eps), b, r, n);
+    float gl = sqrt(gx * gx + gy * gy);
+    return (gl > 1e-4) ? (d / max(gl, 0.5)) : d;
+}
+
 float4 ps_overlay(VSOut inp) : SV_Target {
-    int2 local = int2(floor(inp.pos.xy - offset_px));
-    if (local.x < 0 || local.y < 0 || local.x >= int(size_px.x) || local.y >= int(size_px.y)) {
+    float2 local = inp.pos.xy - offset_px;
+    int2 local_i = int2(floor(local));
+    if (local_i.x < 0 || local_i.y < 0 || local_i.x >= int(size_px.x) || local_i.y >= int(size_px.y)) {
         discard;
     }
-    float4 c = overlay_tex.Load(int3(local, 0));
-    return c * saturate(opacity);
+
+    float op = saturate(opacity);
+    float4 glow_premul = float4(0.0, 0.0, 0.0, 0.0);
+
+    if (glow_strength > 0.001) {
+        float2 half_plate = size_px * 0.5;
+        float r = min(corner_radius, min(half_plate.x, half_plate.y));
+        float d_outer = sd_squircle_box(local - half_plate, half_plate, r, corner_power);
+        float outer_mask = saturate(0.5 - d_outer);
+
+        if (outer_mask > 0.001) {
+            float2 half_card = max(glow_box.zw, float2(16.0, 16.0));
+            float2 rel = (local - glow_box.xy) / half_card;
+            float t = glow_cursor_time.z;
+
+            // Soft borderless card-region containment: stays visible across the card's
+            // exposed margins (top title band, bottom rim, left/right borders) while still
+            // decaying smoothly to 0 before touching neighboring cards.
+            float ex = smoothstep(1.08, 0.50, abs(rel.x));
+            float ey = smoothstep(1.22, 0.62, abs(rel.y));
+            float card_env = ex * ey * outer_mask;
+
+            if (card_env > 0.001) {
+                // Restrained, water-damped pointer micro-influence (~10-12% bend, never chases cursor).
+                float2 mouse_n = clamp((glow_cursor_time.xy - glow_box.xy) / half_card, -1.0, 1.0);
+                float2 bend = mouse_n * float2(0.12, 0.10);
+
+                // Gently tilted ribbon coordinates (~22 deg) so the flowing silk band sweeps
+                // gracefully across the title area, side margins, and bottom edge alike.
+                float2 q = float2(
+                    rel.x * 0.927 - rel.y * 0.375,
+                    rel.x * 0.375 + rel.y * 0.927
+                );
+
+                // Primary autonomous flowing light ribbon: wide sweep (±0.62) & plush cross-section
+                // so the silk band clearly emerges around the opaque center thumbnail.
+                float spine1 = sin(q.x * 1.85 - t * 1.05 + bend.x * 1.40) * 0.60
+                             + sin(q.x * 3.10 + t * 0.68) * 0.16
+                             + bend.y;
+                float d1 = q.y - spine1;
+                float band1 = exp(-(d1 * d1) / (0.56 * 0.56));
+                float silk1 = 0.84 + 0.16 * sin(q.x * 2.80 - t * 1.35 + q.y * 1.60);
+
+                // Companion half-cycle wave so one crest glides across the top/sides while the
+                // other rolls beneath the bottom margin — continuous flow with no dead gaps.
+                float spine2 = sin(q.x * 1.60 + t * 0.84 + 2.60 - bend.x * 0.95) * 0.66
+                             - 0.12 - bend.y * 0.75;
+                float d2 = q.y - spine2;
+                float band2 = exp(-(d2 * d2) / (0.62 * 0.62)) * 0.74;
+
+                // Soft screen union prevents bright hot-spot spikes where waves cross.
+                float ribbon = 1.0 - (1.0 - band1 * silk1) * (1.0 - band2);
+
+                // Clean two-tone liquid glass palette (restrained, zero muddiness).
+                float mode = glow_cursor_time.w;
+                float3 col_a;
+                float3 col_b;
+                float peak_alpha;
+                if (mode > 0.25) {
+                    // Frost: clean cool sky-blue <-> airy ice-blue.
+                    col_a = float3(0.28, 0.58, 0.98);
+                    col_b = float3(0.56, 0.80, 1.00);
+                    peak_alpha = 0.38;
+                } else if (mode < -0.25) {
+                    // DarkSmoked: soft moon-white <-> glacier ice-blue.
+                    col_a = float3(0.88, 0.94, 1.00);
+                    col_b = float3(0.46, 0.76, 1.00);
+                    peak_alpha = 0.46;
+                } else {
+                    // Clear: pure snow-white <-> whisper-light sky glass.
+                    col_a = float3(1.00, 1.00, 1.00);
+                    col_b = float3(0.74, 0.89, 1.00);
+                    peak_alpha = 0.44;
+                }
+
+                float tone_t = 0.5 + 0.5 * sin(q.x * 1.45 - t * 0.78 + q.y * 0.85);
+                float3 glow_rgb = lerp(col_a, col_b, tone_t);
+
+                float ga = ribbon * card_env * peak_alpha * saturate(glow_strength) * op;
+                glow_premul = float4(glow_rgb * ga, ga);
+            }
+        }
+    }
+
+    float4 tex_premul = overlay_tex.Load(int3(local_i, 0)) * op;
+    // Composite crisp text, icons, and close button cleanly OVER the diffused light field.
+    return tex_premul + glow_premul * (1.0 - tex_premul.a);
 }
 "#;
 
@@ -101,7 +209,11 @@ struct OverlayCb {
     offset_px: [f32; 2],
     size_px: [f32; 2],
     opacity: f32,
-    _pad: [f32; 3],
+    corner_radius: f32,
+    corner_power: f32,
+    glow_strength: f32,
+    glow_box: [f32; 4],
+    glow_cursor_time: [f32; 4],
 }
 
 struct OverlayPipeline {
@@ -383,8 +495,80 @@ enum PresentOutcome {
     Busy,
 }
 
+/// Pure exponentially damped animator for the borderless flowing hover light.
+struct HoverGlowAnim {
+    center: [f32; 2],
+    half_size: [f32; 2],
+    cursor: [f32; 2],
+    strength: f32,
+    phase_sec: f32,
+    last_tick: std::time::Instant,
+}
+
+impl HoverGlowAnim {
+    fn new() -> Self {
+        Self {
+            center: [0.0, 0.0],
+            half_size: [64.0, 64.0],
+            cursor: [0.0, 0.0],
+            strength: 0.0,
+            phase_sec: 0.0,
+            last_tick: std::time::Instant::now(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.strength = 0.0;
+        self.last_tick = std::time::Instant::now();
+    }
+
+    fn is_active(&self) -> bool {
+        self.strength > 0.004
+    }
+
+    fn step_dt(&mut self, target: Option<bridge::HoverGlowTarget>, dt: f32) {
+        let dt = dt.clamp(0.0, 0.05);
+        if let Some(t) = target {
+            if self.strength <= 0.01 {
+                self.center = t.center;
+                self.half_size = t.half_size;
+                self.cursor = t.cursor;
+            } else {
+                // Smooth card-to-card glide (~160ms) + slow watery drag on pointer micro-influence.
+                let k_pos = 1.0 - (-dt * 12.0).exp();
+                let k_cursor = 1.0 - (-dt * 4.5).exp();
+                for i in 0..2 {
+                    self.center[i] += (t.center[i] - self.center[i]) * k_pos;
+                    self.half_size[i] += (t.half_size[i] - self.half_size[i]) * k_pos;
+                    self.cursor[i] += (t.cursor[i] - self.cursor[i]) * k_cursor;
+                }
+            }
+            // Gentle, unhurried fade-in (~260ms).
+            let k_in = 1.0 - (-dt * 8.5).exp();
+            self.strength = (self.strength + (1.0 - self.strength) * k_in).min(1.0);
+            self.phase_sec = (self.phase_sec + dt) % 628.3185;
+        } else if self.strength > 0.0 {
+            // Gentle, unhurried fade-out (~240ms).
+            let k_out = 1.0 - (-dt * 9.0).exp();
+            self.strength *= 1.0 - k_out;
+            self.phase_sec = (self.phase_sec + dt) % 628.3185;
+            if self.strength < 0.004 {
+                self.strength = 0.0;
+            }
+        }
+    }
+
+    fn step(&mut self, target: Option<bridge::HoverGlowTarget>) {
+        let now = std::time::Instant::now();
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        self.step_dt(target, dt);
+    }
+}
+
 pub struct GlassPlate {
     logic: PlateLogic,
+    hover_glow: HoverGlowAnim,
     hwnd: Option<HWND>,
     swap_chain: Option<IDXGISwapChain1>,
     rtv: Option<ID3D11RenderTargetView>,
@@ -406,6 +590,7 @@ impl GlassPlate {
     pub fn new() -> Self {
         Self {
             logic: PlateLogic::new(),
+            hover_glow: HoverGlowAnim::new(),
             hwnd: None,
             swap_chain: None,
             rtv: None,
@@ -450,7 +635,7 @@ impl GlassPlate {
     }
 
     pub fn is_fading(&self) -> bool {
-        self.logic.is_fading()
+        self.logic.is_fading() || (self.logic.visible() && self.hover_glow.is_active())
     }
 
     pub fn visible(&self) -> bool {
@@ -458,7 +643,7 @@ impl GlassPlate {
     }
 
     pub fn needs_redraw(&self) -> bool {
-        self.logic.needs_redraw()
+        self.logic.needs_redraw() || (self.logic.visible() && self.hover_glow.is_active())
     }
 
     /// Apply a new open/close from the menu thread and keep the fade clock moving.
@@ -466,6 +651,7 @@ impl GlassPlate {
         let snap = bridge::snapshot();
         if snap.generation != self.logic.seen_generation {
             self.logic.seen_generation = snap.generation;
+            self.hover_glow.reset();
             if snap.closing {
                 self.logic.start_close();
             } else if let Some(request) = snap.show {
@@ -504,6 +690,8 @@ impl GlassPlate {
             self.logic.start_close();
         }
 
+        self.hover_glow.step(if snap.closing { None } else { snap.hover_glow });
+
         if snap.overlay_revision != self.logic.seen_overlay_rev
             || (self.logic.phase.request().is_some() && self.overlay_tex.is_none())
         {
@@ -533,6 +721,7 @@ impl GlassPlate {
         if self.logic.phase.request().is_none() && self.hwnd.is_none() {
             return;
         }
+        self.hover_glow.reset();
         bridge::set_opacity(0.0);
         capture.set_plate_region(None);
         let busy = self.clear_nonblocking(renderer) == PresentOutcome::Busy;
@@ -1031,15 +1220,36 @@ impl GlassPlate {
                 .context
                 .PSSetShaderResources(0, Some(&[None, None]));
 
-            // Pass 2: composite crisp menu UI (hover pill, separators, text) directly onto the glass.
+            // Pass 2: composite borderless flowing hover light + crisp UI overlay onto the glass.
             if let (Some(pipe), Some(srv)) =
                 (self.overlay_pipeline.as_ref(), self.overlay_srv.as_ref())
             {
+                let theme_mode = if params.legibility_mode > 0.25 {
+                    1.0
+                } else if params.legibility_mode < -0.25 {
+                    -1.0
+                } else {
+                    0.0
+                };
                 let overlay_cb = OverlayCb {
                     offset_px: overlay_offset,
                     size_px: [self.overlay_size.0 as f32, self.overlay_size.1 as f32],
                     opacity: params.opacity,
-                    _pad: [0.0; 3],
+                    corner_radius: params.corner_radius,
+                    corner_power: params.corner_power,
+                    glow_strength: self.hover_glow.strength,
+                    glow_box: [
+                        self.hover_glow.center[0],
+                        self.hover_glow.center[1],
+                        self.hover_glow.half_size[0],
+                        self.hover_glow.half_size[1],
+                    ],
+                    glow_cursor_time: [
+                        self.hover_glow.cursor[0],
+                        self.hover_glow.cursor[1],
+                        self.hover_glow.phase_sec,
+                        theme_mode,
+                    ],
                 };
                 let mut omap = D3D11_MAPPED_SUBRESOURCE::default();
                 renderer
@@ -1216,5 +1426,43 @@ mod tests {
         logic.start_open(dummy_request());
         assert!(matches!(logic.phase, PlatePhase::Active { .. }));
         assert!(logic.visible());
+    }
+
+    #[test]
+    fn overlay_hlsl_compiles_cleanly() {
+        assert!(compile_shader(OVERLAY_HLSL, s!("vs_overlay"), s!("vs_5_0")).is_ok());
+        assert!(compile_shader(OVERLAY_HLSL, s!("ps_overlay"), s!("ps_5_0")).is_ok());
+    }
+
+    #[test]
+    fn hover_glow_anim_glides_and_returns_to_idle() {
+        let mut anim = HoverGlowAnim::new();
+        assert!(!anim.is_active());
+
+        let card0 = bridge::HoverGlowTarget {
+            center: [120.0, 90.0],
+            half_size: [110.0, 80.0],
+            cursor: [100.0, 85.0],
+        };
+        anim.step_dt(Some(card0), 0.016);
+        assert!(anim.is_active());
+        // First activation snaps cleanly onto card0 instead of flying in from (0, 0).
+        assert!((anim.center[0] - 120.0).abs() < 1e-3);
+
+        // Moving to card1 smoothly glides instead of teleporting.
+        let card1 = bridge::HoverGlowTarget {
+            center: [360.0, 90.0],
+            half_size: [110.0, 80.0],
+            cursor: [340.0, 85.0],
+        };
+        anim.step_dt(Some(card1), 0.016);
+        assert!(anim.center[0] > 120.0 && anim.center[0] < 360.0);
+
+        // Leaving hover decays smoothly back to fully dormant (`is_active == false`).
+        for _ in 0..80 {
+            anim.step_dt(None, 0.016);
+        }
+        assert!(!anim.is_active());
+        assert_eq!(anim.strength, 0.0);
     }
 }
