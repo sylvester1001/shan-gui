@@ -836,7 +836,27 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             color,
         });
     }
-    if let Err(err) = text::paint_labels(
+    if state.material.text_shadow {
+        let mut text_layer = vec![0u32; (width * height) as usize];
+        if let Err(err) = text::paint_labels(
+            &mut text_layer,
+            width,
+            height,
+            &labels,
+            &state.fonts,
+            state.scale,
+        ) {
+            log::warn!("menu text failed: {err:#}");
+        } else {
+            crate::ui::text_shadow::composite_clear_text_layer_bgra(
+                &mut pixels,
+                &text_layer,
+                width as usize,
+                height as usize,
+                state.scale,
+            );
+        }
+    } else if let Err(err) = text::paint_labels(
         &mut pixels,
         width,
         height,

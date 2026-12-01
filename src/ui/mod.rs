@@ -38,7 +38,7 @@ mod focus;
 pub(crate) mod palette;
 mod right_zone;
 mod settings;
-mod text_shadow;
+pub(crate) mod text_shadow;
 pub(crate) mod typography;
 
 use focus::{

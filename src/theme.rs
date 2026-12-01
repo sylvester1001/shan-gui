@@ -168,6 +168,9 @@ pub struct Material {
     pub hover_fill: u32,
     /// Optical legibility mode passed to `glass.hlsl`.
     pub legibility_mode: f32,
+    /// Composite the Clear-mode dual-layer Gaussian text shadow behind white menu glyphs
+    /// so `Clear` menus stay crystal transparent without dark backdrop crushing.
+    pub text_shadow: bool,
     pub shadow_sigma: f32,
     pub shadow_alpha: f32,
     /// Positive moves the shadow down. Negative leaves more of it above the plate.
@@ -266,13 +269,14 @@ pub fn menu_material(kind: GlassThemeKind) -> Material {
     }
 }
 
-/// Clear volume liquid glass with white ink + 0ms GPU photochromic white-page guard.
+/// Crystal-clear Liquid Glass menu matching the `Clear` bar: zero backdrop darkening
+/// (`legibility_mode = 0.0`) paired with white ink + dual-layer Gaussian text shadow.
 pub fn clear_light_ink_menu() -> Material {
     Material {
-        tint: [1.0, 1.0, 1.0, 0.04],
-        blur_radius: 2.5,
+        tint: [1.0, 1.0, 1.0, 0.06],
+        blur_radius: 1.6,
         saturation: 1.25,
-        brightness: 0.0,
+        brightness: 0.01,
         rim_width: 1.25,
         rim_intensity: 0.48,
         spec_power: 3.0,
@@ -281,15 +285,16 @@ pub fn clear_light_ink_menu() -> Material {
         lens_ior: 1.50,
         lens_depth: 48.0,
         ca: 0.04,
-        sharp_mix: 0.35,
+        sharp_mix: 0.42,
         style_clear: 0.15,
         inner_glow: 0.12,
         text: TEXT_PRIMARY_LIGHT_INK,
         text_secondary: TEXT_SECONDARY_LIGHT_INK,
         text_disabled: dim(TEXT_SECONDARY_LIGHT_INK),
-        separator: 0xffffff22,
-        hover_fill: 0xffffff24,
-        legibility_mode: -0.68,
+        separator: 0x94a3b838,
+        hover_fill: 0x94a3b82e,
+        legibility_mode: 0.0,
+        text_shadow: true,
         shadow_sigma: 12.0,
         shadow_alpha: 0.08,
         shadow_offset_y: 4.0,
@@ -323,6 +328,7 @@ pub fn frost_menu() -> Material {
         separator: 0x0f172a1e,
         hover_fill: 0x0f172a16,
         legibility_mode: 0.72,
+        text_shadow: false,
         shadow_sigma: 12.0,
         shadow_alpha: 0.08,
         shadow_offset_y: 4.0,
@@ -356,6 +362,7 @@ pub fn dark_smoked_menu() -> Material {
         separator: 0xffffff22,
         hover_fill: 0xffffff24,
         legibility_mode: -1.0,
+        text_shadow: false,
         shadow_sigma: 13.0,
         shadow_alpha: 0.11,
         shadow_offset_y: 4.0,
@@ -474,10 +481,15 @@ mod tests {
 
     #[test]
     fn dark_and_frost_menus_use_opposing_ink_and_legibility_polarity() {
+        let clear = menu_material(GlassThemeKind::Clear);
         let dark = menu_material(GlassThemeKind::DarkSmoked);
         let frost = menu_material(GlassThemeKind::Frost);
+        assert_eq!(clear.legibility_mode, 0.0);
+        assert!(clear.text_shadow);
         assert!(dark.legibility_mode < 0.0);
+        assert!(!dark.text_shadow);
         assert!(frost.legibility_mode > 0.0);
+        assert!(!frost.text_shadow);
         assert_eq!(dark.text, TEXT_PRIMARY_LIGHT_INK);
         assert_eq!(frost.text, TEXT_PRIMARY_DARK_INK);
         assert_ne!(dark.hover_fill, frost.hover_fill);

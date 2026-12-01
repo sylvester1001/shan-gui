@@ -558,6 +558,77 @@ fn compose_shadowed_bgra(
     out
 }
 
+/// Composites our shared Clear-mode dual-layer separable Gaussian text shadow and
+/// crisp premultiplied `text_layer` onto `dst` (premultiplied BGRA `u32` buffer).
+/// Used by floating `Clear` glass menus so menu typography matches the `Clear` bar
+/// without darkening the glass backdrop.
+pub(crate) fn composite_clear_text_layer_bgra(
+    dst: &mut [u32],
+    text_layer: &[u32],
+    w: usize,
+    h: usize,
+    scale: f32,
+) {
+    if w == 0 || h == 0 || dst.len() < w * h || text_layer.len() < w * h {
+        return;
+    }
+    let scale = scale.max(1.0);
+    let mut raw_mask = vec![0.0f32; w * h];
+    let mut any_glyph = false;
+    for i in 0..(w * h) {
+        let a = (text_layer[i] >> 24) & 0xff;
+        if a != 0 {
+            raw_mask[i] = a as f32 / 255.0;
+            any_glyph = true;
+        }
+    }
+    if !any_glyph {
+        return;
+    }
+
+    let blur_tight = separable_gaussian_blur(&raw_mask, w, h, SIGMA_TIGHT_LOG * scale);
+    let blur_soft = separable_gaussian_blur(&raw_mask, w, h, SIGMA_SOFT_LOG * scale);
+    let off1_y = OFFSET_TIGHT_Y_LOG * scale;
+    let off2_y = OFFSET_SOFT_Y_LOG * scale;
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let s1 = (sample_y_linear(&blur_tight, w, h, x, y as f32 - off1_y) * ALPHA_TIGHT)
+                .clamp(0.0, 1.0);
+            let s2 = (sample_y_linear(&blur_soft, w, h, x, y as f32 - off2_y) * ALPHA_SOFT)
+                .clamp(0.0, 1.0);
+            let sa = 1.0 - (1.0 - s1) * (1.0 - s2);
+
+            let mut acc = dst[idx];
+            if sa > 1e-4 {
+                let sa_u = (sa * 255.0).round().clamp(0.0, 255.0) as u32;
+                let sr_u = (SHADOW_R * sa * 255.0).round().clamp(0.0, 255.0) as u32;
+                let sg_u = (SHADOW_G * sa * 255.0).round().clamp(0.0, 255.0) as u32;
+                let sb_u = (SHADOW_B * sa * 255.0).round().clamp(0.0, 255.0) as u32;
+                let sh_px = sb_u | (sg_u << 8) | (sr_u << 16) | (sa_u << 24);
+                acc = over_bgra_premul(sh_px, acc);
+            }
+            let fg_px = text_layer[idx];
+            if (fg_px >> 24) != 0 {
+                acc = over_bgra_premul(fg_px, acc);
+            }
+            dst[idx] = acc;
+        }
+    }
+}
+
+#[inline]
+fn over_bgra_premul(src: u32, dst: u32) -> u32 {
+    let sa = src >> 24;
+    let inv = 255 - sa;
+    let b = ((src & 0xff) + ((dst & 0xff) * inv + 127) / 255).min(255);
+    let g = (((src >> 8) & 0xff) + (((dst >> 8) & 0xff) * inv + 127) / 255).min(255);
+    let r = (((src >> 16) & 0xff) + (((dst >> 16) & 0xff) * inv + 127) / 255).min(255);
+    let a = (sa + ((dst >> 24) * inv + 127) / 255).min(255);
+    b | (g << 8) | (r << 16) | (a << 24)
+}
+
 /// Compensate GPUI Windows's `SrcBlendAlpha = ONE, DestBlendAlpha = ONE` blend state on
 /// transparent DirectComposition windows.
 ///
@@ -1192,5 +1263,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clear_menu_text_shadow_adds_halo_around_white_glyphs_without_darkening_core() {
+        let (w, h) = (32usize, 24usize);
+        let mut dst = vec![0u32; w * h];
+        let mut text_layer = vec![0u32; w * h];
+        // Solid white glyph pixel in the center (premultiplied BGRA = 0xFFFFFFFF).
+        let cx = 16;
+        let cy = 10;
+        text_layer[cy * w + cx] = 0xffff_ffff;
+
+        composite_clear_text_layer_bgra(&mut dst, &text_layer, w, h, 1.5);
+
+        // White glyph core stays crisp full-alpha white.
+        assert_eq!(dst[cy * w + cx], 0xffff_ffff);
+        // Pixels just below the glyph receive a soft cool-dark shadow halo.
+        let halo = dst[(cy + 2) * w + cx];
+        let halo_a = halo >> 24;
+        assert!(halo_a > 0 && halo_a < 180, "expected soft shadow halo, got a={halo_a}");
     }
 }
