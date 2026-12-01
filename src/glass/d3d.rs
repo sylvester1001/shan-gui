@@ -30,8 +30,8 @@ use windows::{
                 CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
-                IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1,
-                IDXGISwapChain2,
+                IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIOutput,
+                IDXGISwapChain1, IDXGISwapChain2,
             },
         },
         System::Threading::WaitForSingleObjectEx,
@@ -98,6 +98,8 @@ pub struct D3DGlassRenderer {
     pub blend_state: ID3D11BlendState,
     pub sampler_clamp: ID3D11SamplerState,
     pub viewport: D3D11_VIEWPORT,
+    /// Dedicated GPU VRAM reported by `IDXGIAdapter1::GetDesc1()` (`0` if unavailable).
+    pub dedicated_vram_bytes: u64,
 }
 
 impl Drop for D3DGlassRenderer {
@@ -123,6 +125,10 @@ impl D3DGlassRenderer {
 
             let (adapter, output) = find_adapter_and_output_for_window(&factory, glass_phys)
                 .context("No DXGI adapter/output found for the glass window")?;
+            let dedicated_vram_bytes = adapter
+                .GetDesc1()
+                .map(|desc| desc.DedicatedVideoMemory as u64)
+                .unwrap_or(0);
 
             let mut device = None;
             let mut context = None;
@@ -265,6 +271,7 @@ impl D3DGlassRenderer {
                 blend_state,
                 sampler_clamp,
                 viewport,
+                dedicated_vram_bytes,
             })
         }
     }
@@ -293,6 +300,15 @@ impl D3DGlassRenderer {
             return true;
         }
         unsafe { WaitForSingleObjectEx(self.waitable_obj, timeout_ms, false) == WAIT_OBJECT_0 }
+    }
+
+    /// Submits deferred D3D11 resource destructions (such as closed WGC pool surfaces)
+    /// to WDDM immediately without evicting active shader/blur textures or stalling VidMm
+    /// (unlike `IDXGIDevice3::Trim()`, which can stall DWM cursor composition by 500-700ms).
+    pub fn flush(&self) {
+        unsafe {
+            self.context.Flush();
+        }
     }
 
     pub fn render_frame(

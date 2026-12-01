@@ -7,6 +7,9 @@ use gpui::{
 };
 
 use super::IslandUiView;
+use super::text_shadow::{self, ShadowFontSpec, TextAlign};
+use super::typography::Typography;
+use crate::theme::GlassThemeKind;
 use crate::taskbar::{
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
@@ -17,13 +20,32 @@ use crate::taskbar::{
 impl IslandUiView {
     pub(super) fn fluent_glyph(&self, glyph: char, size: f32) -> AnyElement {
         let pal = self.ui_palette();
+        let text = SharedString::from(glyph.to_string());
+        if self.resolved_glass_theme() == GlassThemeKind::Clear {
+            let spec = ShadowFontSpec::with_size(
+                "Segoe Fluent Icons".to_string(),
+                400,
+                "Segoe Fluent Icons".to_string(),
+                400,
+                size,
+            );
+            return text_shadow::shadowed_label_element(
+                text,
+                pal.text_primary,
+                spec,
+                size,
+                TextAlign::Center,
+                Some(size),
+                (pal.right_capsule_bg & 0xff) as f32 / 255.0,
+            );
+        }
         div()
             .font(font("Segoe Fluent Icons"))
             .text_size(px(size))
             .line_height(px(size))
             .text_color(rgba(pal.text_primary))
             .flex_shrink_0()
-            .child(SharedString::from(glyph.to_string()))
+            .child(text)
             .into_any_element()
     }
 
@@ -125,6 +147,7 @@ impl IslandUiView {
     pub(super) fn render_clock_button(
         &self,
         font_weight: FontWeight,
+        typo: &Typography,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = self.ui_palette();
@@ -132,6 +155,15 @@ impl IslandUiView {
         let active_bg: Hsla = rgba(pal.right_item_pressed).into();
         let time_text = SharedString::from(self.sys_status.time_text.clone());
         let date_text = SharedString::from(self.sys_status.date_text.clone());
+
+        let date_color = if self.resolved_glass_theme() == GlassThemeKind::Clear {
+            // Keep date 100% opaque white in Clear so it never blends with its dark shadow into gray.
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+
+        let capsule_alpha = (pal.right_capsule_bg & 0xff) as f32 / 255.0;
 
         div()
             .id("btn-clock")
@@ -146,22 +178,24 @@ impl IslandUiView {
             .items_end()
             .justify_center()
             .flex_shrink_0()
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(14.0))
-                    .font_weight(font_weight)
-                    .text_color(rgba(pal.text_primary))
-                    .child(time_text),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(14.0))
-                    .font_weight(font_weight)
-                    .text_color(rgba(pal.text_secondary))
-                    .child(date_text),
-            )
+            .child(self.crisp_inline_label_weighted(
+                time_text,
+                pal.text_primary,
+                typo,
+                Some(font_weight),
+                14.0,
+                TextAlign::Trailing,
+                capsule_alpha,
+            ))
+            .child(self.crisp_inline_label_weighted(
+                date_text,
+                date_color,
+                typo,
+                Some(font_weight),
+                14.0,
+                TextAlign::Trailing,
+                capsule_alpha,
+            ))
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_notification_center();
             }))

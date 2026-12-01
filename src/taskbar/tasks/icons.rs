@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use image::{Frame, ImageBuffer, Rgba};
@@ -34,9 +35,20 @@ use windows::{
 
 use super::identity::{WindowIdentity, query_window_identity};
 
+const HICON_REPROBE_DELAY: Duration = Duration::from_millis(1_500);
+const WM_GETICON_TIMEOUT_MS: u32 = 8;
+
+#[derive(Clone)]
+struct CachedWindowHicon {
+    hicon_raw: usize,
+    image: Option<Arc<RenderImage>>,
+    first_seen: Instant,
+    reprobed: bool,
+}
+
 #[derive(Default)]
 pub struct IconCache {
-    by_hicon: HashMap<(isize, usize), Arc<RenderImage>>,
+    by_hwnd_hicon: HashMap<isize, CachedWindowHicon>,
     by_exe: HashMap<String, Option<Arc<RenderImage>>>,
     by_aumid: HashMap<String, Option<Arc<RenderImage>>>,
     by_icon_spec: HashMap<String, Option<Arc<RenderImage>>>,
@@ -101,17 +113,10 @@ impl IconCache {
             }
         }
 
-        // 3. Classic Win32 per-window HICON (captures dynamic tabs/profiles).
-        if let Some(hicon) = query_window_hicon(hwnd) {
-            let key = (hwnd.0 as isize, hicon.0 as usize);
-            if let Some(cached) = self.by_hicon.get(&key) {
-                return (app_key, Some(cached.clone()));
-            }
-            if let Some(img) = hicon_to_render_image(hicon) {
-                self.by_hicon.retain(|(h, _), _| live_hwnds.contains(h));
-                self.by_hicon.insert(key, img.clone());
-                return (app_key, Some(img));
-            }
+        // 3. Classic Win32 per-window HICON, cached per HWND (including negative results)
+        // so the 150 ms UI poll never sends repeated cross-process WM_GETICON messages.
+        if let Some(img) = self.cached_window_hicon(hwnd, live_hwnds) {
+            return (app_key, Some(img));
         }
 
         // 4. Non-packaged AUMID fallback (if window set PKEY_AppUserModel_ID without HICON).
@@ -142,6 +147,49 @@ impl IconCache {
         }
 
         (app_key, None)
+    }
+
+    fn cached_window_hicon(
+        &mut self,
+        hwnd: HWND,
+        live_hwnds: &HashSet<isize>,
+    ) -> Option<Arc<RenderImage>> {
+        let hwnd_raw = hwnd.0 as isize;
+        let now = Instant::now();
+        if let Some(entry) = self.by_hwnd_hicon.get(&hwnd_raw) {
+            // Re-probe at most once after startup settle in case a newly created window
+            // assigned its WM_GETICON shortly after CreateWindowExW; otherwise O(1) hit.
+            let should_reprobe = !entry.reprobed
+                && entry.image.is_none()
+                && now.saturating_duration_since(entry.first_seen) >= HICON_REPROBE_DELAY;
+            if !should_reprobe {
+                return entry.image.clone();
+            }
+        }
+
+        let prev_first_seen = self.by_hwnd_hicon.get(&hwnd_raw).map(|e| e.first_seen);
+        let prev_hicon = self.by_hwnd_hicon.get(&hwnd_raw).map(|e| e.hicon_raw);
+        let hicon = query_window_hicon(hwnd);
+        let hicon_raw = hicon.map(|h| h.0 as usize).unwrap_or(0);
+        let image = if prev_hicon == Some(hicon_raw) && hicon_raw != 0 {
+            self.by_hwnd_hicon
+                .get(&hwnd_raw)
+                .and_then(|e| e.image.clone())
+        } else {
+            hicon.and_then(hicon_to_render_image)
+        };
+
+        self.by_hwnd_hicon.retain(|h, _| live_hwnds.contains(h));
+        self.by_hwnd_hicon.insert(
+            hwnd_raw,
+            CachedWindowHicon {
+                hicon_raw,
+                image: image.clone(),
+                first_seen: prev_first_seen.unwrap_or(now),
+                reprobed: prev_first_seen.is_some(),
+            },
+        );
+        image
     }
 
     fn cached_aumid_icon(&mut self, aumid: &str) -> Option<Arc<RenderImage>> {
@@ -275,7 +323,7 @@ fn query_window_hicon(hwnd: HWND) -> Option<HICON> {
                 WPARAM(msg_arg as usize),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                40,
+                WM_GETICON_TIMEOUT_MS,
                 Some(&mut result),
             );
             if sent.0 != 0 && result != 0 {

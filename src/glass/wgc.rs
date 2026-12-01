@@ -2,10 +2,13 @@
 //!
 //! The pool is `CreateFreeThreaded` so a new frame can signal an event while the
 //! render thread is blocked. `Create` (STA) delivers that callback on the render
-//! thread itself, which cannot wake its own wait. The other settings match the
-//! exclusion experiment: 3 buffers, poll and drain to the latest frame,
-//! `MinUpdateInterval` of 1 ms, dirty region report-only, cursor capture off,
-//! border not required. The session excludes every registered bar window.
+//! thread itself, which cannot wake its own wait. Double-buffered (`2` buffers):
+//! frames are closed immediately after copying the bar/menu strip so DWM always
+//! keeps both buffers free and never stalls waiting on our process while another
+//! GPU app initializes. `MinUpdateInterval` is 1 ms so DWM never skips a vblank
+//! on jitter, dirty region report-only lets us skip frames that did not touch
+//! the bar strip, cursor capture is off, border not required. The session
+//! excludes every registered bar window.
 
 #![allow(non_snake_case)]
 
@@ -50,15 +53,22 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
 
-/// A drained WGC frame. Dropping it closes the frame so the pool can reuse the buffer.
+/// A drained WGC frame. Dropping it closes the frame immediately so DWM can reuse the buffer.
 pub struct LatestFrame {
     texture: ID3D11Texture2D,
     frame: Direct3D11CaptureFrame,
+    /// Union of monitor-local dirty rects across all frames drained since the previous call.
+    /// `None` means dirty metadata was unavailable or empty (conservatively treat full frame dirty).
+    dirty_regions: Option<Vec<PhysRect>>,
 }
 
 impl LatestFrame {
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
+    }
+
+    pub fn dirty_regions(&self) -> Option<&[PhysRect]> {
+        self.dirty_regions.as_deref()
     }
 
     pub fn system_relative_ticks(&self) -> Option<i64> {
@@ -127,7 +137,7 @@ impl WgcSession {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
+            2,
             size,
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
@@ -172,7 +182,7 @@ impl WgcSession {
 
         session.StartCapture().context("StartCapture")?;
         log::info!(
-            "WGC session started pool=free-threaded buffers=3 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
+            "WGC session started pool=free-threaded buffers=2 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
         );
 
         Ok(Self {
@@ -214,15 +224,21 @@ impl WgcSession {
         Ok(())
     }
 
-    /// Poll `TryGetNextFrame`, keep the newest frame, and close the ones before it.
+    /// Poll `TryGetNextFrame`, accumulate dirty regions across drained frames,
+    /// keep the newest frame, and immediately close older ones.
     pub fn drain_latest(&mut self) -> Result<Option<LatestFrame>> {
         let Some(pool) = self.pool.clone() else {
             bail!("WGC frame pool is closed");
         };
         let mut newest: Option<Direct3D11CaptureFrame> = None;
+        let mut dirty_union: Vec<PhysRect> = Vec::new();
+        let mut dirty_unknown = false;
         for _ in 0..8 {
             match pool.TryGetNextFrame() {
                 Ok(frame) => {
+                    if !dirty_unknown {
+                        collect_frame_dirty_regions(&frame, &mut dirty_union, &mut dirty_unknown);
+                    }
                     if let Some(old) = newest.take() {
                         let _ = old.Close();
                     }
@@ -242,7 +258,12 @@ impl WgcSession {
                 return Err(err);
             }
         };
-        Ok(Some(LatestFrame { texture, frame }))
+        let dirty_regions = (!dirty_unknown && !dirty_union.is_empty()).then_some(dirty_union);
+        Ok(Some(LatestFrame {
+            texture,
+            frame,
+            dirty_regions,
+        }))
     }
 
     pub fn wait_frame(&self, timeout_ms: u32) -> u32 {
@@ -300,6 +321,41 @@ impl WgcSession {
 impl Drop for WgcSession {
     fn drop(&mut self) {
         self.pause();
+    }
+}
+
+fn collect_frame_dirty_regions(
+    frame: &Direct3D11CaptureFrame,
+    out: &mut Vec<PhysRect>,
+    unknown: &mut bool,
+) {
+    let Ok(regions) = frame.DirtyRegions() else {
+        *unknown = true;
+        return;
+    };
+    let count = regions.Size().unwrap_or(0);
+    if count == 0 {
+        // WGC may report an empty DirtyRegions list on initial/mode-reset frames;
+        // fall back conservatively to full-frame dirty so we never drop a real update.
+        *unknown = true;
+        return;
+    }
+    let mut added = false;
+    for i in 0..count {
+        if let Ok(r) = regions.GetAt(i) {
+            if r.Width > 0 && r.Height > 0 {
+                out.push(PhysRect {
+                    left: r.X,
+                    top: r.Y,
+                    right: r.X.saturating_add(r.Width),
+                    bottom: r.Y.saturating_add(r.Height),
+                });
+                added = true;
+            }
+        }
+    }
+    if !added {
+        *unknown = true;
     }
 }
 

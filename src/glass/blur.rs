@@ -118,7 +118,7 @@ pub struct DualKawaseBlur {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    scratch_full: RenderTargetTex,
+    scratch_full: Option<RenderTargetTex>,
     half_a: RenderTargetTex,
     half_b: RenderTargetTex,
     output: RenderTargetTex,
@@ -159,8 +159,7 @@ impl DualKawaseBlur {
         }
         let cb = cb.context("Blur constant buffer is null")?;
 
-        let (scratch_full, half_a, half_b, output) =
-            create_targets(&device, width, height, format)?;
+        let (half_a, half_b, output) = create_targets(&device, width, height, format)?;
 
         Ok(Self {
             device,
@@ -172,7 +171,7 @@ impl DualKawaseBlur {
             width: width.max(1),
             height: height.max(1),
             format,
-            scratch_full,
+            scratch_full: None,
             half_a,
             half_b,
             output,
@@ -210,9 +209,9 @@ impl DualKawaseBlur {
         blur_radius_phys: f32,
     ) -> Result<()> {
         if src_format != self.format {
-            let (scratch_full, half_a, half_b, output) =
+            let (half_a, half_b, output) =
                 create_targets(&self.device, self.width, self.height, src_format)?;
-            self.scratch_full = scratch_full;
+            self.scratch_full = None;
             self.half_a = half_a;
             self.half_b = half_b;
             self.output = output;
@@ -237,18 +236,28 @@ impl DualKawaseBlur {
                 .PSSetSamplers(0, Some(&[Some(sampler.clone())]));
 
             if clamped_radius <= 6.0 {
-                // Full-resolution 2-pass separable Gaussian (zero aliasing / zero text ghosting)
+                // Full-resolution 2-pass separable Gaussian (zero aliasing / zero text ghosting);
+                // allocate `scratch_full` lazily since default themes use `blur_radius > 6.0`.
+                if self.scratch_full.is_none() {
+                    self.scratch_full = Some(RenderTargetTex::new(
+                        &self.device,
+                        self.width,
+                        self.height,
+                        self.format,
+                    )?);
+                }
+                let scratch = self.scratch_full.as_ref().expect("scratch_full allocated");
                 let sigma = (clamped_radius * 0.70).max(0.35);
                 let half_taps = ((sigma * 3.0).ceil() as i32).clamp(2, 12);
                 self.draw_gauss_pass(
                     src_srv,
-                    &self.scratch_full,
+                    scratch,
                     [1.0 / self.width as f32, 0.0],
                     sigma,
                     half_taps,
                 )?;
                 self.draw_gauss_pass(
-                    &self.scratch_full.srv,
+                    &scratch.srv,
                     &self.output,
                     [0.0, 1.0 / self.height as f32],
                     sigma,
@@ -336,20 +345,14 @@ fn create_targets(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-) -> Result<(
-    RenderTargetTex,
-    RenderTargetTex,
-    RenderTargetTex,
-    RenderTargetTex,
-)> {
+) -> Result<(RenderTargetTex, RenderTargetTex, RenderTargetTex)> {
     let half_w = (width / 2).max(1);
     let half_h = (height / 2).max(1);
 
-    let scratch_full = RenderTargetTex::new(device, width, height, format)?;
     let half_a = RenderTargetTex::new(device, half_w, half_h, format)?;
     let half_b = RenderTargetTex::new(device, half_w, half_h, format)?;
     let output = RenderTargetTex::new(device, width, height, format)?;
-    Ok((scratch_full, half_a, half_b, output))
+    Ok((half_a, half_b, output))
 }
 
 fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -422,5 +425,18 @@ fn compile_blur_shaders(
             .context("Create blur Gaussian PS")?;
 
         Ok((vs.unwrap(), ps.unwrap()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_hlsl_compiles_cleanly() {
+        compile_blob(BLUR_HLSL, s!("vs_main"), s!("vs_5_0"))
+            .expect("blur.hlsl vs_main should compile");
+        compile_blob(BLUR_HLSL, s!("ps_gaussian"), s!("ps_5_0"))
+            .expect("blur.hlsl ps_gaussian should compile");
     }
 }

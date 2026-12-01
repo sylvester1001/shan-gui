@@ -8,7 +8,9 @@ use gpui::{
 };
 
 use super::IslandUiView;
+use super::text_shadow::{self, ShadowFontSpec, TextAlign};
 use crate::config::UiFontPreset;
+use crate::theme::GlassThemeKind;
 
 #[cfg(target_os = "windows")]
 fn is_font_installed(family: &str) -> bool {
@@ -283,12 +285,86 @@ fn build_script_runs(text: &str, color: Hsla, typo: &Typography) -> Vec<TextRun>
 }
 
 impl IslandUiView {
+    fn shadow_font_spec(typo: &Typography, latin_weight_override: Option<FontWeight>) -> ShadowFontSpec {
+        let latin_w = latin_weight_override.unwrap_or(typo.primary.weight);
+        ShadowFontSpec::new(
+            typo.primary.family.to_string(),
+            latin_w.0.round() as i32,
+            typo.cjk.family.to_string(),
+            typo.cjk.weight.0.round() as i32,
+        )
+    }
+
     pub(super) fn crisp_label(
         &self,
         text: SharedString,
         color: u32,
         typo: &Typography,
+        dst_alpha: f32,
     ) -> AnyElement {
+        if self.resolved_glass_theme() == GlassThemeKind::Clear {
+            let spec = Self::shadow_font_spec(typo, None);
+            return text_shadow::shadowed_label_element(
+                text,
+                color,
+                spec,
+                18.0,
+                TextAlign::Leading,
+                None,
+                dst_alpha,
+            );
+        }
+        Self::plain_crisp_label(text, color, typo)
+    }
+
+    pub(super) fn crisp_inline_label(
+        &self,
+        text: SharedString,
+        color: u32,
+        typo: &Typography,
+        line_height: f32,
+        align: TextAlign,
+        dst_alpha: f32,
+    ) -> AnyElement {
+        self.crisp_inline_label_weighted(text, color, typo, None, line_height, align, dst_alpha)
+    }
+
+    pub(super) fn crisp_inline_label_weighted(
+        &self,
+        text: SharedString,
+        color: u32,
+        typo: &Typography,
+        latin_weight_override: Option<FontWeight>,
+        line_height: f32,
+        align: TextAlign,
+        dst_alpha: f32,
+    ) -> AnyElement {
+        if self.resolved_glass_theme() == GlassThemeKind::Clear {
+            let spec = Self::shadow_font_spec(typo, latin_weight_override);
+            let width = text_shadow::measure_logical_width(text.as_ref(), &spec, self.scale_factor);
+            return text_shadow::shadowed_label_element(
+                text,
+                color,
+                spec,
+                line_height,
+                align,
+                Some(width),
+                dst_alpha,
+            );
+        }
+        if let Some(weight) = latin_weight_override {
+            return div()
+                .text_xs()
+                .line_height(gpui::px(line_height))
+                .font_weight(weight)
+                .text_color(rgba(color))
+                .child(text)
+                .into_any_element();
+        }
+        Self::plain_crisp_label(text, color, typo)
+    }
+
+    fn plain_crisp_label(text: SharedString, color: u32, typo: &Typography) -> AnyElement {
         if text.is_ascii()
             || (typo.primary.family == typo.cjk.family && typo.primary.weight == typo.cjk.weight)
         {

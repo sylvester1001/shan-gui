@@ -23,9 +23,16 @@ use crate::{
 };
 
 fn main() {
+    // Launch helpers must exit before attaching to any parent console or initializing
+    // logging/GPUI/D3D11 so child GUI apps (e.g. Electron calling AttachConsole) never
+    // attach to the taskbar's terminal.
+    if let Some(code) = taskbar::launch::maybe_run_launch_helper() {
+        std::process::exit(code);
+    }
+
+    attach_parent_console_if_logging();
     env_logger::init();
 
-    // The helper must not touch GPUI, the glass renderer, or the native taskbar.
     if std::env::args().any(|arg| arg == "--broker") {
         if let Err(err) = broker::run_broker_process() {
             log::error!("[broker] stopped: {err}");
@@ -81,3 +88,20 @@ fn enable_per_monitor_dpi_v2() {
 
 #[cfg(not(target_os = "windows"))]
 fn enable_per_monitor_dpi_v2() {}
+
+/// Release builds use `windows_subsystem = "windows"` to avoid flashing a console window.
+/// When launched from a shell with `RUST_LOG` set, re-attach to the parent console so logs
+/// remain visible without switching to a debug build.
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console_if_logging() {
+    if std::env::var_os("RUST_LOG").is_some() {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "windows"), debug_assertions))]
+fn attach_parent_console_if_logging() {}
