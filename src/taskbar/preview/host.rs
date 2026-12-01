@@ -1009,12 +1009,16 @@ fn hover_glow_for_hit(
         PreviewHit::None => return None,
     };
     let item = layout.items.get(idx)?;
-    // Center strictly on the invisible hovered card layout region so the flowing ribbon
-    // sweeps behind both the title band and the thumbnail and fades out before neighbors.
+    // Anchor vertically on the thumbnail well's center so the flowing ribbon stays
+    // lush along the thumbnail's bottom and side margins while gently feathering off
+    // before the top title band so title text stays razor-sharp in Clear/Light themes.
     let cx = (item.bounds.left + item.bounds.right) as f32 * 0.5;
-    let cy = layout.content.height() as f32 * 0.5;
+    let cy = item
+        .thumb_well
+        .map(|w| (w.top + w.bottom) as f32 * 0.5)
+        .unwrap_or_else(|| layout.content.height() as f32 * 0.58);
     let half_w = (item.bounds.width() as f32 * 0.5).max(32.0);
-    let half_h = (layout.content.height() as f32 * 0.5).max(32.0);
+    let half_h = (layout.content.height() as f32 * 0.46).max(32.0);
     Some(HoverGlowTarget {
         center: [cx, cy],
         half_size: [half_w, half_h],

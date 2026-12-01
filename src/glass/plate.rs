@@ -128,12 +128,15 @@ float4 ps_overlay(VSOut inp) : SV_Target {
             float2 rel = (local - glow_box.xy) / half_card;
             float t = glow_cursor_time.z;
 
-            // Soft borderless card-region containment: stays visible across the card's
-            // exposed margins (top title band, bottom rim, left/right borders) while still
-            // decaying smoothly to 0 before touching neighboring cards.
+            // Soft borderless card-region containment:
+            // - Horizontal: fades smoothly to 0 before neighboring cards.
+            // - Vertical: stays open along the bottom & side margins around the thumbnail,
+            //   while tapering gently upward into the title band (~15-20% max at title text)
+            //   so bright-backdrop Clear titles stay completely crisp and legible.
             float ex = smoothstep(1.08, 0.50, abs(rel.x));
-            float ey = smoothstep(1.22, 0.62, abs(rel.y));
-            float card_env = ex * ey * outer_mask;
+            float ey_top = smoothstep(-1.18, -0.45, rel.y);
+            float ey_bot = smoothstep(1.22, 0.78, rel.y);
+            float card_env = ex * ey_top * ey_bot * outer_mask;
 
             if (card_env > 0.001) {
                 // Restrained, water-damped pointer micro-influence (~10-12% bend, never chases cursor).
