@@ -60,10 +60,13 @@ const ALPHA_SOFT: f32 = 0.24;
 /// Logical padding around the text box so Gaussian tails decay smoothly to zero without clipping.
 const PAD_LOG: f32 = 6.0;
 
-/// Hard LRU cache ceiling for rasterized labels & utility glyphs (< ~2 MB worst-case at 4K).
-const MAX_CACHE_ENTRIES: usize = 40;
+/// Hard LRU cache ceiling for rasterized labels & utility glyphs (< ~2.5 MB worst-case at 4K).
+const MAX_CACHE_ENTRIES: usize = 64;
 /// Hard ceiling for intrinsic width measurements (tiny 4-byte entries).
-const MAX_WIDTH_CACHE_ENTRIES: usize = 64;
+const MAX_WIDTH_CACHE_ENTRIES: usize = 128;
+/// Width quantization step (physical pixels) for truncated labels so 1-3 px flex jitter
+/// never thrashes GPUI 0.2.2's `DirectXAtlas` (whose `remove()` does not reclaim tile slots).
+const TRUNCATED_WIDTH_QUANT_PHYS: i32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TextAlign {
@@ -257,6 +260,7 @@ pub(super) fn shadowed_label_element(
     dst_alpha: f32,
 ) -> AnyElement {
     let text_str = text.to_string();
+    let shrink_wrapped = intrinsic_width_log.is_some();
     let dst_alpha_u8 = (dst_alpha.clamp(0.0, 0.95) * 255.0).round() as u8;
     let el = canvas(
         move |_bounds, _window, _cx| {},
@@ -267,11 +271,25 @@ pub(super) fn shadowed_label_element(
             let scale = window.scale_factor().max(1.0);
             let max_w_phys = (f32::from(bounds.size.width) * scale).round().max(1.0) as i32;
             let h_phys = (f32::from(bounds.size.height) * scale).round().max(1.0) as i32;
+            let effective_max_w = match align {
+                TextAlign::Center => max_w_phys,
+                TextAlign::Leading | TextAlign::Trailing => {
+                    if shrink_wrapped {
+                        // Shrink-wrapped inline labels (clock time/date, IME) are sized to fit
+                        // their full natural width and must never be truncated or quantized down.
+                        0
+                    } else {
+                        let intrinsic_log = measure_logical_width(&text_str, &font, scale);
+                        let intrinsic_phys = (intrinsic_log * scale).ceil() as i32;
+                        normalize_cache_max_width(intrinsic_phys, max_w_phys)
+                    }
+                }
+            };
             let key = CacheKey {
                 text: text_str.clone(),
                 color,
                 font: font.clone(),
-                max_w_phys,
+                max_w_phys: effective_max_w,
                 h_phys,
                 align,
                 scale_x100: (scale * 100.0).round() as u16,
@@ -368,6 +386,17 @@ fn get_or_rasterize(key: CacheKey, scale: f32) -> (Option<CachedLabel>, Vec<Arc<
     (Some(rendered), evicted)
 }
 
+/// Normalizes `max_w_phys` for `CacheKey` so unclipped labels share a single cached
+/// texture (`0` sentinel) across flex-width changes when tabs open or close, and clipped
+/// labels quantize down cleanly to `TRUNCATED_WIDTH_QUANT_PHYS` without overflowing.
+fn normalize_cache_max_width(intrinsic_w_phys: i32, max_w_phys: i32) -> i32 {
+    if intrinsic_w_phys <= max_w_phys {
+        0
+    } else {
+        ((max_w_phys / TRUNCATED_WIDTH_QUANT_PHYS) * TRUNCATED_WIDTH_QUANT_PHYS).max(1)
+    }
+}
+
 fn rasterize_shadowed_label(
     text: &str,
     color: u32,
@@ -380,8 +409,15 @@ fn rasterize_shadowed_label(
 ) -> Result<CachedLabel> {
     let pad_phys = (PAD_LOG * scale).ceil() as i32;
     let (content_w_phys, img_w, img_h, raw_mask, fg_mask) = with_draw_context(|draw| {
-        let trim_ellipsis = align != TextAlign::Center;
-        let layout = draw.layout(text, font, scale, max_w_phys as f32, align, trim_ellipsis)?;
+        let unclipped = max_w_phys == 0 && align != TextAlign::Center;
+        let layout_w = if unclipped {
+            10_000.0
+        } else {
+            max_w_phys.max(1) as f32
+        };
+        let layout_align = if unclipped { TextAlign::Leading } else { align };
+        let trim_ellipsis = !unclipped && align != TextAlign::Center;
+        let layout = draw.layout(text, font, scale, layout_w, layout_align, trim_ellipsis)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut metrics) }.context("shadow layout metrics")?;
 
@@ -391,7 +427,12 @@ fn rasterize_shadowed_label(
         let content_w = match align {
             TextAlign::Center => max_w_phys.max(1),
             TextAlign::Leading | TextAlign::Trailing => {
-                (metrics.width.ceil() as i32 + 1).clamp(1, max_w_phys.max(1))
+                let measured = (metrics.width.ceil() as i32 + 1).max(1);
+                if unclipped {
+                    measured
+                } else {
+                    measured.min(max_w_phys.max(1))
+                }
             }
         };
         let img_w = content_w + pad_phys * 2;
@@ -415,8 +456,8 @@ fn rasterize_shadowed_label(
         };
 
         // Re-align inside the tight `content_w` texture box:
-        // for trailing alignment, shift the layout origin left so right edge lands at `pad + content_w`.
-        let draw_x = match align {
+        // for clipped trailing alignment, shift the layout origin left so right edge lands at `pad + content_w`.
+        let draw_x = match layout_align {
             TextAlign::Leading | TextAlign::Center => pad_phys as f32,
             TextAlign::Trailing => (pad_phys + content_w - max_w_phys) as f32,
         };
@@ -1111,5 +1152,45 @@ mod tests {
             (s50 - mid).abs() < 0.05,
             "AA midpoint should stay smooth: s0={s0:.3}, s50={s50:.3}, s100={s100:.3}, mid={mid:.3}"
         );
+    }
+
+    #[test]
+    fn unclipped_labels_share_cache_key_and_clipped_labels_quantize_down() {
+        // Short tab label (intrinsic 108px) fits inside 320px, 240px, and 108px -> same `0` sentinel.
+        assert_eq!(normalize_cache_max_width(108, 320), 0);
+        assert_eq!(normalize_cache_max_width(108, 240), 0);
+        assert_eq!(normalize_cache_max_width(108, 108), 0);
+
+        // Long tab label (intrinsic 260px) clipped at 183px/181px/180px -> quantized down to 180px.
+        assert_eq!(normalize_cache_max_width(260, 183), 180);
+        assert_eq!(normalize_cache_max_width(260, 181), 180);
+        assert_eq!(normalize_cache_max_width(260, 180), 180);
+        assert_eq!(normalize_cache_max_width(260, 3), 1);
+
+        // Shrink-wrapped clock/date labels rasterized with `max_w_phys = 0` must render their
+        // full natural width without ellipsis truncation at fractional DPI scales.
+        let font = ShadowFontSpec::new("Segoe UI".into(), 600, "Segoe UI".into(), 600);
+        for &scale in &[1.0f32, 1.25, 1.5, 2.0] {
+            for sample in ["11:44", "12/01"] {
+                let measured_w = (measure_logical_width(sample, &font, scale) * scale).ceil() as i32;
+                let rendered = rasterize_shadowed_label(
+                    sample,
+                    0xf8fafcff,
+                    &font,
+                    0,
+                    (14.0 * scale).round() as i32,
+                    TextAlign::Trailing,
+                    scale,
+                    0.2,
+                )
+                .expect("unclipped inline label should rasterize");
+                assert!(
+                    rendered.content_w_phys >= measured_w - 1,
+                    "inline label {sample:?} at scale={scale} truncated: content={} < measured={}",
+                    rendered.content_w_phys,
+                    measured_w
+                );
+            }
+        }
     }
 }
