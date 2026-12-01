@@ -466,3 +466,83 @@ pub fn work_area_at(x: i32, y: i32) -> Option<PhysRect> {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeSubsystem {
+    WindowsGui,
+    WindowsCui,
+    Other(u16),
+}
+
+/// Reads the PE optional-header `Subsystem` field of a Windows executable without loading it.
+/// Returns `None` if the file cannot be opened or is not a valid PE32/PE32+ image.
+pub fn read_pe_subsystem(path: &std::path::Path) -> Option<PeSubsystem> {
+    let mut file = std::fs::File::open(path).ok()?;
+    parse_pe_subsystem(&mut file)
+}
+
+fn parse_pe_subsystem<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Option<PeSubsystem> {
+    use std::io::SeekFrom;
+
+    let mut dos = [0u8; 64];
+    reader.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_offset < 64 {
+        return None;
+    }
+
+    // 4-byte "PE\0\0" + 20-byte COFF header + first 70 bytes of Optional Header
+    // (`Subsystem` sits at offset 68 in both PE32 and PE32+ optional headers -> 24 + 68 = 92).
+    reader.seek(SeekFrom::Start(pe_offset)).ok()?;
+    let mut pe = [0u8; 94];
+    reader.read_exact(&mut pe).ok()?;
+    if &pe[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let magic = u16::from_le_bytes([pe[24], pe[25]]);
+    if magic != 0x010b && magic != 0x020b {
+        return None;
+    }
+    let subsystem = u16::from_le_bytes([pe[92], pe[93]]);
+    Some(match subsystem {
+        2 => PeSubsystem::WindowsGui,
+        3 => PeSubsystem::WindowsCui,
+        other => PeSubsystem::Other(other),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn synthetic_pe(magic: u16, subsystem: u16) -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let mut buf = vec![0u8; pe_off + 96];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_off + 24..pe_off + 26].copy_from_slice(&magic.to_le_bytes());
+        buf[pe_off + 92..pe_off + 94].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parses_pe32_and_pe32_plus_subsystems() {
+        assert_eq!(
+            parse_pe_subsystem(&mut Cursor::new(synthetic_pe(0x020b, 2))),
+            Some(PeSubsystem::WindowsGui)
+        );
+        assert_eq!(
+            parse_pe_subsystem(&mut Cursor::new(synthetic_pe(0x010b, 3))),
+            Some(PeSubsystem::WindowsCui)
+        );
+        assert_eq!(
+            parse_pe_subsystem(&mut Cursor::new(b"not a pe file".as_slice())),
+            None
+        );
+    }
+}

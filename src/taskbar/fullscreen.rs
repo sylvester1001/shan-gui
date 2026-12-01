@@ -303,7 +303,21 @@ unsafe extern "system" fn win_event_proc(
         }
     }
     HOOK_DETECTOR.with(|detector| {
-        sync_with_detector(detector);
+        let yielded = sync_with_detector(detector);
+        if event == EVENT_SYSTEM_FOREGROUND {
+            crate::glass::control::notify_foreground_window();
+        }
+        if !yielded {
+            // Also wake WGC when focus returns to the desktop shell (`Progman`/`WorkerW`),
+            // e.g. after closing or minimizing a maximized window over a live wallpaper.
+            let returned_to_desktop = event == EVENT_SYSTEM_FOREGROUND && {
+                let (cls, _) = crate::taskbar::flyout::window_text_and_class(hwnd);
+                matches!(cls.as_str(), "Progman" | "WorkerW")
+            };
+            if returned_to_desktop || detector.hwnd_touches_bar_band(hwnd) {
+                crate::glass::control::request_capture_wake();
+            }
+        }
     });
 }
 
@@ -433,6 +447,32 @@ impl FullscreenDetector {
         {
             let _ = (list, exclude_hwnd);
             false
+        }
+    }
+
+    /// Returns true if `hwnd` is a visible external window on the primary monitor whose
+    /// bottom edge reaches into the lower bar band (within 220px of monitor bottom),
+    /// signaling that an `Asleep` WGC session should wake to refresh the glass backdrop.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn hwnd_touches_bar_band(&self, hwnd: HWND) -> bool {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == self.own_pid {
+                return false;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return false;
+            }
+            let band_top = self.primary_mon_rect.bottom.saturating_sub(220);
+            rect.right > self.primary_mon_rect.left
+                && rect.left < self.primary_mon_rect.right
+                && rect.bottom >= band_top
+                && rect.top < self.primary_mon_rect.bottom
         }
     }
 

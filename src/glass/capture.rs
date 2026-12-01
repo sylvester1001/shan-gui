@@ -25,6 +25,7 @@ use windows::{
     core::Interface,
 };
 
+use super::probe::BackdropChangeProbe;
 use crate::layout::PhysRect;
 
 struct FrameReleaseGuard<'a> {
@@ -44,9 +45,17 @@ pub struct CaptureUpdate {
     pub has_frame: bool,
     pub updated: bool,
     pub available: bool,
+    /// True when pixels behind the bar itself actually changed (resets WGC idle-sleep).
+    pub bar_pixels_changed: bool,
 }
 
-const DEFAULT_MENU_STRIP_HEIGHT: u32 = 1080;
+#[derive(Clone, Copy, Debug, Default)]
+struct WgcFrameOutcome {
+    updated: bool,
+    bar_pixels_changed: bool,
+}
+
+const DEFAULT_MENU_STRIP_HEIGHT: u32 = 640;
 
 pub struct DesktopCapture {
     device: ID3D11Device,
@@ -65,10 +74,6 @@ pub struct DesktopCapture {
     last_reinit_attempt: Option<Instant>,
     has_frame: bool,
     use_wgc: bool,
-    /// Declared before `wgc` so the held frame always closes before the WGC pool drops.
-    /// Reused directly when a popup menu opens on a static desktop, avoiding a separate
-    /// half-screen strip cache texture and per-frame full-strip GPU copies in WGC mode.
-    last_wgc_frame: Option<super::wgc::LatestFrame>,
     wgc: Option<super::wgc::WgcSession>,
     /// How long WGC waits for a frame when none is queued. The glass loop
     /// shortens this while a popup fade is running so the clock can redraw.
@@ -77,13 +82,16 @@ pub struct DesktopCapture {
     plate_tex: Option<ID3D11Texture2D>,
     plate_srv: Option<ID3D11ShaderResourceView>,
     plate_size: (u32, u32),
-    /// Cached bottom desktop strip so opening a menu on a completely static desktop
-    /// renders immediately without allocating a full-monitor copy on 4K displays.
+    /// Compact bottom desktop strip cached on demand when the menu is open or pointer is
+    /// near the bar so opening a right-click menu on a static desktop renders immediately
+    /// without ever holding a full-monitor 4K WGC frame against DWM.
     strip_cache_tex: Option<ID3D11Texture2D>,
     strip_cache_origin_y: u32,
     strip_cache_size: (u32, u32),
     strip_cache_format: DXGI_FORMAT,
     strip_min_height: u32,
+    menu_strip_enabled: bool,
+    change_probe: BackdropChangeProbe,
 }
 
 impl DesktopCapture {
@@ -132,17 +140,20 @@ impl DesktopCapture {
 
         let (use_wgc, wgc, duplication) = if dda_forced() {
             log::info!("capture backend=dda reason=SHAN_GUI_CAPTURE=dda");
+            super::control::set_wgc_active(false);
             crate::win32::set_bar_capture_exclusion(true);
             (false, None, try_duplicate(&output1, &device))
         } else {
             match super::wgc::WgcSession::start(&device, mon_rect) {
                 Ok(session) => {
                     crate::win32::set_bar_capture_exclusion(false);
+                    super::control::set_wgc_active(true);
                     log::info!("capture backend=wgc");
                     (true, Some(session), None)
                 }
                 Err(err) => {
                     log::warn!("capture backend=dda fallback={err:#}");
+                    super::control::set_wgc_active(false);
                     crate::win32::set_bar_capture_exclusion(true);
                     (false, None, try_duplicate(&output1, &device))
                 }
@@ -164,7 +175,6 @@ impl DesktopCapture {
             last_reinit_attempt: Some(Instant::now()),
             has_frame: false,
             use_wgc,
-            last_wgc_frame: None,
             wgc,
             idle_wait_ms: 200,
             plate_region: None,
@@ -176,7 +186,21 @@ impl DesktopCapture {
             strip_cache_size: (0, 0),
             strip_cache_format: tex_format,
             strip_min_height: DEFAULT_MENU_STRIP_HEIGHT,
+            menu_strip_enabled: false,
+            change_probe: BackdropChangeProbe::new(tex_format),
         })
+    }
+
+    pub fn is_wgc(&self) -> bool {
+        self.use_wgc
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.has_frame
+    }
+
+    pub fn set_menu_strip_enabled(&mut self, enabled: bool) {
+        self.menu_strip_enabled = enabled;
     }
 
     pub fn set_idle_wait(&mut self, wait_ms: u32) {
@@ -184,8 +208,8 @@ impl DesktopCapture {
     }
 
     /// Screen rect to copy out of the same display frame. `None` stops the extra copy.
-    /// Immediately populates `plate_tex` from the held WGC frame (or the DDA bottom
-    /// strip cache) so opening a menu on a completely static desktop never stalls.
+    /// Immediately populates `plate_tex` from the bottom strip cache so opening a menu
+    /// on a completely static desktop never stalls and never pins a 4K WGC buffer.
     pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
         self.plate_region = region;
         let Some(region) = region else {
@@ -194,15 +218,6 @@ impl DesktopCapture {
             self.plate_srv = None;
             return;
         };
-        if self.use_wgc {
-            if let Some((src, w, h)) = self.last_wgc_frame.as_ref().map(|frame| {
-                let desc = frame.desc();
-                (frame.texture().clone(), desc.Width, desc.Height)
-            }) {
-                self.copy_plate(&src, w, h);
-            }
-            return;
-        }
         let mon_h = self.mon_rect.height().max(1) as u32;
         let needed_from_bottom = (self.mon_rect.bottom - region.top).max(0) as u32;
         if needed_from_bottom > self.strip_min_height {
@@ -293,14 +308,15 @@ impl DesktopCapture {
             .map(|(tex, srv, fmt)| (tex, srv, *fmt))
     }
 
-    /// Releases the active `IDXGIOutputDuplication` handle while hidden for fullscreen so
-    /// games and fullscreen video players face zero DWM/DXGI duplication contention.
+    /// Releases the active capture handle while hidden for fullscreen so games and
+    /// fullscreen video players face zero DWM/DXGI duplication contention.
     pub fn pause(&mut self) {
         if self.use_wgc {
-            self.last_wgc_frame = None;
             if let Some(wgc) = self.wgc.as_mut() {
                 wgc.pause();
             }
+            super::control::set_wgc_active(false);
+            self.change_probe.reset();
             self.has_frame = false;
             return;
         }
@@ -309,12 +325,39 @@ impl DesktopCapture {
         self.last_reinit_attempt = None;
     }
 
+    /// Pauses the WGC session and frees its 4K DWM frame pool while keeping the last
+    /// captured `backdrop_sharp` and `strip_cache_tex` intact so the bar continues
+    /// rendering real Liquid Glass refraction with zero capture overhead.
+    /// Runs `flush_and_trim` before clearing `WGC_CURRENTLY_ACTIVE` so callers waiting on
+    /// `request_launch_yield_and_wait` proceed only after D3D11/WDDM releases the buffers.
+    pub fn pause_keep_backdrop(&mut self, flush_and_trim: impl FnOnce()) {
+        if !self.use_wgc {
+            return;
+        }
+        if let Some(wgc) = self.wgc.as_mut() {
+            wgc.pause();
+        }
+        self.change_probe.reset();
+        flush_and_trim();
+        super::control::set_wgc_active(false);
+    }
+
+    /// Resumes a paused WGC session when returning to `Live`.
+    pub fn resume_wgc(&mut self) -> bool {
+        if !self.use_wgc {
+            return false;
+        }
+        self.change_probe.reset();
+        let ok = self.ensure_wgc_running();
+        super::control::set_wgc_active(ok);
+        ok
+    }
+
     /// Drains and discards any frames already queued in the capture pool without
     /// copying them into `backdrop_sharp`. Called when resuming from fullscreen
     /// yield so stale fullscreen frames never flash onto the glass bar.
     pub fn discard_stale_frames(&mut self) -> bool {
         if self.use_wgc {
-            self.last_wgc_frame = None;
             if let Some(wgc) = self.wgc.as_mut() {
                 if wgc.is_running() {
                     return wgc.drain_latest().ok().flatten().is_some();
@@ -346,7 +389,7 @@ impl DesktopCapture {
         if !self.use_wgc {
             return false;
         }
-        self.take_wgc_frame().unwrap_or(false)
+        self.take_wgc_frame().map(|o| o.updated).unwrap_or(false)
     }
 
     fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
@@ -354,14 +397,15 @@ impl DesktopCapture {
             return self.fallback_to_dda("WGC session missing");
         }
         match self.take_wgc_frame() {
-            Ok(true) => {
+            Ok(outcome) if outcome.updated => {
                 return CaptureUpdate {
-                    has_frame: true,
+                    has_frame: self.has_frame,
                     updated: true,
                     available: true,
+                    bar_pixels_changed: outcome.bar_pixels_changed,
                 };
             }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(err) => return self.fallback_to_dda(&format!("{err:#}")),
         }
         if timeout_ms == 0 {
@@ -369,6 +413,7 @@ impl DesktopCapture {
                 has_frame: self.has_frame,
                 updated: false,
                 available: true,
+                bar_pixels_changed: false,
             };
         }
         let waited = Instant::now();
@@ -379,15 +424,11 @@ impl DesktopCapture {
             .unwrap_or(258);
         super::latency::record_idle_wait(waited.elapsed(), wake);
         match self.take_wgc_frame() {
-            Ok(true) => CaptureUpdate {
-                has_frame: true,
-                updated: true,
-                available: true,
-            },
-            Ok(false) => CaptureUpdate {
+            Ok(outcome) => CaptureUpdate {
                 has_frame: self.has_frame,
-                updated: false,
+                updated: outcome.updated,
                 available: true,
+                bar_pixels_changed: outcome.bar_pixels_changed,
             },
             Err(err) => self.fallback_to_dda(&format!("{err:#}")),
         }
@@ -400,9 +441,9 @@ impl DesktopCapture {
             .map(|wgc| wgc.is_running())
             .unwrap_or(false)
         {
+            super::control::set_wgc_active(true);
             return true;
         }
-        self.last_wgc_frame = None;
         let device = self.device.clone();
         let mon_rect = self.mon_rect;
         let restarted = match self.wgc.as_mut() {
@@ -411,12 +452,14 @@ impl DesktopCapture {
         };
         if let Err(err) = restarted {
             log::warn!("WGC restart failed: {err:#}");
+            super::control::set_wgc_active(false);
             return false;
         }
+        super::control::set_wgc_active(true);
         true
     }
 
-    fn take_wgc_frame(&mut self) -> Result<bool> {
+    fn take_wgc_frame(&mut self) -> Result<WgcFrameOutcome> {
         let drained = match self.wgc.as_mut() {
             Some(wgc) => wgc.drain_latest(),
             None => anyhow::bail!("WGC session missing"),
@@ -426,12 +469,10 @@ impl DesktopCapture {
             Err(err) => return Err(err),
         };
         let Some(latest) = latest else {
-            return Ok(false);
+            return Ok(WgcFrameOutcome::default());
         };
-        // Release the previously held buffer back to DWM immediately once a newer
-        // frame has arrived, before issuing GPU copies on the new frame.
-        self.last_wgc_frame = None;
         let desc = latest.desc();
+        let mut format_changed = false;
         if desc.Format != self.tex_format {
             match create_backdrop_texture(
                 &self.device,
@@ -443,10 +484,11 @@ impl DesktopCapture {
                     self.backdrop_sharp = tex;
                     self.backdrop_srv = srv;
                     self.tex_format = desc.Format;
+                    format_changed = true;
                 }
                 Err(err) => {
                     log::warn!("Failed to recreate backdrop texture: {err:?}");
-                    return Ok(false);
+                    return Ok(WgcFrameOutcome::default());
                 }
             }
         }
@@ -455,44 +497,103 @@ impl DesktopCapture {
         let copy_w = (self.capture_phys.width() as u32).min(desc.Width.saturating_sub(src_x));
         let copy_h = (self.capture_phys.height() as u32).min(desc.Height.saturating_sub(src_y));
         if copy_w == 0 || copy_h == 0 {
-            return Ok(false);
+            return Ok(WgcFrameOutcome::default());
         }
-        let src_box = D3D11_BOX {
-            left: src_x,
-            top: src_y,
-            front: 0,
-            right: src_x + copy_w,
-            bottom: src_y + copy_h,
-            back: 1,
+
+        let bar_local = PhysRect {
+            left: src_x as i32,
+            top: src_y as i32,
+            right: (src_x + copy_w) as i32,
+            bottom: (src_y + copy_h) as i32,
         };
-        unsafe {
-            self.context.CopySubresourceRegion(
-                &self.backdrop_sharp,
-                0,
-                0,
-                0,
-                0,
-                latest.texture(),
-                0,
-                Some(&src_box),
-            );
+        let (strip_origin_y, strip_h) = bottom_strip_bounds(desc.Height, self.strip_min_height);
+        let strip_local = PhysRect {
+            left: 0,
+            top: strip_origin_y as i32,
+            right: desc.Width as i32,
+            bottom: (strip_origin_y + strip_h) as i32,
+        };
+        let plate_local = self.plate_region.map(|r| PhysRect {
+            left: (r.left - self.mon_rect.left).max(0),
+            top: (r.top - self.mon_rect.top).max(0),
+            right: (r.right - self.mon_rect.left).clamp(0, desc.Width as i32),
+            bottom: (r.bottom - self.mon_rect.top).clamp(0, desc.Height as i32),
+        });
+
+        let dirty = latest.dirty_regions();
+        let force_initial = !self.has_frame || format_changed;
+        let bar_dirty = force_initial || dirty_intersects(dirty, bar_local);
+        let plate_dirty = plate_local.is_some_and(|rect| {
+            force_initial || self.plate_tex.is_none() || dirty_intersects(dirty, rect)
+        });
+        let strip_dirty = force_initial
+            || self.strip_cache_tex.is_none()
+            || (self.menu_strip_enabled && dirty_intersects(dirty, strip_local));
+
+        let mut bar_pixels_changed = false;
+        if bar_dirty {
+            let src_box = D3D11_BOX {
+                left: src_x,
+                top: src_y,
+                front: 0,
+                right: src_x + copy_w,
+                bottom: src_y + copy_h,
+                back: 1,
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &self.backdrop_sharp,
+                    0,
+                    0,
+                    0,
+                    0,
+                    latest.texture(),
+                    0,
+                    Some(&src_box),
+                );
+            }
+            self.has_frame = true;
+            bar_pixels_changed = if force_initial {
+                self.change_probe.reset();
+                true
+            } else if dirty.is_some() {
+                true
+            } else {
+                self.change_probe.observe(
+                    &self.device,
+                    &self.context,
+                    &self.backdrop_sharp,
+                    copy_w,
+                    copy_h,
+                    self.tex_format,
+                )
+            };
         }
-        self.has_frame = true;
-        self.copy_plate(latest.texture(), desc.Width, desc.Height);
-        if let Some(stamp) = latest.system_relative_ticks() {
-            super::latency::observe_frame(stamp);
+        if strip_dirty {
+            self.cache_monitor_frame(latest.texture(), desc.Width, desc.Height);
         }
-        // Hold this newest frame for zero-copy static menu crops; dropping the previous
-        // `LatestFrame` immediately returns the other pool buffer to DWM.
-        self.last_wgc_frame = Some(latest);
-        Ok(true)
+        if plate_dirty {
+            self.copy_plate(latest.texture(), desc.Width, desc.Height);
+        }
+        if bar_dirty || plate_dirty {
+            if let Some(stamp) = latest.system_relative_ticks() {
+                super::latency::observe_frame(stamp);
+            }
+        }
+        // Release the WGC frame immediately after GPU copy queueing (before blur & Present)
+        // so both pool buffers stay free for DWM and never stall another app's GPU startup.
+        drop(latest);
+        Ok(WgcFrameOutcome {
+            updated: bar_dirty || plate_dirty,
+            bar_pixels_changed,
+        })
     }
 
     fn fallback_to_dda(&mut self, reason: &str) -> CaptureUpdate {
         log::warn!("capture backend=dda fallback={reason}");
         self.use_wgc = false;
-        self.last_wgc_frame = None;
         self.wgc = None;
+        super::control::set_wgc_active(false);
         crate::win32::set_bar_capture_exclusion(true);
         self.duplication = try_duplicate(&self.output1, &self.device);
         self.last_reinit_attempt = Some(Instant::now());
@@ -500,6 +601,7 @@ impl DesktopCapture {
             has_frame: self.has_frame,
             updated: false,
             available: self.duplication.is_some(),
+            bar_pixels_changed: false,
         }
     }
 
@@ -527,6 +629,7 @@ impl DesktopCapture {
                     has_frame: self.has_frame,
                     updated: false,
                     available: false,
+                    bar_pixels_changed: false,
                 };
             }
         }
@@ -536,6 +639,7 @@ impl DesktopCapture {
                 has_frame: self.has_frame,
                 updated: false,
                 available: false,
+                bar_pixels_changed: false,
             };
         };
 
@@ -578,6 +682,7 @@ impl DesktopCapture {
                                                 has_frame: self.has_frame,
                                                 updated: false,
                                                 available: true,
+                                                bar_pixels_changed: false,
                                             };
                                         }
                                     }
@@ -651,6 +756,7 @@ impl DesktopCapture {
             has_frame: self.has_frame,
             updated,
             available: self.duplication.is_some(),
+            bar_pixels_changed: updated,
         }
     }
 }
@@ -715,6 +821,18 @@ fn copy_plate_from(
             .context
             .CopySubresourceRegion(dest, 0, 0, dst_y, 0, src, 0, Some(&src_box));
     }
+}
+
+fn dirty_intersects(dirty: Option<&[PhysRect]>, target: PhysRect) -> bool {
+    let Some(rects) = dirty else {
+        return true;
+    };
+    rects.iter().any(|r| {
+        r.left < target.right
+            && r.right > target.left
+            && r.top < target.bottom
+            && r.bottom > target.top
+    })
 }
 
 fn bottom_strip_bounds(tex_h: u32, min_height: u32) -> (u32, u32) {
@@ -863,10 +981,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bottom_strip_bounds_halves_4k_cache_and_clamps_1080p() {
-        assert_eq!(bottom_strip_bounds(2160, DEFAULT_MENU_STRIP_HEIGHT), (1080, 1080));
-        assert_eq!(bottom_strip_bounds(1080, DEFAULT_MENU_STRIP_HEIGHT), (0, 1080));
-        assert_eq!(bottom_strip_bounds(768, DEFAULT_MENU_STRIP_HEIGHT), (0, 768));
+    fn bottom_strip_bounds_caps_4k_cache_and_clamps_small_displays() {
+        assert_eq!(bottom_strip_bounds(2160, DEFAULT_MENU_STRIP_HEIGHT), (1520, 640));
+        assert_eq!(bottom_strip_bounds(1080, DEFAULT_MENU_STRIP_HEIGHT), (440, 640));
+        assert_eq!(bottom_strip_bounds(600, DEFAULT_MENU_STRIP_HEIGHT), (0, 600));
         assert_eq!(bottom_strip_bounds(2160, 1600), (560, 1600));
+    }
+
+    #[test]
+    fn dirty_intersects_skips_upper_desktop_updates_and_accepts_unknown_or_overlapping() {
+        let bar = PhysRect {
+            left: 0,
+            top: 2040,
+            right: 3840,
+            bottom: 2160,
+        };
+        let top_window = [PhysRect {
+            left: 100,
+            top: 50,
+            right: 1920,
+            bottom: 1200,
+        }];
+        let touching_bar = [PhysRect {
+            left: 500,
+            top: 2039,
+            right: 900,
+            bottom: 2100,
+        }];
+        assert!(!dirty_intersects(Some(&top_window), bar));
+        assert!(dirty_intersects(Some(&touching_bar), bar));
+        assert!(dirty_intersects(None, bar));
     }
 }
