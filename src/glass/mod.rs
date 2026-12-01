@@ -1064,7 +1064,11 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 latency::record_present_wait(wait_started.elapsed(), present_ready);
             }
             if present_ready {
-                let refreshed = capture_live && capture.refresh_latest();
+                let (refreshed, refreshed_pixels_changed) = if capture_live {
+                    capture.refresh_latest()
+                } else {
+                    (false, false)
+                };
                 // Re-query `capture.has_frame()` after `refresh_latest()` so if WGC's very
                 // first frame arrived during `wait_for_frame`, it is blurred and presented
                 // immediately instead of being dropped behind a stale `cap.has_frame == false`.
@@ -1085,10 +1089,11 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     true,
                     fx_pass,
                 ) {
+                    capture.note_glass_present();
                     rendered_initial = true;
                     if has_frame {
                         rendered_backdrop = true;
-                        if refreshed && capture.is_wgc() && wgc_lifecycle.is_live() {
+                        if refreshed_pixels_changed && capture.is_wgc() && wgc_lifecycle.is_live() {
                             wgc_lifecycle.observe_bar_change(Instant::now());
                         }
                     }

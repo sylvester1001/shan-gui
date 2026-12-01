@@ -91,11 +91,17 @@ pub struct DesktopCapture {
     strip_cache_format: DXGI_FORMAT,
     strip_min_height: u32,
     menu_strip_enabled: bool,
+    /// Monitor-local clipped bounds of `glass_hwnd` so DWM's own `Present()` echo in
+    /// WGC `DirtyRegions()` can be recognized and suppressed without dropping real updates.
+    glass_local: PhysRect,
+    /// Pending self-echo budget incremented whenever `glass_hwnd` presents a frame.
+    self_present_echo: u8,
     /// Forces the next WGC frame to copy the bar/strip/plate regions unconditionally,
     /// ignoring per-frame `DirtyRegions()`, so resuming after `Asleep`, `Yield`, or a
     /// session unlock can never keep a stale pre-pause backdrop.
     force_next_copy: bool,
     change_probe: BackdropChangeProbe,
+    last_dirty_log: Instant,
 }
 
 impl DesktopCapture {
@@ -120,6 +126,14 @@ impl DesktopCapture {
             right: (glass_phys.right + capture_pad_phys).min(mon_rect.right),
             bottom: (glass_phys.bottom + capture_pad_phys).min(mon_rect.bottom),
         };
+        let mon_w = mon_rect.width().max(0);
+        let mon_h = mon_rect.height().max(0);
+        let glass_local = PhysRect {
+            left: (glass_phys.left - mon_rect.left).clamp(0, mon_w),
+            top: (glass_phys.top - mon_rect.top).clamp(0, mon_h),
+            right: (glass_phys.right - mon_rect.left).clamp(0, mon_w),
+            bottom: (glass_phys.bottom - mon_rect.top).clamp(0, mon_h),
+        };
 
         let output1: IDXGIOutput1 = output.cast().context("Cast IDXGIOutput to IDXGIOutput1")?;
         let tex_format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -131,7 +145,7 @@ impl DesktopCapture {
         )?;
 
         log::info!(
-            "glass capture output=({},{})-({},{}) crop=({},{})-({},{})",
+            "glass capture output=({},{})-({},{}) crop=({},{})-({},{}) glass_local=({},{})-({},{})",
             mon_rect.left,
             mon_rect.top,
             mon_rect.right,
@@ -139,7 +153,11 @@ impl DesktopCapture {
             capture_phys.left,
             capture_phys.top,
             capture_phys.right,
-            capture_phys.bottom
+            capture_phys.bottom,
+            glass_local.left,
+            glass_local.top,
+            glass_local.right,
+            glass_local.bottom
         );
 
         let (use_wgc, wgc, duplication) = if dda_forced() {
@@ -191,8 +209,11 @@ impl DesktopCapture {
             strip_cache_format: tex_format,
             strip_min_height: DEFAULT_MENU_STRIP_HEIGHT,
             menu_strip_enabled: false,
+            glass_local,
+            self_present_echo: 0,
             force_next_copy: true,
             change_probe: BackdropChangeProbe::new(tex_format),
+            last_dirty_log: Instant::now() - Duration::from_secs(1),
         })
     }
 
@@ -321,6 +342,7 @@ impl DesktopCapture {
                 wgc.pause();
             }
             super::control::set_wgc_active(false);
+            self.self_present_echo = 0;
             self.change_probe.reset();
             self.has_frame = false;
             return;
@@ -336,6 +358,15 @@ impl DesktopCapture {
         self.force_next_copy = true;
     }
 
+    /// Records that `glass_hwnd` just called `Present()`, allowing WGC to recognize and
+    /// drop the single DWM `DirtyRegions` echo for `glass_local` instead of feeding an
+    /// infinite 60fps self-render loop on a static desktop.
+    pub fn note_glass_present(&mut self) {
+        if self.use_wgc {
+            self.self_present_echo = self.self_present_echo.saturating_add(1).min(2);
+        }
+    }
+
     /// Pauses the WGC session and frees its 4K DWM frame pool while keeping the last
     /// captured `backdrop_sharp` and `strip_cache_tex` intact so the bar continues
     /// rendering real Liquid Glass refraction with zero capture overhead.
@@ -348,6 +379,7 @@ impl DesktopCapture {
         if let Some(wgc) = self.wgc.as_mut() {
             wgc.pause();
         }
+        self.self_present_echo = 0;
         self.force_next_copy = true;
         self.change_probe.reset();
         flush_and_trim();
@@ -359,6 +391,7 @@ impl DesktopCapture {
         if !self.use_wgc {
             return false;
         }
+        self.self_present_echo = 0;
         self.force_next_copy = true;
         self.change_probe.reset();
         let ok = self.ensure_wgc_running();
@@ -377,6 +410,7 @@ impl DesktopCapture {
         if let Some(wgc) = self.wgc.as_mut() {
             wgc.pause();
         }
+        self.self_present_echo = 0;
         self.force_next_copy = true;
         self.change_probe.reset();
         let ok = self.ensure_wgc_running();
@@ -415,12 +449,14 @@ impl DesktopCapture {
         self.update_dda(timeout_ms)
     }
 
-    /// Pull a newer WGC frame without waiting. Desktop Duplication keeps the frame it already acquired.
-    pub fn refresh_latest(&mut self) -> bool {
+    /// Pull a newer WGC frame without waiting. Returns `(updated, bar_pixels_changed)`.
+    pub fn refresh_latest(&mut self) -> (bool, bool) {
         if !self.use_wgc {
-            return false;
+            return (false, false);
         }
-        self.take_wgc_frame().map(|o| o.updated).unwrap_or(false)
+        self.take_wgc_frame()
+            .map(|o| (o.updated, o.bar_pixels_changed))
+            .unwrap_or((false, false))
     }
 
     fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
@@ -553,13 +589,28 @@ impl DesktopCapture {
 
         let dirty = latest.dirty_regions();
         let force_copy = !self.has_frame || format_changed || self.force_next_copy;
-        let bar_dirty = force_copy || dirty_intersects(dirty, bar_local);
+        let suppress_echo = self.self_present_echo > 0;
+        let (bar_ext_dirty, saw_glass_echo) =
+            dirty_intersects_excluding_echo(dirty, bar_local, self.glass_local, suppress_echo);
+        if saw_glass_echo && self.self_present_echo > 0 {
+            self.self_present_echo -= 1;
+        }
+        let bar_dirty = force_copy || bar_ext_dirty;
         let plate_dirty = plate_local.is_some_and(|rect| {
-            force_copy || self.plate_tex.is_none() || dirty_intersects(dirty, rect)
+            force_copy
+                || self.plate_tex.is_none()
+                || dirty_intersects_excluding_echo(dirty, rect, self.glass_local, suppress_echo).0
         });
         let strip_dirty = force_copy
             || self.strip_cache_tex.is_none()
-            || (self.menu_strip_enabled && dirty_intersects(dirty, strip_local));
+            || (self.menu_strip_enabled
+                && dirty_intersects_excluding_echo(
+                    dirty,
+                    strip_local,
+                    self.glass_local,
+                    suppress_echo,
+                )
+                .0);
 
         let mut bar_pixels_changed = false;
         if bar_dirty {
@@ -588,8 +639,6 @@ impl DesktopCapture {
             bar_pixels_changed = if force_copy {
                 self.change_probe.reset();
                 true
-            } else if dirty.is_some() {
-                true
             } else {
                 self.change_probe.observe(
                     &self.device,
@@ -600,6 +649,31 @@ impl DesktopCapture {
                     self.tex_format,
                 )
             };
+            if log::log_enabled!(log::Level::Debug)
+                && self.last_dirty_log.elapsed() >= Duration::from_millis(500)
+            {
+                self.last_dirty_log = Instant::now();
+                let rects_desc = match dirty {
+                    None => "none(full-frame)".to_string(),
+                    Some(rects) => {
+                        let hits: Vec<String> = rects
+                            .iter()
+                            .filter(|r| {
+                                r.left < bar_local.right
+                                    && r.right > bar_local.left
+                                    && r.top < bar_local.bottom
+                                    && r.bottom > bar_local.top
+                            })
+                            .take(4)
+                            .map(|r| format!("({},{})-({},{})", r.left, r.top, r.right, r.bottom))
+                            .collect();
+                        format!("[{}] (total={})", hits.join(", "), rects.len())
+                    }
+                };
+                log::debug!(
+                    "[wgc-dirty] force={force_copy} bar_changed={bar_pixels_changed} echo_seen={saw_glass_echo} rects={rects_desc}"
+                );
+            }
         }
         if strip_dirty {
             self.cache_monitor_frame(latest.texture(), desc.Width, desc.Height);
@@ -855,16 +929,37 @@ fn copy_plate_from(
     }
 }
 
-fn dirty_intersects(dirty: Option<&[PhysRect]>, target: PhysRect) -> bool {
+/// Returns `(intersects_target, saw_echo_rect)` for a frame's WGC dirty regions.
+/// When `suppress_echo` is true, dirty rects equal to `echo_rect` (the exact clipped
+/// bounds of `glass_hwnd`, which DWM reports even when excluded from WGC capture) are
+/// ignored so our own `Present()` cannot trigger an infinite 60fps feedback loop.
+fn dirty_intersects_excluding_echo(
+    dirty: Option<&[PhysRect]>,
+    target: PhysRect,
+    echo_rect: PhysRect,
+    suppress_echo: bool,
+) -> (bool, bool) {
     let Some(rects) = dirty else {
-        return true;
+        return (true, false);
     };
-    rects.iter().any(|r| {
-        r.left < target.right
+    let mut intersects = false;
+    let mut saw_echo = false;
+    for &r in rects {
+        if r == echo_rect {
+            saw_echo = true;
+            if suppress_echo {
+                continue;
+            }
+        }
+        if r.left < target.right
             && r.right > target.left
             && r.top < target.bottom
             && r.bottom > target.top
-    })
+        {
+            intersects = true;
+        }
+    }
+    (intersects, saw_echo)
 }
 
 fn bottom_strip_bounds(tex_h: u32, min_height: u32) -> (u32, u32) {
@@ -1021,10 +1116,16 @@ mod tests {
     }
 
     #[test]
-    fn dirty_intersects_skips_upper_desktop_updates_and_accepts_unknown_or_overlapping() {
+    fn dirty_intersects_filters_self_echo_without_dropping_external_or_fullscreen_updates() {
         let bar = PhysRect {
             left: 0,
-            top: 2040,
+            top: 1968,
+            right: 3840,
+            bottom: 2160,
+        };
+        let glass_echo = PhysRect {
+            left: 0,
+            top: 2022,
             right: 3840,
             bottom: 2160,
         };
@@ -1040,8 +1141,49 @@ mod tests {
             right: 900,
             bottom: 2100,
         }];
-        assert!(!dirty_intersects(Some(&top_window), bar));
-        assert!(dirty_intersects(Some(&touching_bar), bar));
-        assert!(dirty_intersects(None, bar));
+        let fullscreen_wallpaper = [PhysRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        }];
+
+        assert_eq!(
+            dirty_intersects_excluding_echo(Some(&top_window), bar, glass_echo, true),
+            (false, false)
+        );
+        assert_eq!(
+            dirty_intersects_excluding_echo(Some(&touching_bar), bar, glass_echo, true),
+            (true, false)
+        );
+        assert_eq!(
+            dirty_intersects_excluding_echo(None, bar, glass_echo, true),
+            (true, false)
+        );
+        // Pure self-echo from `glass_hwnd.Present()` is suppressed while echo budget > 0.
+        assert_eq!(
+            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, glass_echo, true),
+            (false, true)
+        );
+        // Once echo budget is exhausted, even an identical rect passes through.
+        assert_eq!(
+            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, glass_echo, false),
+            (true, true)
+        );
+        // Mixed frame (self-echo + external window) still renders.
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[glass_echo, touching_bar[0]]),
+                bar,
+                glass_echo,
+                true
+            ),
+            (true, true)
+        );
+        // Fullscreen live wallpaper never matches `glass_echo` and always renders.
+        assert_eq!(
+            dirty_intersects_excluding_echo(Some(&fullscreen_wallpaper), bar, glass_echo, true),
+            (true, false)
+        );
     }
 }
