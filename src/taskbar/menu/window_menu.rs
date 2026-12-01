@@ -1,4 +1,4 @@
-//! Per-window context menu and grouped-window picker.
+//! Per-window context menu with native Windows Jump List sections.
 
 use std::path::PathBuf;
 
@@ -8,13 +8,15 @@ use windows::Win32::{
 };
 
 use super::bar_menu::mark_bar_config_dirty;
-use super::glass_menu::{self, GlassRow};
+use super::glass_menu::{self, GlassRow, MenuIcon};
 use super::place::MenuAnchor;
 use super::popup::truncate_menu_label;
 use crate::config::{BarConfig, PinnedAppConfig};
+use crate::taskbar::jumplist::{self, JumpLaunchTarget};
 use crate::taskbar::pins::{
     TrackMenuAction, apply_pin, apply_unpin, can_launch, track_menu_actions,
 };
+use crate::taskbar::preview::PreviewIcon;
 use crate::taskbar::tasks::{
     WindowAction, activate_window_foreground, clear_last_external_fg, perform_action,
     set_last_external_fg,
@@ -28,91 +30,219 @@ pub struct AppContextMenu {
     pub pinned_id: Option<String>,
     pub launch: Option<PinnedAppConfig>,
     pub windows: Vec<(isize, String, bool)>,
+    pub app_name: String,
+    pub app_icon: Option<PreviewIcon>,
+    pub aumid: Option<String>,
+    pub exe_path: Option<String>,
+    pub include_jump_list: bool,
 }
 
-/// Right-click menu for one unified-track slot.
-///
-/// Window rows call `perform_action`. Pin and unpin write `pinned_apps` and
-/// mark the bar config dirty so the island hot-reloads.
-pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
-    let can_launch_app = request.launch.as_ref().is_some_and(can_launch);
-    let pinned = request.pinned_id.is_some();
-    let plan = track_menu_actions(pinned, can_launch_app, request.windows.len());
-    let commands: Vec<TrackMenuAction> = plan
-        .iter()
-        .copied()
-        .filter(|action| *action != TrackMenuAction::Separator)
-        .collect();
-    if commands.is_empty() {
-        return;
-    }
+enum MenuCommand {
+    Track(TrackMenuAction),
+    Jump(JumpLaunchTarget),
+}
 
+/// Right-click menu for one unified-track slot (with native Windows Jump List sections).
+///
+/// Jump List loading and icon resolution run lazily on `glass-menu-host` so the GPUI UI
+/// thread never blocks on COM/filesystem reads.
+pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
+    glass_menu::open_glass_menu_lazy(anchor, look, move || build_app_menu(request))
+}
+
+fn build_app_menu(request: AppContextMenu) -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) {
     let AppContextMenu {
         config_path,
         config,
         pinned_id,
         launch,
         windows,
+        app_name,
+        app_icon,
+        aumid,
+        exe_path,
+        include_jump_list,
     } = request;
-    let commands_for_run = commands;
-    let windows_for_run = windows.clone();
-    let mut rows = Vec::new();
-    let mut command_index = 0usize;
-    for action in plan {
-        if action == TrackMenuAction::Separator {
-            rows.push(GlassRow::separator());
-            continue;
+
+    let can_launch_app = launch.as_ref().is_some_and(can_launch);
+    let pinned = pinned_id.is_some();
+
+    let sections = if include_jump_list {
+        jumplist::load_jump_list(aumid.as_deref(), exe_path.as_deref())
+    } else {
+        Vec::new()
+    };
+
+    let mut rows: Vec<GlassRow> = Vec::new();
+    let mut commands: Vec<MenuCommand> = Vec::new();
+
+    if !sections.is_empty() {
+        for section in sections {
+            if section.items.is_empty() {
+                continue;
+            }
+            rows.push(GlassRow::header(section.title));
+            for item in section.items {
+                let id = commands.len();
+                commands.push(MenuCommand::Jump(item.target));
+                rows.push(GlassRow::item_with_icon(
+                    id,
+                    item.title,
+                    true,
+                    false,
+                    item.icon.map(MenuIcon::Bitmap),
+                ));
+            }
         }
-        if let Some(row) = planned_row(command_index, action, &windows) {
-            rows.push(row);
-            command_index += 1;
+        rows.push(GlassRow::separator());
+
+        // Native Windows 11 Jump List footer: [App Icon] <App Name>, [Pin/Unpin], [Close].
+        if can_launch_app {
+            let label = if app_name.trim().is_empty() {
+                "打开新窗口".to_string()
+            } else {
+                app_name.clone()
+            };
+            let id = commands.len();
+            commands.push(MenuCommand::Track(TrackMenuAction::OpenNew));
+            rows.push(GlassRow::item_with_icon(
+                id,
+                label,
+                true,
+                false,
+                app_icon.clone().map(MenuIcon::Bitmap),
+            ));
+        }
+        if pinned {
+            let id = commands.len();
+            commands.push(MenuCommand::Track(TrackMenuAction::Unpin));
+            rows.push(GlassRow::item_with_icon(
+                id,
+                "从任务栏取消固定",
+                true,
+                false,
+                Some(MenuIcon::Unpin),
+            ));
+        } else if can_launch_app {
+            let id = commands.len();
+            commands.push(MenuCommand::Track(TrackMenuAction::Pin));
+            rows.push(GlassRow::item_with_icon(
+                id,
+                "固定到任务栏",
+                true,
+                false,
+                Some(MenuIcon::Pin),
+            ));
+        }
+        if windows.len() == 1 {
+            let id = commands.len();
+            commands.push(MenuCommand::Track(TrackMenuAction::Close));
+            rows.push(GlassRow::item_with_icon(
+                id,
+                "关闭窗口",
+                true,
+                false,
+                Some(MenuIcon::Close),
+            ));
+        } else if windows.len() > 1 {
+            let id = commands.len();
+            commands.push(MenuCommand::Track(TrackMenuAction::CloseAll));
+            rows.push(GlassRow::item_with_icon(
+                id,
+                "全部关闭",
+                true,
+                false,
+                Some(MenuIcon::Close),
+            ));
+        }
+    } else {
+        let plan = track_menu_actions(pinned, can_launch_app, windows.len());
+        for action in plan {
+            if action == TrackMenuAction::Separator {
+                rows.push(GlassRow::separator());
+                continue;
+            }
+            let id = commands.len();
+            if let Some(row) = planned_row(id, action, &windows, &app_name, app_icon.as_ref()) {
+                commands.push(MenuCommand::Track(action));
+                rows.push(row);
+            }
         }
     }
 
-    glass_menu::open_glass_menu(rows, anchor, look, move |id| {
-        let Some(action) = commands_for_run.get(id).copied() else {
+    let callback: Box<dyn FnOnce(usize) + Send> = Box::new(move |id| {
+        let Some(cmd) = commands.get(id) else {
             return;
         };
-        run_menu_action(
-            action,
-            &windows_for_run,
-            &config_path,
-            config,
-            pinned_id,
-            launch,
-        );
+        match cmd {
+            MenuCommand::Jump(target) => jumplist::launch_jump_target(target),
+            MenuCommand::Track(action) => run_menu_action(
+                *action,
+                &windows,
+                &config_path,
+                config,
+                pinned_id,
+                launch,
+            ),
+        }
     });
+    (rows, callback)
 }
 
 fn planned_row(
     id: usize,
     action: TrackMenuAction,
     windows: &[(isize, String, bool)],
+    app_name: &str,
+    app_icon: Option<&PreviewIcon>,
 ) -> Option<GlassRow> {
     let row = match action {
         TrackMenuAction::RestoreOrMaximize => {
-            let label = match windows.first().and_then(|window| window_chrome(window.0)) {
-                Some((iconic, zoomed)) if iconic || zoomed => "还原",
-                _ => "最大化",
+            let (label, icon) = match windows.first().and_then(|window| window_chrome(window.0)) {
+                Some((iconic, zoomed)) if iconic || zoomed => ("还原", MenuIcon::Restore),
+                _ => ("最大化", MenuIcon::Maximize),
             };
-            GlassRow::item(id, label, true, false)
+            GlassRow::item_with_icon(id, label, true, false, Some(icon))
         }
         TrackMenuAction::Minimize => {
             let iconic = windows
                 .first()
                 .and_then(|window| window_chrome(window.0))
                 .is_some_and(|(iconic, _)| iconic);
-            GlassRow::item(id, "最小化", !iconic, false)
+            GlassRow::item_with_icon(id, "最小化", !iconic, false, Some(MenuIcon::Minimize))
         }
-        TrackMenuAction::Close => GlassRow::item(id, "关闭窗口", true, false),
-        TrackMenuAction::OpenNew => GlassRow::item(id, "打开新窗口", true, false),
-        TrackMenuAction::Pin => GlassRow::item(id, "固定到任务栏", true, false),
-        TrackMenuAction::Unpin => GlassRow::item(id, "从任务栏取消固定", true, false),
-        TrackMenuAction::MinimizeAll => GlassRow::item(id, "全部最小化", true, false),
-        TrackMenuAction::CloseAll => GlassRow::item(id, "全部关闭", true, false),
+        TrackMenuAction::Close => {
+            GlassRow::item_with_icon(id, "关闭窗口", true, false, Some(MenuIcon::Close))
+        }
+        TrackMenuAction::OpenNew => {
+            let label = if app_name.trim().is_empty() {
+                "打开新窗口".to_string()
+            } else {
+                app_name.to_string()
+            };
+            GlassRow::item_with_icon(id, label, true, false, app_icon.cloned().map(MenuIcon::Bitmap))
+        }
+        TrackMenuAction::Pin => {
+            GlassRow::item_with_icon(id, "固定到任务栏", true, false, Some(MenuIcon::Pin))
+        }
+        TrackMenuAction::Unpin => {
+            GlassRow::item_with_icon(id, "从任务栏取消固定", true, false, Some(MenuIcon::Unpin))
+        }
+        TrackMenuAction::MinimizeAll => {
+            GlassRow::item_with_icon(id, "全部最小化", true, false, Some(MenuIcon::Minimize))
+        }
+        TrackMenuAction::CloseAll => {
+            GlassRow::item_with_icon(id, "全部关闭", true, false, Some(MenuIcon::Close))
+        }
         TrackMenuAction::ActivateWindow(index) => {
             let (_, title, is_active) = windows.get(index)?;
-            GlassRow::item(id, truncate_menu_label(title, 52), true, *is_active)
+            GlassRow::item_with_icon(
+                id,
+                truncate_menu_label(title, 52),
+                true,
+                *is_active,
+                app_icon.cloned().map(MenuIcon::Bitmap),
+            )
         }
         TrackMenuAction::Separator => GlassRow::separator(),
     };

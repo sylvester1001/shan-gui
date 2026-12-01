@@ -352,6 +352,33 @@ impl IslandUiView {
             Some(_) => None,
             None => launch_config_from_windows(windows),
         };
+        let aumid = windows
+            .first()
+            .and_then(|w| w.aumid.clone())
+            .or_else(|| pinned.as_ref().and_then(|p| p.aumid.clone()))
+            .or_else(|| launch.as_ref().and_then(|l| l.aumid.clone()));
+        let exe_path = windows
+            .first()
+            .and_then(|w| w.exe_path.clone())
+            .or_else(|| pinned.as_ref().and_then(|p| p.exe_path.clone()))
+            .or_else(|| launch.as_ref().and_then(|l| l.exe_path.clone()));
+        let app_name = pinned
+            .as_ref()
+            .map(|p| p.name.clone())
+            .or_else(|| launch.as_ref().map(|l| l.name.clone()))
+            .unwrap_or_else(|| "打开新窗口".to_string());
+        let app_icon = windows
+            .first()
+            .and_then(|w| w.icon.as_ref())
+            .and_then(crate::taskbar::preview::icon_from_render_image)
+            .or_else(|| {
+                pinned
+                    .as_ref()
+                    .and_then(|p| self.pin_item(&p.id))
+                    .and_then(|item| item.icon)
+                    .as_ref()
+                    .and_then(crate::taskbar::preview::icon_from_render_image)
+            });
         request_app_context_menu(
             AppContextMenu {
                 config_path: self.config_watcher.config_path(),
@@ -362,6 +389,11 @@ impl IslandUiView {
                     .iter()
                     .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
                     .collect(),
+                app_name,
+                app_icon,
+                aumid,
+                exe_path,
+                include_jump_list: true,
             },
             anchor,
             self.menu_look(),

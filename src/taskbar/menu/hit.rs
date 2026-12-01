@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowKind {
     Item,
+    Header,
     Separator,
 }
 
@@ -17,16 +18,16 @@ pub(super) struct HitRow {
     pub enabled: bool,
 }
 
-/// The row whose half-open range contains `y`, including separators.
+/// The row whose half-open range contains `y`, including separators and headers.
 pub(super) fn row_at_y(rows: &[HitRow], y: i32) -> Option<usize> {
     rows.iter().position(|row| y >= row.top && y < row.bottom)
 }
 
-/// Enabled item under `y`. Separators, disabled items, and the padding return none.
+/// Enabled item under `y`. Separators, section headers, disabled items, and padding return none.
 pub(super) fn hover_row(rows: &[HitRow], y: i32) -> Option<usize> {
     let index = row_at_y(rows, y)?;
     let row = rows[index];
-    if row.kind == RowKind::Separator || !row.enabled {
+    if row.kind != RowKind::Item || !row.enabled {
         None
     } else {
         Some(index)

@@ -1123,12 +1123,22 @@ fn on_hit_right_click(state: &mut HostState, lx: i32, ly: i32) -> Option<Deferre
     let active = state.active.as_ref()?;
     let win = active.target.windows.get(idx)?.clone();
     let pinned = active.target.pinned.clone();
+    let app_name = pinned
+        .as_ref()
+        .map(|p| p.name.clone())
+        .or_else(|| active.target.launch.as_ref().map(|l| l.name.clone()))
+        .unwrap_or_else(|| "打开新窗口".to_string());
     let menu = AppContextMenu {
         config_path: active.target.config_path.clone(),
         config: active.target.config.clone(),
         pinned_id: pinned.map(|p| p.id),
         launch: active.target.launch.clone(),
         windows: vec![(win.hwnd_raw, win.title, win.is_active)],
+        app_name,
+        app_icon: win.icon,
+        aumid: None,
+        exe_path: None,
+        include_jump_list: false,
     };
     let anchor = active.target.anchor;
     let look = active.target.look.clone();

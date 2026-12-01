@@ -48,6 +48,7 @@ use super::popup::{claim_menu_token, is_current_token, release_menu_token};
 use super::text::{self, LabelPaint};
 use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
+use crate::taskbar::preview::PreviewIcon;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_OPEN_MENU: u32 = WM_APP + 0x21;
@@ -60,12 +61,33 @@ const TIMER_TICK: usize = 1;
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
 
+type LazyMenuBuilder =
+    Box<dyn FnOnce() -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) + Send + 'static>;
+
+enum OpenPayload {
+    Ready {
+        rows: Vec<GlassRow>,
+        on_select: Box<dyn FnOnce(usize) + Send + 'static>,
+    },
+    Lazy(LazyMenuBuilder),
+}
+
 struct OpenRequest {
     token: u64,
-    rows: Vec<GlassRow>,
     anchor: MenuAnchor,
     look: MenuLook,
-    on_select: Box<dyn FnOnce(usize) + Send + 'static>,
+    payload: OpenPayload,
+}
+
+#[derive(Clone)]
+pub(super) enum MenuIcon {
+    Bitmap(PreviewIcon),
+    Pin,
+    Unpin,
+    Close,
+    Restore,
+    Maximize,
+    Minimize,
 }
 
 #[derive(Clone)]
@@ -75,6 +97,8 @@ pub(super) struct GlassRow {
     pub enabled: bool,
     pub checked: bool,
     pub separator: bool,
+    pub header: bool,
+    pub icon: Option<MenuIcon>,
 }
 
 impl GlassRow {
@@ -85,6 +109,38 @@ impl GlassRow {
             enabled,
             checked,
             separator: false,
+            header: false,
+            icon: None,
+        }
+    }
+
+    pub(super) fn item_with_icon(
+        id: usize,
+        label: impl Into<String>,
+        enabled: bool,
+        checked: bool,
+        icon: Option<MenuIcon>,
+    ) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            enabled,
+            checked,
+            separator: false,
+            header: false,
+            icon,
+        }
+    }
+
+    pub(super) fn header(label: impl Into<String>) -> Self {
+        Self {
+            id: 0,
+            label: label.into(),
+            enabled: false,
+            checked: false,
+            separator: false,
+            header: true,
+            icon: None,
         }
     }
 
@@ -95,6 +151,8 @@ impl GlassRow {
             enabled: false,
             checked: false,
             separator: true,
+            header: false,
+            icon: None,
         }
     }
 }
@@ -103,8 +161,11 @@ struct MenuState {
     rows: Vec<GlassRow>,
     tops: Vec<i32>,
     row_h: i32,
+    header_h: i32,
     sep_h: i32,
     pad_x: i32,
+    icon_sz: i32,
+    icon_gutter: i32,
     width: i32,
     height: i32,
     origin_x: i32,
@@ -245,15 +306,34 @@ pub(super) fn open_glass_menu<F>(
 ) where
     F: FnOnce(usize) + Send + 'static,
 {
-    if !rows.iter().any(|row| !row.separator) {
+    if !rows.iter().any(|row| !row.separator && !row.header) {
         diag::trace("glass_menu", || "skip open: no enabled/item rows");
         return;
     }
+    enqueue_open_request(
+        anchor,
+        look,
+        OpenPayload::Ready {
+            rows,
+            on_select: Box::new(on_select),
+        },
+    );
+}
+
+/// Opens a glass menu whose rows (such as Windows Jump List entries) are resolved
+/// asynchronously on `glass-menu-host` so the GPUI UI thread never blocks on COM/file I/O.
+pub(super) fn open_glass_menu_lazy<F>(anchor: MenuAnchor, look: MenuLook, build: F)
+where
+    F: FnOnce() -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) + Send + 'static,
+{
+    enqueue_open_request(anchor, look, OpenPayload::Lazy(Box::new(build)));
+}
+
+fn enqueue_open_request(anchor: MenuAnchor, look: MenuLook, payload: OpenPayload) {
     let token = claim_menu_token();
     diag::trace("glass_menu", || {
         format!(
-            "request token={token} rows={} bar_top={} fs_hidden={}",
-            rows.len(),
+            "request token={token} bar_top={} fs_hidden={}",
             anchor.bar_top,
             crate::taskbar::fullscreen::is_fullscreen_hidden()
         )
@@ -266,10 +346,9 @@ pub(super) fn open_glass_menu<F>(
     if let Ok(mut pending) = PENDING_OPEN.lock() {
         *pending = Some(OpenRequest {
             token,
-            rows,
             anchor,
             look,
-            on_select: Box::new(on_select),
+            payload,
         });
     } else {
         release_menu_token(token);
@@ -294,10 +373,9 @@ fn handle_open_request(req: OpenRequest) {
 fn show_menu(req: OpenRequest) -> Result<()> {
     let OpenRequest {
         token,
-        rows,
         anchor,
         look,
-        on_select,
+        payload,
     } = req;
     if !is_current_token(token) {
         release_menu_token(token);
@@ -305,7 +383,21 @@ fn show_menu(req: OpenRequest) -> Result<()> {
     }
     crate::taskbar::hover_tip::hide_now();
     crate::taskbar::preview::hide_now();
+
+    let (rows, on_select) = match payload {
+        OpenPayload::Ready { rows, on_select } => (rows, on_select),
+        OpenPayload::Lazy(build) => build(),
+    };
+    if !rows.iter().any(|row| !row.separator && !row.header) || !is_current_token(token) {
+        release_menu_token(token);
+        return Ok(());
+    }
+
     let scale = anchor.scale.max(1.0);
+    let work = work_area(&anchor);
+    let max_menu_h = (anchor.bar_top - gap_px(scale) - work.top - (16.0 * scale).round() as i32)
+        .max((160.0 * scale).round() as i32);
+    let rows = trim_rows_to_height(rows, max_menu_h, scale, look.spacing);
     let measured = match measure(&rows, &look.fonts, scale, look.spacing) {
         Ok(m) => m,
         Err(err) => {
@@ -313,7 +405,6 @@ fn show_menu(req: OpenRequest) -> Result<()> {
             return Err(err);
         }
     };
-    let work = work_area(&anchor);
     let content = place_menu(
         anchor.button,
         measured.width,
@@ -351,8 +442,11 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         rows,
         tops: measured.tops,
         row_h: measured.row_h,
+        header_h: measured.header_h,
         sep_h: measured.sep_h,
         pad_x: measured.pad_x,
+        icon_sz: measured.icon_sz,
+        icon_gutter: measured.icon_gutter,
         width: content.width().max(1),
         height: content.height().max(1),
         origin_x: content.left,
@@ -505,8 +599,69 @@ struct Measured {
     height: i32,
     tops: Vec<i32>,
     row_h: i32,
+    header_h: i32,
     sep_h: i32,
     pad_x: i32,
+    icon_sz: i32,
+    icon_gutter: i32,
+}
+
+fn row_height_for(row: &GlassRow, row_h: i32, header_h: i32, sep_h: i32) -> i32 {
+    if row.separator {
+        sep_h
+    } else if row.header {
+        header_h
+    } else {
+        row_h
+    }
+}
+
+/// Keeps the bottom standard actions (after the final separator) intact while
+/// trimming overflow Jump List rows if a tall menu would exceed screen height.
+fn trim_rows_to_height(
+    rows: Vec<GlassRow>,
+    max_height: i32,
+    scale: f32,
+    spacing: MenuSpacing,
+) -> Vec<GlassRow> {
+    let pad_y = (spacing.pad_y * scale).round().max(1.0) as i32;
+    let row_h = (spacing.row * scale).round().max(1.0) as i32;
+    let header_h = (26.0 * scale).round().max(1.0) as i32;
+    let sep_h = (spacing.separator * scale).round().max(1.0) as i32;
+
+    let total_h = |list: &[GlassRow]| -> i32 {
+        pad_y * 2
+            + list
+                .iter()
+                .map(|r| row_height_for(r, row_h, header_h, sep_h))
+                .sum::<i32>()
+    };
+    if total_h(&rows) <= max_height {
+        return rows;
+    }
+
+    let Some(last_sep) = rows.iter().rposition(|r| r.separator) else {
+        return rows;
+    };
+    let mut top_part = rows[..last_sep].to_vec();
+    let tail_part = &rows[last_sep..];
+
+    while !top_part.is_empty() && (total_h(&top_part) + total_h(tail_part) - pad_y * 2) > max_height
+    {
+        top_part.pop();
+        // Drop any trailing orphan section header left behind after trimming its items.
+        while top_part.last().is_some_and(|r| r.header || r.separator) {
+            top_part.pop();
+        }
+    }
+
+    if top_part.is_empty() {
+        // Drop the leading separator when no Jump List items fit.
+        tail_part[1..].to_vec()
+    } else {
+        top_part.extend_from_slice(tail_part);
+        top_part
+    }
 }
 
 fn measure(
@@ -515,26 +670,40 @@ fn measure(
     scale: f32,
     spacing: MenuSpacing,
 ) -> Result<Measured> {
+    let has_icons = rows.iter().any(|row| row.icon.is_some());
+    let icon_sz = (16.0 * scale).round().max(1.0) as i32;
+    let icon_gutter = if has_icons {
+        icon_sz + (10.0 * scale).round().max(1.0) as i32
+    } else {
+        0
+    };
+
     let mut max_text = 0i32;
     for row in rows {
         if row.separator {
             continue;
         }
         let (width, _) = text::text_size(&display_label(row), fonts, scale)?;
-        max_text = max_text.max(width);
+        let row_need = if row.header {
+            width
+        } else {
+            width + icon_gutter
+        };
+        max_text = max_text.max(row_need);
     }
     let pad_x = (spacing.pad_x * scale).round().max(1.0) as i32;
     let pad_y = (spacing.pad_y * scale).round().max(1.0) as i32;
     let row_h = (spacing.row * scale).round().max(1.0) as i32;
+    let header_h = (26.0 * scale).round().max(1.0) as i32;
     let sep_h = (spacing.separator * scale).round().max(1.0) as i32;
-    let min_w = (220.0 * scale).round() as i32;
-    let max_w = (420.0 * scale).round() as i32;
+    let min_w = (if has_icons { 248.0 } else { 220.0 } * scale).round() as i32;
+    let max_w = (if has_icons { 336.0 } else { 420.0 } * scale).round() as i32;
     let width = (max_text + pad_x * 2).clamp(min_w, max_w.max(min_w));
     let mut height = pad_y;
     let mut tops = Vec::with_capacity(rows.len());
     for row in rows {
         tops.push(height);
-        height += if row.separator { sep_h } else { row_h };
+        height += row_height_for(row, row_h, header_h, sep_h);
     }
     height += pad_y;
     Ok(Measured {
@@ -542,8 +711,11 @@ fn measure(
         height: height.max(1),
         tops,
         row_h,
+        header_h,
         sep_h,
         pad_x,
+        icon_sz,
+        icon_gutter,
     })
 }
 
@@ -595,7 +767,7 @@ fn close_active_menu(reason: &str) {
 fn take_activation(state: &mut MenuState) -> Option<(usize, Box<dyn FnOnce(usize) + Send>)> {
     let index = state.hot?;
     let row = &state.rows[index];
-    if row.separator || !row.enabled {
+    if row.separator || row.header || !row.enabled {
         return None;
     }
     let id = row.id;
@@ -621,7 +793,7 @@ fn move_hot(state: &mut MenuState, dir: i32) {
     for _ in 0..count {
         index = (index + dir).rem_euclid(count);
         let row = &state.rows[index as usize];
-        if !row.separator && row.enabled {
+        if !row.separator && !row.header && row.enabled {
             state.hot = Some(index as usize);
             state.dirty = true;
             return;
@@ -636,16 +808,14 @@ fn hit_rows(state: &MenuState) -> Vec<HitRow> {
         .enumerate()
         .map(|(index, row)| {
             let top = state.tops.get(index).copied().unwrap_or(0);
-            let height = if row.separator {
-                state.sep_h
-            } else {
-                state.row_h
-            };
+            let height = row_height_for(row, state.row_h, state.header_h, state.sep_h);
             HitRow {
                 top,
                 bottom: top + height,
                 kind: if row.separator {
                     RowKind::Separator
+                } else if row.header {
+                    RowKind::Header
                 } else {
                     RowKind::Item
                 },
@@ -812,10 +982,38 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             sep,
         );
     }
+
+    // Draw bitmap icons directly onto `pixels` (full-color Jump List & app icons).
+    let icon_sz = state.icon_sz.max(1);
+    for (index, row) in state.rows.iter().enumerate() {
+        if row.separator || row.header {
+            continue;
+        }
+        let Some(top) = state.tops.get(index).copied() else {
+            continue;
+        };
+        if let Some(MenuIcon::Bitmap(bmp)) = row.icon.as_ref() {
+            let icon_y = top + (state.row_h - icon_sz) / 2;
+            let opacity = if row.enabled { 1.0 } else { 0.55 };
+            blit_icon_bilinear(
+                &mut pixels,
+                width,
+                height,
+                bmp,
+                state.pad_x,
+                icon_y,
+                icon_sz,
+                icon_sz,
+                opacity,
+            );
+        }
+    }
+
     let line_h = text::text_size("Mg", &state.fonts, state.scale)
         .map(|(_, height)| height)
         .unwrap_or(state.row_h);
     let mut labels = Vec::new();
+    let mut vector_icons: Vec<(i32, i32, MenuIcon, u32)> = Vec::new();
     for (index, row) in state.rows.iter().enumerate() {
         if row.separator {
             continue;
@@ -823,22 +1021,57 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
         let Some(top) = state.tops.get(index).copied() else {
             continue;
         };
+        if row.header {
+            let max_w = (width - state.pad_x * 2).max(1);
+            let text = fit_menu_label(&row.label, max_w, &state.fonts, state.scale);
+            let y = top + (state.header_h - line_h).max(0) / 2;
+            labels.push(LabelPaint {
+                text,
+                x: state.pad_x as f32,
+                y: y as f32,
+                color: state.material.text_secondary,
+            });
+            continue;
+        }
+
         let color = if row.enabled {
             state.material.text
         } else {
             state.material.text_disabled
         };
-        let text = display_label(row);
+        if let Some(icon) = row.icon.as_ref() {
+            if !matches!(icon, MenuIcon::Bitmap(_)) {
+                let icon_y = top + (state.row_h - icon_sz) / 2;
+                vector_icons.push((state.pad_x, icon_y, icon.clone(), color));
+            }
+        }
+        let text_x = state.pad_x + state.icon_gutter;
+        let max_w = (width - state.pad_x - text_x).max(1);
+        let text = fit_menu_label(&display_label(row), max_w, &state.fonts, state.scale);
         let y = top + (state.row_h - line_h).max(0) / 2;
         labels.push(LabelPaint {
             text,
-            x: state.pad_x as f32,
+            x: text_x as f32,
             y: y as f32,
             color,
         });
     }
+
     if state.material.text_shadow {
         let mut text_layer = vec![0u32; (width * height) as usize];
+        for (ix, iy, icon, color) in &vector_icons {
+            draw_vector_menu_icon(
+                &mut text_layer,
+                width,
+                height,
+                *ix,
+                *iy,
+                icon_sz,
+                icon,
+                *color,
+                state.scale,
+            );
+        }
         if let Err(err) = text::paint_labels(
             &mut text_layer,
             width,
@@ -857,17 +1090,242 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
                 state.scale,
             );
         }
-    } else if let Err(err) = text::paint_labels(
-        &mut pixels,
-        width,
-        height,
-        &labels,
-        &state.fonts,
-        state.scale,
-    ) {
-        log::warn!("menu text failed: {err:#}");
+    } else {
+        for (ix, iy, icon, color) in &vector_icons {
+            draw_vector_menu_icon(
+                &mut pixels,
+                width,
+                height,
+                *ix,
+                *iy,
+                icon_sz,
+                icon,
+                *color,
+                state.scale,
+            );
+        }
+        if let Err(err) = text::paint_labels(
+            &mut pixels,
+            width,
+            height,
+            &labels,
+            &state.fonts,
+            state.scale,
+        ) {
+            log::warn!("menu text failed: {err:#}");
+        }
     }
     pixels
+}
+
+fn fit_menu_label(label: &str, max_px: i32, fonts: &MenuFonts, scale: f32) -> String {
+    if let Ok((w, _)) = text::text_size(label, fonts, scale) {
+        if w <= max_px {
+            return label.to_string();
+        }
+    }
+    let chars: Vec<char> = label.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        let fits = text::text_size(&candidate, fonts, scale)
+            .map(|(w, _)| w <= max_px)
+            .unwrap_or(false);
+        if fits {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        chars[..lo].iter().collect::<String>() + "…"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_icon_bilinear(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    icon: &PreviewIcon,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    opacity: f32,
+) {
+    let sw = icon.width as i32;
+    let sh = icon.height as i32;
+    if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return;
+    }
+    if icon.bgra.len() < (sw as usize) * (sh as usize) * 4 {
+        return;
+    }
+    let l = dst_x.max(0);
+    let t = dst_y.max(0);
+    let r = (dst_x + dst_w).min(width);
+    let b = (dst_y + dst_h).min(height);
+
+    let sample = |ix: i32, iy: i32| -> [f32; 4] {
+        let cx = ix.clamp(0, sw - 1) as usize;
+        let cy = iy.clamp(0, sh - 1) as usize;
+        let off = (cy * sw as usize + cx) * 4;
+        let sb = icon.bgra[off] as f32;
+        let sg = icon.bgra[off + 1] as f32;
+        let sr = icon.bgra[off + 2] as f32;
+        let sa = icon.bgra[off + 3] as f32 / 255.0;
+        [sr * sa, sg * sa, sb * sa, sa]
+    };
+
+    for y in t..b {
+        let v = ((y - dst_y) as f32 + 0.5) * (sh as f32 / dst_h as f32) - 0.5;
+        let y0 = v.floor() as i32;
+        let fy = v - y0 as f32;
+        for x in l..r {
+            let u = ((x - dst_x) as f32 + 0.5) * (sw as f32 / dst_w as f32) - 0.5;
+            let x0 = u.floor() as i32;
+            let fx = u - x0 as f32;
+
+            let p00 = sample(x0, y0);
+            let p10 = sample(x0 + 1, y0);
+            let p01 = sample(x0, y0 + 1);
+            let p11 = sample(x0 + 1, y0 + 1);
+
+            let mut out = [0.0f32; 4];
+            for c in 0..4 {
+                let top = p00[c] + (p10[c] - p00[c]) * fx;
+                let bot = p01[c] + (p11[c] - p01[c]) * fx;
+                out[c] = (top + (bot - top) * fy) * opacity;
+            }
+            let a = (out[3] * 255.0).round().clamp(0.0, 255.0) as u32;
+            if a == 0 {
+                continue;
+            }
+            let pr = out[0].round().clamp(0.0, 255.0) as u32;
+            let pg = out[1].round().clamp(0.0, 255.0) as u32;
+            let pb = out[2].round().clamp(0.0, 255.0) as u32;
+            let src = pb | (pg << 8) | (pr << 16) | (a << 24);
+            let idx = (y * width + x) as usize;
+            pixels[idx] = over(src, pixels[idx]);
+        }
+    }
+}
+
+#[inline]
+fn sd_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let pa = [p[0] - a[0], p[1] - a[1]];
+    let ba = [b[0] - a[0], b[1] - a[1]];
+    let denom = ba[0] * ba[0] + ba[1] * ba[1];
+    let h = if denom > 1e-6 {
+        ((pa[0] * ba[0] + pa[1] * ba[1]) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pa[0] - ba[0] * h;
+    let dy = pa[1] - ba[1] * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Renders crisp anti-aliased Fluent-style monochrome action icons (Pin, Unpin, Close, etc.).
+#[allow(clippy::too_many_arguments)]
+fn draw_vector_menu_icon(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    x0: i32,
+    y0: i32,
+    size: i32,
+    icon: &MenuIcon,
+    color_rgba: u32,
+    scale: f32,
+) {
+    let cr = ((color_rgba >> 24) & 0xff) as f32;
+    let cg = ((color_rgba >> 16) & 0xff) as f32;
+    let cb = ((color_rgba >> 8) & 0xff) as f32;
+    let base_a = (color_rgba & 0xff) as f32 / 255.0;
+    let cx = x0 as f32 + size as f32 * 0.5;
+    let cy = y0 as f32 + size as f32 * 0.5;
+    let s = size as f32;
+    let stroke = (0.65 * scale).max(0.65);
+
+    let l = (x0 - 1).max(0);
+    let t = (y0 - 1).max(0);
+    let r = (x0 + size + 1).min(width);
+    let b = (y0 + size + 1).min(height);
+
+    for y in t..b {
+        let py = (y as f32 + 0.5 - cy) / s;
+        for x in l..r {
+            let px = (x as f32 + 0.5 - cx) / s;
+            let p = [px, py];
+            let d_norm = match icon {
+                MenuIcon::Close => {
+                    let a = 0.28;
+                    sd_seg(p, [-a, -a], [a, a]).min(sd_seg(p, [a, -a], [-a, a]))
+                }
+                MenuIcon::Minimize => sd_seg(p, [-0.28, 0.04], [0.28, 0.04]),
+                MenuIcon::Maximize => {
+                    let a = 0.28;
+                    sd_seg(p, [-a, -a], [a, -a])
+                        .min(sd_seg(p, [a, -a], [a, a]))
+                        .min(sd_seg(p, [a, a], [-a, a]))
+                        .min(sd_seg(p, [-a, a], [-a, -a]))
+                }
+                MenuIcon::Restore => {
+                    let b1 = sd_seg(p, [-0.30, -0.14], [0.14, -0.14])
+                        .min(sd_seg(p, [0.14, -0.14], [0.14, 0.30]))
+                        .min(sd_seg(p, [0.14, 0.30], [-0.30, 0.30]))
+                        .min(sd_seg(p, [-0.30, 0.30], [-0.30, -0.14]));
+                    let b2 = sd_seg(p, [-0.12, -0.30], [0.30, -0.30])
+                        .min(sd_seg(p, [0.30, -0.30], [0.30, 0.12]));
+                    b1.min(b2)
+                }
+                MenuIcon::Pin => {
+                    // Angled thumbtack: head + angled body + needle pointing bottom-left.
+                    let head = sd_seg(p, [0.02, -0.34], [0.34, -0.02]);
+                    let neck1 = sd_seg(p, [0.06, -0.26], [-0.14, -0.04]);
+                    let neck2 = sd_seg(p, [0.26, -0.06], [0.04, 0.14]);
+                    let collar = sd_seg(p, [-0.22, -0.10], [0.10, 0.22]);
+                    let needle = sd_seg(p, [-0.06, 0.06], [-0.32, 0.32]);
+                    head.min(neck1).min(neck2).min(collar).min(needle)
+                }
+                MenuIcon::Unpin => {
+                    let head = sd_seg(p, [0.02, -0.34], [0.34, -0.02]);
+                    let neck1 = sd_seg(p, [0.06, -0.26], [-0.14, -0.04]);
+                    let neck2 = sd_seg(p, [0.26, -0.06], [0.04, 0.14]);
+                    let collar = sd_seg(p, [-0.22, -0.10], [0.10, 0.22]);
+                    let needle = sd_seg(p, [-0.06, 0.06], [-0.32, 0.32]);
+                    let slash = sd_seg(p, [-0.34, -0.34], [0.34, 0.34]);
+                    head.min(neck1).min(neck2).min(collar).min(needle).min(slash)
+                }
+                MenuIcon::Bitmap(_) => 10.0,
+            };
+            let d_px = d_norm * s - stroke;
+            let cov = (0.5 - d_px).clamp(0.0, 1.0);
+            if cov <= 0.001 {
+                continue;
+            }
+            let alpha = base_a * cov;
+            let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+            if a == 0 {
+                continue;
+            }
+            let pr = (cr * alpha).round().clamp(0.0, 255.0) as u32;
+            let pg = (cg * alpha).round().clamp(0.0, 255.0) as u32;
+            let pb = (cb * alpha).round().clamp(0.0, 255.0) as u32;
+            let src = pb | (pg << 8) | (pr << 16) | (a << 24);
+            let idx = (y * width + x) as usize;
+            pixels[idx] = over(src, pixels[idx]);
+        }
+    }
 }
 
 fn premultiply(rgba: u32) -> u32 {
