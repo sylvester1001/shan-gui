@@ -5,7 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-const IDLE_SLEEP: Duration = Duration::from_millis(1_500);
+/// Wait 5s of static bar pixels before pausing WGC into `Asleep` so normal desktop
+/// interaction does not thrash 4K WGC session teardown/recreation (`~130ms` DWM alloc).
+const IDLE_SLEEP: Duration = Duration::from_millis(5_000);
 pub(crate) const INITIAL_LAUNCH_YIELD: Duration = Duration::from_millis(2_200);
 const POST_WINDOW_SETTLE: Duration = Duration::from_millis(1_200);
 const CHILD_SPAWN_EXTEND: Duration = Duration::from_millis(1_500);
@@ -270,13 +272,13 @@ mod tests {
 
         lc.observe_bar_change(t0 + Duration::from_millis(500));
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_800), base_inputs()),
+            lc.step(t0 + IDLE_SLEEP + Duration::from_millis(300), base_inputs()),
             LifecycleAction::None
         );
         assert_eq!(lc.mode(), CaptureMode::Live);
 
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(2_000), base_inputs()),
+            lc.step(t0 + IDLE_SLEEP + Duration::from_millis(500), base_inputs()),
             LifecycleAction::PauseToAsleep
         );
         assert_eq!(lc.mode(), CaptureMode::Asleep);
@@ -284,7 +286,7 @@ mod tests {
         let mut wake = base_inputs();
         wake.wake_signal = true;
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(3_000), wake),
+            lc.step(t0 + IDLE_SLEEP + Duration::from_millis(1_500), wake),
             LifecycleAction::ResumeToLive
         );
         assert_eq!(lc.mode(), CaptureMode::Live);
@@ -320,28 +322,22 @@ mod tests {
     fn bar_overlapping_window_recovers_immediately_even_from_asleep_launch() {
         let t0 = Instant::now();
         let mut lc = WgcLifecycle::new(t0);
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_500), base_inputs()),
-            LifecycleAction::PauseToAsleep
-        );
+        let asleep_at = t0 + IDLE_SLEEP;
+        assert_eq!(lc.step(asleep_at, base_inputs()), LifecycleAction::PauseToAsleep);
 
         // Bar-launch from static desktop (Asleep) enters Yield.
+        let launch_at = asleep_at + Duration::from_millis(100);
         let mut bar_launch = base_inputs();
-        bar_launch.external_yield_until =
-            Some(t0 + Duration::from_millis(1_600) + INITIAL_LAUNCH_YIELD);
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_600), bar_launch),
-            LifecycleAction::None
-        );
+        bar_launch.external_yield_until = Some(launch_at + INITIAL_LAUNCH_YIELD);
+        assert_eq!(lc.step(launch_at, bar_launch), LifecycleAction::None);
 
-        // App window opens behind the bar at +1800ms -> resumes WGC immediately (`0ms` extra
-        // settle since `WgcSession::start` itself already takes ~280-320ms).
+        // App window opens behind the bar at +200ms -> resumes WGC immediately.
         let mut overlap = base_inputs();
         overlap.foreground_window_changed = true;
         overlap.bar_overlap = true;
         overlap.wake_signal = true;
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_800), overlap),
+            lc.step(launch_at + Duration::from_millis(200), overlap),
             LifecycleAction::ResumeToLive
         );
         assert_eq!(lc.mode(), CaptureMode::Live);
@@ -351,10 +347,8 @@ mod tests {
     fn external_launch_already_behind_bar_while_asleep_resumes_immediately() {
         let t0 = Instant::now();
         let mut lc = WgcLifecycle::new(t0);
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_500), base_inputs()),
-            LifecycleAction::PauseToAsleep
-        );
+        let asleep_at = t0 + IDLE_SLEEP;
+        assert_eq!(lc.step(asleep_at, base_inputs()), LifecycleAction::PauseToAsleep);
 
         let mut ext_behind_bar = base_inputs();
         ext_behind_bar.new_gui_process = true;
@@ -362,7 +356,7 @@ mod tests {
         ext_behind_bar.bar_overlap = true;
         ext_behind_bar.wake_signal = true;
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(2_000), ext_behind_bar),
+            lc.step(asleep_at + Duration::from_millis(500), ext_behind_bar),
             LifecycleAction::ResumeToLive
         );
         assert_eq!(lc.mode(), CaptureMode::Live);
@@ -408,33 +402,27 @@ mod tests {
     fn asleep_bar_launch_stays_asleep_when_nothing_touches_bar_and_menu_overrides_yield() {
         let t0 = Instant::now();
         let mut lc = WgcLifecycle::new(t0);
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_500), base_inputs()),
-            LifecycleAction::PauseToAsleep
-        );
+        let asleep_at = t0 + IDLE_SLEEP;
+        assert_eq!(lc.step(asleep_at, base_inputs()), LifecycleAction::PauseToAsleep);
 
+        let launch_at = asleep_at + Duration::from_millis(500);
         let mut bar_launch = base_inputs();
-        bar_launch.external_yield_until = Some(t0 + Duration::from_millis(4_200));
+        bar_launch.external_yield_until = Some(launch_at + INITIAL_LAUNCH_YIELD);
+        assert_eq!(lc.step(launch_at, bar_launch), LifecycleAction::None);
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(2_000), bar_launch),
-            LifecycleAction::None
-        );
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(4_200), base_inputs()),
+            lc.step(launch_at + INITIAL_LAUNCH_YIELD, base_inputs()),
             LifecycleAction::None
         );
         assert_eq!(lc.mode(), CaptureMode::Asleep);
 
+        let ext_at = launch_at + INITIAL_LAUNCH_YIELD + Duration::from_millis(800);
         let mut ext_gui = base_inputs();
         ext_gui.new_gui_process = true;
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(5_000), ext_gui),
-            LifecycleAction::None
-        );
+        assert_eq!(lc.step(ext_at, ext_gui), LifecycleAction::None);
         let mut menu = base_inputs();
         menu.menu_active = true;
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(5_100), menu),
+            lc.step(ext_at + Duration::from_millis(100), menu),
             LifecycleAction::ResumeToLive
         );
         assert_eq!(lc.mode(), CaptureMode::Live);
@@ -470,15 +458,13 @@ mod tests {
         assert_eq!(lc.mode(), CaptureMode::Live);
 
         // Still sleeps cleanly when static and wakes immediately on wake_signal.
-        assert_eq!(
-            lc.step(t0 + Duration::from_millis(1_500), base_inputs()),
-            LifecycleAction::PauseToAsleep
-        );
+        let asleep_at = t0 + IDLE_SLEEP;
+        assert_eq!(lc.step(asleep_at, base_inputs()), LifecycleAction::PauseToAsleep);
         let mut wake = base_inputs();
         wake.wake_signal = true;
         wake.new_gui_process = true;
         assert_eq!(
-            lc.step(t0 + Duration::from_millis(2_000), wake),
+            lc.step(asleep_at + Duration::from_millis(500), wake),
             LifecycleAction::ResumeToLive
         );
         assert_eq!(lc.mode(), CaptureMode::Live);

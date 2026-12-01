@@ -801,8 +801,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let mut rendered_initial = false;
     let mut rendered_backdrop = false;
     let mut session_sync = SessionDesktopSync::default();
-    let mut last_gpu_work = Instant::now();
-    let mut trimmed_idle = false;
     use crate::taskbar::menu::diag;
 
     loop {
@@ -907,11 +905,14 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             match action {
                 LifecycleAction::PauseToAsleep => {
                     let t0 = Instant::now();
-                    capture.pause_keep_backdrop(|| renderer.trim());
+                    // Use lightweight `flush()` (never `IDXGIDevice3::Trim()`): closing the
+                    // WGC session + pool already frees its 131 MB DWM surfaces immediately in
+                    // ~4-8ms, whereas `Trim()` can lock WDDM VidMm for 500-700ms and hitch
+                    // DWM cursor composition.
+                    capture.pause_keep_backdrop(|| renderer.flush());
                     if let Some(lw) = launch_watch.as_mut() {
                         lw.sync_baseline();
                     }
-                    trimmed_idle = true;
                     log::info!(
                         "[wgc] mode -> Asleep (pause_ms={})",
                         t0.elapsed().as_millis()
@@ -1055,7 +1056,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             && (cap.has_frame || !rendered_initial);
 
         let mut freshly_rendered = false;
-        let mut did_gpu_work = cap.updated;
         if should_render {
             diag::glass_heartbeat(diag::GLASS_PHASE_BACKDROP);
             let wait_started = Instant::now();
@@ -1085,7 +1085,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     true,
                     fx_pass,
                 ) {
-                    did_gpu_work = true;
                     rendered_initial = true;
                     if has_frame {
                         rendered_backdrop = true;
@@ -1115,15 +1114,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         if menu_fading || cap.updated || menu_plate.needs_redraw() {
             diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
             menu_plate.draw(&renderer, &capture, &cb);
-            did_gpu_work = true;
-        }
-
-        if did_gpu_work || fx_active || menu_active {
-            last_gpu_work = Instant::now();
-            trimmed_idle = false;
-        } else if !trimmed_idle && last_gpu_work.elapsed() >= Duration::from_secs(2) {
-            renderer.trim();
-            trimmed_idle = true;
         }
 
         latency::maybe_log();

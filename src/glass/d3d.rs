@@ -30,7 +30,7 @@ use windows::{
                 CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
-                IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGIOutput,
+                IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIOutput,
                 IDXGISwapChain1, IDXGISwapChain2,
             },
         },
@@ -303,21 +303,11 @@ impl D3DGlassRenderer {
     }
 
     /// Submits deferred D3D11 resource destructions (such as closed WGC pool surfaces)
-    /// to WDDM immediately without evicting active shader/blur textures.
+    /// to WDDM immediately without evicting active shader/blur textures or stalling VidMm
+    /// (unlike `IDXGIDevice3::Trim()`, which can stall DWM cursor composition by 500-700ms).
     pub fn flush(&self) {
         unsafe {
             self.context.Flush();
-        }
-    }
-
-    /// Flushes deferred D3D11 destructions and asks DXGI/WDDM to trim driver-cached
-    /// memory when the glass pipeline enters long-term idle (`Asleep`).
-    pub fn trim(&self) {
-        self.flush();
-        if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
-            unsafe {
-                dxgi3.Trim();
-            }
         }
     }
 
