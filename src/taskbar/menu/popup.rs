@@ -40,6 +40,10 @@ pub(super) fn release_menu_token(token: u64) {
     }
 }
 
+pub(crate) fn is_menu_open() -> bool {
+    ACTIVE_MENU_TOKEN.load(Ordering::Acquire) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
