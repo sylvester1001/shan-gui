@@ -304,6 +304,7 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         return Ok(());
     }
     crate::taskbar::hover_tip::hide_now();
+    crate::taskbar::preview::hide_now();
     let scale = anchor.scale.max(1.0);
     let measured = match measure(&rows, &look.fonts, scale, look.spacing) {
         Ok(m) => m,

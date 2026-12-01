@@ -37,6 +37,7 @@ unsafe extern "system" fn glass_wndproc(
     match msg {
         WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
             WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
+                crate::taskbar::preview::hide_now();
                 super::control::notify_session_lock();
             }
             WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
@@ -45,7 +46,10 @@ unsafe extern "system" fn glass_wndproc(
             _ => {}
         },
         WM_POWERBROADCAST => match wparam.0 as u32 {
-            PBT_APMSUSPEND => super::control::notify_session_lock(),
+            PBT_APMSUSPEND => {
+                crate::taskbar::preview::hide_now();
+                super::control::notify_session_lock();
+            }
             PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                 super::control::notify_session_unlock();
             }

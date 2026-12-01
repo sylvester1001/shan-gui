@@ -4,13 +4,17 @@ mod bar_menu;
 pub(crate) mod diag;
 mod glass_menu;
 mod hit;
-mod place;
-mod popup;
-mod text;
+pub(crate) mod place;
+pub(crate) mod popup;
+pub(crate) mod text;
 mod window_menu;
 
 pub use bar_menu::{
     mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions,
 };
 pub use place::MenuAnchor;
-pub use window_menu::{AppContextMenu, request_app_context_menu, request_group_window_picker};
+pub use window_menu::{AppContextMenu, request_app_context_menu};
+
+pub(crate) fn is_open() -> bool {
+    popup::is_menu_open()
+}

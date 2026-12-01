@@ -26,14 +26,14 @@ use crate::ui::typography::MenuFonts;
 
 const FONT_PX: f32 = 12.0;
 
-pub(super) struct LabelPaint {
+pub(crate) struct LabelPaint {
     pub text: String,
     pub x: f32,
     pub y: f32,
     pub color: u32,
 }
 
-pub(super) fn text_size(text: &str, fonts: &MenuFonts, scale: f32) -> Result<(i32, i32)> {
+pub(crate) fn text_size(text: &str, fonts: &MenuFonts, scale: f32) -> Result<(i32, i32)> {
     with_draw_context(|draw| {
         let layout = draw.layout(text, fonts, scale, 10_000.0)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -47,7 +47,7 @@ pub(super) fn text_size(text: &str, fonts: &MenuFonts, scale: f32) -> Result<(i3
 
 /// Draws labels into `pixels` (premultiplied BGRA). Existing pixels stay underneath.
 /// The origin is snapped to whole pixels. Nothing here blurs or fades the glyphs.
-pub(super) fn paint_labels(
+pub(crate) fn paint_labels(
     pixels: &mut [u32],
     width: i32,
     height: i32,

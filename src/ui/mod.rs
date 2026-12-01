@@ -16,8 +16,8 @@ use crate::{
         fullscreen::FullscreenDetector,
         hover_tip,
         menu::{
-            MenuAnchor, mark_bar_config_dirty, request_bar_settings_menu,
-            request_group_window_picker, take_bar_config_dirty, take_bar_menu_actions,
+            MenuAnchor, mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty,
+            take_bar_menu_actions,
         },
         pinned::{PinnedAction, PinnedItem, items_for_config},
         pins::{
@@ -25,6 +25,7 @@ use crate::{
             move_visual, order_pins, past_drag_threshold, pin_ids, prepare_drag,
         },
         plugin::{PluginRegistry, PluginSlot},
+        preview::{self, PreviewTarget, preview_windows_from_tasks},
         sys_controls::{SystemStatus, current_system_status, start_status_sampler, toggle_ime},
         tasks::{
             ClickOutcome, IconCache, TaskWindowItem, activate_or_toggle_minimize,
@@ -66,7 +67,12 @@ struct SlotLayout {
 enum SlotAction {
     Launch(PinnedAppConfig),
     Activate(isize),
-    Picker(Vec<(isize, String, bool)>),
+    Preview {
+        key: String,
+        windows: Vec<TaskWindowItem>,
+        pinned: Option<PinnedAppConfig>,
+        fallback_icon: Option<Arc<gpui::RenderImage>>,
+    },
 }
 
 #[derive(Clone)]
@@ -184,6 +190,7 @@ impl IslandUiView {
                         view.fullscreen_hidden = now_hidden;
                         if view.fullscreen_hidden {
                             hover_tip::hide_now();
+                            preview::hide_now();
                             diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                             return;
                         }
@@ -224,6 +231,9 @@ impl IslandUiView {
                             crate::glass::bridge::publish_theme(resolved_glass);
                         }
                         let theme_changed = sys_theme_changed || glass_theme_changed;
+                        if (win_changed || theme_changed) && preview::is_open() {
+                            preview::sync_live(&view.windows, view.menu_look());
+                        }
                         if cfg_changed || theme_changed {
                             settings_light_sync = Some(crate::theme::resolve_settings_is_light(
                                 view.config_watcher.config().theme,
@@ -481,6 +491,7 @@ impl IslandUiView {
                 drag.dragging = true;
                 crate::glass::fx::cancel_tab_click(drag.fx_token);
                 hover_tip::hide_now();
+                preview::hide_now();
                 changed = true;
             }
         }
@@ -577,19 +588,84 @@ impl IslandUiView {
     fn run_slot_action(&mut self, action: SlotAction, anchor: MenuAnchor, cx: &mut Context<Self>) {
         crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_INPUT);
         match action {
-            SlotAction::Launch(app) => crate::taskbar::launch::launch(&app),
+            SlotAction::Launch(app) => {
+                preview::hide_now();
+                crate::taskbar::launch::launch(&app);
+            }
             SlotAction::Activate(hwnd) => {
+                preview::hide_now();
                 let outcome = activate_or_toggle_minimize(hwnd);
                 if self.apply_click_optimistic(hwnd, outcome) {
                     cx.notify();
                 }
             }
-            SlotAction::Picker(entries) => {
-                let look = self.menu_look();
-                request_group_window_picker(entries, anchor, look)
+            SlotAction::Preview {
+                key,
+                windows,
+                pinned,
+                fallback_icon,
+            } => {
+                let target = self.build_preview_target(
+                    key,
+                    &windows,
+                    pinned,
+                    fallback_icon.as_ref(),
+                    anchor,
+                );
+                preview::toggle_from_click(target);
             }
         }
         crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_IDLE);
+    }
+
+    pub(super) fn is_dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.dragging)
+    }
+
+    pub(super) fn menu_anchor_for_slot_key(&self, slot_key: &SlotKey) -> MenuAnchor {
+        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        let button = self
+            .slot_bounds
+            .lock()
+            .ok()
+            .and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|slot| &slot.key == slot_key)
+                    .map(|slot| slot.bounds)
+            })
+            .map(|bounds| self.bounds_to_phys_at(bounds, origin_x, origin_y))
+            .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
+        MenuAnchor {
+            button,
+            bar_top: origin_y,
+            scale: self.scale_factor.max(1.0),
+        }
+    }
+
+    pub(super) fn build_preview_target(
+        &self,
+        key: String,
+        windows: &[TaskWindowItem],
+        pinned: Option<PinnedAppConfig>,
+        fallback_icon: Option<&Arc<gpui::RenderImage>>,
+        anchor: MenuAnchor,
+    ) -> PreviewTarget {
+        let launch = match &pinned {
+            Some(app) if crate::taskbar::pins::can_launch(app) => Some(app.clone()),
+            Some(_) => None,
+            None => crate::taskbar::pins::launch_config_from_windows(windows),
+        };
+        PreviewTarget {
+            key,
+            anchor,
+            look: self.menu_look(),
+            windows: preview_windows_from_tasks(windows, fallback_icon),
+            pinned,
+            launch,
+            config_path: self.config_watcher.config_path(),
+            config: self.config_watcher.config().clone(),
+        }
     }
 
     pub(super) fn resolved_glass_theme(&self) -> crate::theme::GlassThemeKind {

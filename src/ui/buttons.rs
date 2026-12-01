@@ -133,6 +133,9 @@ impl IslandUiView {
             .flex_shrink_0()
             .child(icon_el)
             .on_hover(cx.listener(move |view, hovered, _, _| {
+                if *hovered {
+                    crate::taskbar::preview::hide_now();
+                }
                 hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
             }))
             .when(grabbed, |this| {
@@ -262,7 +265,7 @@ impl IslandUiView {
                             continue;
                         };
                         let stable_key = SlotKey::Group(key.to_string());
-                        presses.push(group_press(&group));
+                        presses.push(group_press(&group, key, pinned.clone()));
                         keys.push(stable_key.clone());
                         els.push(
                             self.render_group_button(&group, pinned, stable_key, is_grabbed, cx)
@@ -517,6 +520,10 @@ impl IslandUiView {
         let is_active = item.is_active;
         let menu_window = item.clone();
         let menu_pin = pinned;
+        let hover_window = item.clone();
+        let hover_pin = menu_pin.clone();
+        let hover_slot_key = slot_key.clone();
+        let hover_key = format!("win:{hwnd_raw}");
 
         let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(if is_active {
@@ -603,10 +610,29 @@ impl IslandUiView {
                 this.border_2()
                     .border_color(rgba(pal.pill_grab_border))
             })
+            .on_hover(cx.listener(move |view, hovered, _, _| {
+                if *hovered {
+                    if view.is_dragging() {
+                        return;
+                    }
+                    let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
+                    let target = view.build_preview_target(
+                        hover_key.clone(),
+                        std::slice::from_ref(&hover_window),
+                        hover_pin.clone(),
+                        hover_window.icon.as_ref(),
+                        anchor,
+                    );
+                    crate::taskbar::preview::hover_enter(target);
+                } else {
+                    crate::taskbar::preview::hover_leave(&hover_key);
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                     cx.stop_propagation();
+                    crate::taskbar::preview::hide_now();
                     view.open_track_menu(
                         menu_pin.clone(),
                         std::slice::from_ref(&menu_window),
@@ -630,6 +656,11 @@ impl IslandUiView {
         let is_active = group.is_active;
         let menu_windows = group.windows.clone();
         let menu_pin = pinned;
+        let hover_windows = group.windows.clone();
+        let hover_pin = menu_pin.clone();
+        let hover_icon = group.icon.clone();
+        let hover_slot_key = slot_key.clone();
+        let hover_key = format!("grp:{}", group.app_key);
 
         let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(if is_active {
@@ -641,7 +672,6 @@ impl IslandUiView {
         let pressed_bg: Hsla = rgba(pal.icon_pressed_bg).into();
         let active_bg: Hsla = rgba(pal.icon_active_bg).into();
         let icon_el = self.render_app_icon(&group.icon, &group.label, 24.0);
-        let group_tip = group.label.clone();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         group.app_key.hash(&mut hasher);
         let group_elem_id = hasher.finish() as usize;
@@ -677,7 +707,22 @@ impl IslandUiView {
         .child(icon_el)
         .child(self.render_window_indicator(is_active, group.has_uac, true))
         .on_hover(cx.listener(move |view, hovered, _, _| {
-            hover_tip::set_hovered(*hovered, &group_tip, view.bar_top_phys);
+            if *hovered {
+                if view.is_dragging() {
+                    return;
+                }
+                let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
+                let target = view.build_preview_target(
+                    hover_key.clone(),
+                    &hover_windows,
+                    hover_pin.clone(),
+                    hover_icon.as_ref(),
+                    anchor,
+                );
+                crate::taskbar::preview::hover_enter(target);
+            } else {
+                crate::taskbar::preview::hover_leave(&hover_key);
+            }
         }))
         .when(grabbed, |this| {
             this.border_2()
@@ -688,6 +733,7 @@ impl IslandUiView {
             cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                 cx.stop_propagation();
                 hover_tip::hide_now();
+                crate::taskbar::preview::hide_now();
                 view.open_track_menu(
                     menu_pin.clone(),
                     &menu_windows,
@@ -746,17 +792,16 @@ fn track_summary_from_slots(slots: &[VisualSlot]) -> String {
         .join(" | ")
 }
 
-fn group_press(group: &TaskAppGroup) -> SlotPress {
+fn group_press(group: &TaskAppGroup, _slot_key: &str, pinned: Option<PinnedAppConfig>) -> SlotPress {
     let action = if group.windows.len() <= 1 {
         SlotAction::Activate(group.windows[0].hwnd_raw)
     } else {
-        SlotAction::Picker(
-            group
-                .windows
-                .iter()
-                .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
-                .collect(),
-        )
+        SlotAction::Preview {
+            key: format!("grp:{}", group.app_key),
+            windows: group.windows.clone(),
+            pinned,
+            fallback_icon: group.icon.clone(),
+        }
     };
     SlotPress {
         action,
