@@ -6,12 +6,21 @@ use windows::{
             DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+        },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP, WS_VISIBLE,
+            CreateWindowExW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+            PBT_APMSUSPEND, RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetWindowPos, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+            WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+            WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
         },
     },
     core::{PCWSTR, w},
@@ -25,7 +34,35 @@ unsafe extern "system" fn glass_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match msg {
+        WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
+            WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
+                super::control::notify_session_lock();
+            }
+            WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
+                super::control::notify_session_unlock();
+            }
+            _ => {}
+        },
+        WM_POWERBROADCAST => match wparam.0 as u32 {
+            PBT_APMSUSPEND => super::control::notify_session_lock(),
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                super::control::notify_session_unlock();
+            }
+            _ => {}
+        },
+        WM_DISPLAYCHANGE => {
+            super::control::notify_desktop_switch();
+        }
+        _ => {}
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+pub fn unregister_session_notification(hwnd: HWND) {
+    unsafe {
+        let _ = WTSUnRegisterSessionNotification(hwnd);
+    }
 }
 
 pub fn create_glass_window(rect: PhysRect, ui_hwnd: HWND) -> Result<HWND> {
@@ -102,6 +139,10 @@ pub fn create_glass_window(rect: PhysRect, ui_hwnd: HWND) -> Result<HWND> {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+
+        if let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+            log::warn!("WTSRegisterSessionNotification failed: {err:?}");
+        }
 
         Ok(hwnd)
     }

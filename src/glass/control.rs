@@ -22,6 +22,12 @@ struct YieldState {
 
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static FG_WINDOW_CHANGED: AtomicBool = AtomicBool::new(false);
+static BAR_OVERLAP_PENDING: AtomicBool = AtomicBool::new(false);
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+static SECURE_DESKTOP: AtomicBool = AtomicBool::new(false);
+static SESSION_UNLOCK_PENDING: AtomicBool = AtomicBool::new(false);
+static DESKTOP_SWITCH_PENDING: AtomicBool = AtomicBool::new(false);
+static LAUNCH_YIELD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 static YIELD_SYNC: YieldSync = YieldSync {
     state: Mutex::new(YieldState {
@@ -47,9 +53,13 @@ pub fn take_capture_wake() -> bool {
 }
 
 /// Signals that a top-level foreground window changed so an active launch-yield knows
-/// the target window has materialized on screen.
-pub fn notify_foreground_window() {
+/// the target window has materialized on screen. When `overlaps_bar` is true, the window
+/// visibly covers the bar body itself and glass should refresh promptly.
+pub fn notify_foreground_window(overlaps_bar: bool) {
     FG_WINDOW_CHANGED.store(true, Ordering::Release);
+    if overlaps_bar {
+        BAR_OVERLAP_PENDING.store(true, Ordering::Release);
+    }
     wake_glass_loop();
 }
 
@@ -57,8 +67,90 @@ pub fn take_foreground_window() -> bool {
     FG_WINDOW_CHANGED.swap(false, Ordering::AcqRel)
 }
 
+/// Signals that a visible external window now overlaps the bar's visual body.
+pub fn notify_bar_overlap() {
+    BAR_OVERLAP_PENDING.store(true, Ordering::Release);
+    wake_glass_loop();
+}
+
+pub fn take_bar_overlap() -> bool {
+    BAR_OVERLAP_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// Signals that the user session locked, disconnected, or entered suspend so WGC pauses
+/// immediately and never captures lockscreen / LogonUI frames.
+pub fn notify_session_lock() {
+    SESSION_LOCKED.store(true, Ordering::Release);
+    SESSION_UNLOCK_PENDING.store(false, Ordering::Release);
+    DESKTOP_SWITCH_PENDING.store(false, Ordering::Release);
+    wake_glass_loop();
+}
+
+/// Signals that the user session unlocked, reconnected, or resumed from suspend so WGC
+/// cleanly restarts against the active Default desktop and discards stale lockscreen frames.
+pub fn notify_session_unlock() {
+    SESSION_LOCKED.store(false, Ordering::Release);
+    SECURE_DESKTOP.store(false, Ordering::Release);
+    DESKTOP_SWITCH_PENDING.store(false, Ordering::Release);
+    SESSION_UNLOCK_PENDING.store(true, Ordering::Release);
+    wake_glass_loop();
+}
+
+/// Signals that Windows switched away from the user desktop into the secure `Winlogon`
+/// desktop (lock screen, UAC prompt, or Ctrl+Alt+Del) so WGC pauses before capturing any
+/// black secure-desktop frames.
+pub fn notify_secure_desktop_enter() {
+    SECURE_DESKTOP.store(true, Ordering::Release);
+    DESKTOP_SWITCH_PENDING.store(false, Ordering::Release);
+    wake_glass_loop();
+}
+
+/// Signals that Windows returned to the accessible user desktop from a desktop switch.
+pub fn notify_secure_desktop_exit() {
+    SECURE_DESKTOP.store(false, Ordering::Release);
+    if !SESSION_LOCKED.load(Ordering::Acquire) {
+        DESKTOP_SWITCH_PENDING.store(true, Ordering::Release);
+        wake_glass_loop();
+    }
+}
+
+/// True while the user desktop is inaccessible (session locked/suspended or secure desktop active).
+pub fn is_desktop_paused() -> bool {
+    SESSION_LOCKED.load(Ordering::Acquire) || SECURE_DESKTOP.load(Ordering::Acquire)
+}
+
+pub fn take_session_unlock() -> bool {
+    SESSION_UNLOCK_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// Signals a display change or user-desktop switch while unlocked so WGC recreates its session cleanly.
+pub fn notify_desktop_switch() {
+    if !is_desktop_paused() {
+        DESKTOP_SWITCH_PENDING.store(true, Ordering::Release);
+        wake_glass_loop();
+    }
+}
+
+pub fn take_desktop_switch() -> bool {
+    DESKTOP_SWITCH_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// Enables or disables launch-yield coordination based on GPU VRAM tier.
+/// When disabled (`>= 7 GiB` VRAM), pinned-app launches skip the condvar pause/wait completely.
+pub fn set_launch_yield_enabled(enabled: bool) {
+    LAUNCH_YIELD_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        let mut st = lock_state();
+        st.yield_until = None;
+        YIELD_SYNC.paused_cv.notify_all();
+    }
+}
+
 /// Requests WGC to yield until at least `now + duration` and wakes the glass loop immediately.
 pub fn request_launch_yield(duration: Duration) {
+    if !LAUNCH_YIELD_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     let target = Instant::now() + duration;
     {
         let mut st = lock_state();
@@ -70,6 +162,9 @@ pub fn request_launch_yield(duration: Duration) {
 /// Requests a WGC launch-yield and waits on a condition variable (up to `max_wait`, off the
 /// UI thread) until the glass thread confirms WGC has paused and flushed its D3D11 context.
 pub fn request_launch_yield_and_wait(duration: Duration, max_wait: Duration) {
+    if !LAUNCH_YIELD_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     request_launch_yield(duration);
     let guard = lock_state();
     if !guard.wgc_active {
@@ -80,17 +175,12 @@ pub fn request_launch_yield_and_wait(duration: Duration, max_wait: Duration) {
         .wait_timeout_while(guard, max_wait, |st| st.wgc_active);
 }
 
-/// Returns the active external launch-yield deadline if it lies in the future.
-pub fn active_yield_deadline(now: Instant) -> Option<Instant> {
+/// Consumes a pending external launch-yield deadline (one-shot) if it lies in the future,
+/// so a later window appearance can shorten the active `Yield` window without the old
+/// deadline overwriting it on the next loop tick.
+pub fn take_launch_yield(now: Instant) -> Option<Instant> {
     let mut st = lock_state();
-    match st.yield_until {
-        Some(until) if until > now => Some(until),
-        Some(_) => {
-            st.yield_until = None;
-            None
-        }
-        None => None,
-    }
+    st.yield_until.take().filter(|&until| until > now)
 }
 
 /// Updates whether the WGC session is currently holding live DWM buffers, waking any
@@ -109,11 +199,21 @@ mod tests {
 
     #[test]
     fn yield_wait_returns_immediately_when_wgc_inactive_and_wakes_on_pause() {
+        set_launch_yield_enabled(false);
+        set_wgc_active(true);
+        let t_off = Instant::now();
+        request_launch_yield_and_wait(Duration::from_millis(200), Duration::from_millis(80));
+        assert!(t_off.elapsed() < Duration::from_millis(20));
+        assert!(take_launch_yield(Instant::now()).is_none());
+
+        set_launch_yield_enabled(true);
         set_wgc_active(false);
         let t0 = Instant::now();
         request_launch_yield_and_wait(Duration::from_millis(200), Duration::from_millis(80));
         assert!(t0.elapsed() < Duration::from_millis(20));
-        assert!(active_yield_deadline(Instant::now()).is_some());
+        // One-shot consumption: first call returns the deadline, second returns None.
+        assert!(take_launch_yield(Instant::now()).is_some());
+        assert!(take_launch_yield(Instant::now()).is_none());
 
         set_wgc_active(true);
         let worker = std::thread::spawn(|| {
@@ -123,6 +223,30 @@ mod tests {
         let t1 = Instant::now();
         request_launch_yield_and_wait(Duration::from_millis(200), Duration::from_millis(250));
         assert!(t1.elapsed() < Duration::from_millis(120));
+        let _ = take_launch_yield(Instant::now());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn session_lock_and_secure_desktop_pause_and_resume_cleanly() {
+        notify_session_lock();
+        assert!(is_desktop_paused());
+        assert!(!take_session_unlock());
+
+        let _ = take_desktop_switch();
+        notify_desktop_switch();
+        assert!(!take_desktop_switch());
+
+        notify_session_unlock();
+        assert!(!is_desktop_paused());
+        assert!(take_session_unlock());
+        assert!(!take_session_unlock());
+
+        // Secure desktop entry (e.g. UAC / Win+L pre-lock) pauses without WTS_SESSION_LOCK.
+        notify_secure_desktop_enter();
+        assert!(is_desktop_paused());
+        notify_secure_desktop_exit();
+        assert!(!is_desktop_paused());
+        assert!(take_desktop_switch());
     }
 }

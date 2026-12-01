@@ -98,6 +98,8 @@ pub struct D3DGlassRenderer {
     pub blend_state: ID3D11BlendState,
     pub sampler_clamp: ID3D11SamplerState,
     pub viewport: D3D11_VIEWPORT,
+    /// Dedicated GPU VRAM reported by `IDXGIAdapter1::GetDesc1()` (`0` if unavailable).
+    pub dedicated_vram_bytes: u64,
 }
 
 impl Drop for D3DGlassRenderer {
@@ -123,6 +125,10 @@ impl D3DGlassRenderer {
 
             let (adapter, output) = find_adapter_and_output_for_window(&factory, glass_phys)
                 .context("No DXGI adapter/output found for the glass window")?;
+            let dedicated_vram_bytes = adapter
+                .GetDesc1()
+                .map(|desc| desc.DedicatedVideoMemory as u64)
+                .unwrap_or(0);
 
             let mut device = None;
             let mut context = None;
@@ -265,6 +271,7 @@ impl D3DGlassRenderer {
                 blend_state,
                 sampler_clamp,
                 viewport,
+                dedicated_vram_bytes,
             })
         }
     }

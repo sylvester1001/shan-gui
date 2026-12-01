@@ -277,7 +277,146 @@ fn render_backdrop_pass(
     }
 }
 
+/// Re-presents the lagged clean desktop backdrop onto `glass_hwnd` (if available) so
+/// transitions such as fullscreen entry, session lock, or WGC unlock restart never flash
+/// stale or black frames.
+#[allow(clippy::too_many_arguments)]
+fn present_clean_backdrop(
+    capture: &DesktopCapture,
+    renderer: &D3DGlassRenderer,
+    blur: &mut DualKawaseBlur,
+    cb: &mut GlassParamsCb,
+    params: &GlassParams,
+    scale: f32,
+    wait_ms: u32,
+    flush_dwm: bool,
+) {
+    let Some(clean) = capture.clean_backdrop() else {
+        return;
+    };
+    if renderer.wait_for_frame(wait_ms)
+        && render_backdrop_pass(
+            renderer,
+            blur,
+            cb,
+            params,
+            scale,
+            bridge::current_theme(),
+            true,
+            Some(clean),
+            true,
+            None,
+        )
+        && flush_dwm
+    {
+        let _ = unsafe { DwmFlush() };
+    }
+}
+
+/// Coordinates WGC pause/restart across OS session lock, secure desktop (`Winlogon`),
+/// suspend/resume, and display/desktop switches.
+#[derive(Default)]
+struct SessionDesktopSync {
+    was_paused: bool,
+    last_restart: Option<Instant>,
+}
+
+impl SessionDesktopSync {
+    /// Returns `true` when the user desktop is currently locked or on a secure desktop
+    /// and the glass loop should stay idle until unlocked.
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        fs_detector: &FullscreenDetector,
+        capture: &mut DesktopCapture,
+        renderer: &D3DGlassRenderer,
+        blur: &mut DualKawaseBlur,
+        cb: &mut GlassParamsCb,
+        params: &GlassParams,
+        scale: f32,
+        wgc_lifecycle: &mut WgcLifecycle,
+        mut launch_watch: Option<&mut launch_watch::LaunchWatcher>,
+        resume_settle: &mut ResumeSettleGate,
+    ) -> bool {
+        if control::is_desktop_paused() {
+            if !self.was_paused {
+                self.was_paused = true;
+                present_clean_backdrop(capture, renderer, blur, cb, params, scale, 32, true);
+                if capture.is_wgc() {
+                    // Use `flush()` (not `trim()`) so the DirectComposition swapchain stays
+                    // resident across lock/unlock and never flashes black while waking.
+                    capture.pause_keep_backdrop(|| renderer.flush());
+                    log::info!("[wgc] desktop locked/secure -> paused capture");
+                }
+            }
+            wait_idle_with_menu_event(250);
+            return true;
+        }
+
+        let session_unlocked = control::take_session_unlock() || self.was_paused;
+        let raw_desktop_switch = control::take_desktop_switch();
+        let desktop_switched = !session_unlocked
+            && raw_desktop_switch
+            && self
+                .last_restart
+                .is_none_or(|t| t.elapsed() >= DESKTOP_SWITCH_DEDUP_WINDOW);
+        if !(session_unlocked || desktop_switched) {
+            return false;
+        }
+
+        self.was_paused = false;
+        // Re-sync fullscreen state immediately because `EVENT_SYSTEM_FOREGROUND` often
+        // does not fire when unlocking back to the same foreground window.
+        let _ = fullscreen::sync_with_detector(fs_detector);
+        present_clean_backdrop(capture, renderer, blur, cb, params, scale, 16, false);
+
+        let settle = if session_unlocked {
+            SESSION_UNLOCK_SETTLE
+        } else {
+            DESKTOP_SWITCH_SETTLE
+        };
+        if capture.is_wgc() {
+            let t0 = Instant::now();
+            capture.force_restart_wgc();
+            let post_restart = Instant::now();
+            wgc_lifecycle.force_live(post_restart);
+            if let Some(lw) = launch_watch.as_deref_mut() {
+                lw.sync_baseline();
+            }
+            // Arm settle *after* `force_restart_wgc()` completes (~300ms) so transitional
+            // black / `LogonUI` frames are absorbed instead of expiring mid-restart.
+            resume_settle.arm(post_restart, settle);
+            self.last_restart = Some(post_restart);
+            let _ = control::take_desktop_switch();
+            log::info!(
+                "[wgc] {} -> restarted capture (start_ms={}, settle_ms={})",
+                if session_unlocked {
+                    "session unlocked"
+                } else {
+                    "desktop switch"
+                },
+                t0.elapsed().as_millis(),
+                settle.as_millis()
+            );
+        } else {
+            let _ = capture.discard_stale_frames();
+            let post_restart = Instant::now();
+            resume_settle.arm(post_restart, settle);
+            self.last_restart = Some(post_restart);
+        }
+        false
+    }
+}
+
 const FULLSCREEN_RESUME_SETTLE: Duration = Duration::from_millis(180);
+/// Brief settle measured *after* WGC restarts on `WTS_SESSION_UNLOCK` / wake from suspend
+/// so DWM's initial black / `LogonUI` transition frame is absorbed without flashing onto the bar.
+const SESSION_UNLOCK_SETTLE: Duration = Duration::from_millis(180);
+/// Brief settle measured *after* WGC restarts on `EVENT_SYSTEM_DESKTOPSWITCH` (UAC / virtual desktop).
+const DESKTOP_SWITCH_SETTLE: Duration = Duration::from_millis(140);
+/// Cooldown after a session-unlock WGC restart so the paired `EVENT_SYSTEM_DESKTOPSWITCH`
+/// Windows emits alongside `WTS_SESSION_UNLOCK` does not trigger a duplicate 300ms restart.
+const DESKTOP_SWITCH_DEDUP_WINDOW: Duration = Duration::from_millis(1_500);
 
 fn pointer_in_bar_hotzone(bar_rect: PhysRect) -> bool {
     let mut pt = POINT::default();
@@ -423,30 +562,16 @@ impl GlassYieldController {
                 // Restore a lagged clean pre-fullscreen desktop backdrop while cloaked
                 // so exiting fullscreen reveals clean desktop glass at 0ms.
                 if !fs_detector.has_background_fullscreen_excluding(fg_hwnd) {
-                    if let Some(clean) = capture.clean_backdrop() {
-                        let ready = if exclusive_d3d {
-                            renderer.wait_for_frame(0)
-                        } else {
-                            renderer.wait_for_frame(32)
-                        };
-                        if ready
-                            && render_backdrop_pass(
-                                renderer,
-                                blur,
-                                cb,
-                                params,
-                                scale,
-                                bridge::current_theme(),
-                                true,
-                                Some(clean),
-                                true,
-                                None,
-                            )
-                            && !exclusive_d3d
-                        {
-                            let _ = unsafe { DwmFlush() };
-                        }
-                    }
+                    present_clean_backdrop(
+                        capture,
+                        renderer,
+                        blur,
+                        cb,
+                        params,
+                        scale,
+                        if exclusive_d3d { 0 } else { 32 },
+                        !exclusive_d3d,
+                    );
                     self.dirty_from_bg_fullscreen = false;
                 }
                 if exclusive_d3d {
@@ -630,6 +755,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         capture_pad_phys,
     )?;
     let cap_rect = capture.capture_phys();
+    fullscreen::register_bar_bands(bar_rect, cap_rect);
 
     let mut blur = DualKawaseBlur::new(
         renderer.device.clone(),
@@ -653,11 +779,28 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
-    let mut wgc_lifecycle = WgcLifecycle::new(Instant::now());
-    let mut launch_watch = launch_watch::LaunchWatcher::new();
-    launch_watch.sync_baseline();
+    let launch_yield_env = std::env::var("SHAN_GUI_LAUNCH_YIELD").ok();
+    let launch_yield_enabled = lifecycle::resolve_launch_yield_enabled(
+        renderer.dedicated_vram_bytes,
+        launch_yield_env.as_deref(),
+    );
+    control::set_launch_yield_enabled(launch_yield_enabled);
+    if capture.is_wgc() {
+        log::info!(
+            "[wgc] adapter_vram={} MiB, launch_yield={}",
+            renderer.dedicated_vram_bytes / (1024 * 1024),
+            if launch_yield_enabled { "on" } else { "off" }
+        );
+    }
+    let mut wgc_lifecycle = WgcLifecycle::with_launch_yield(Instant::now(), launch_yield_enabled);
+    let mut launch_watch = launch_yield_enabled.then(|| {
+        let mut lw = launch_watch::LaunchWatcher::new();
+        lw.sync_baseline();
+        lw
+    });
     let mut rendered_initial = false;
     let mut rendered_backdrop = false;
+    let mut session_sync = SessionDesktopSync::default();
     let mut last_gpu_work = Instant::now();
     let mut trimmed_idle = false;
     use crate::taskbar::menu::diag;
@@ -667,6 +810,22 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         if !yield_ctrl.pump_messages(glass_hwnd, ui_hwnd) {
             break;
         }
+
+        if session_sync.sync(
+            &fs_detector,
+            &mut capture,
+            &renderer,
+            &mut blur,
+            &mut cb,
+            params_watcher.params(),
+            geom.scale_factor,
+            &mut wgc_lifecycle,
+            launch_watch.as_mut(),
+            &mut yield_ctrl.resume_settle,
+        ) {
+            continue;
+        }
+
         let was_fs_paused = yield_ctrl.was_paused;
         if yield_ctrl.sync_phase(
             glass_hwnd,
@@ -687,7 +846,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 log::info!("[wgc] mode -> Live (post-fullscreen)");
             }
             capture.resume_wgc();
-            launch_watch.sync_baseline();
+            if let Some(lw) = launch_watch.as_mut() {
+                lw.sync_baseline();
+            }
         }
 
         yield_ctrl.maintain_zorder(glass_hwnd, ui_hwnd);
@@ -714,18 +875,19 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         if capture.is_wgc() {
             let wake_signal = control::take_capture_wake();
             let fg_changed = control::take_foreground_window();
-            let external_yield_until = control::active_yield_deadline(fx_tick_now);
-            let detected_proc = match wgc_lifecycle.mode() {
+            let bar_overlap = control::take_bar_overlap();
+            let external_yield_until = control::take_launch_yield(fx_tick_now);
+            let detected_proc = launch_watch.as_mut().and_then(|lw| match wgc_lifecycle.mode() {
                 CaptureMode::Asleep => {
-                    if wake_signal && external_yield_until.is_none() {
-                        launch_watch.check_now(fx_tick_now, false)
+                    if (wake_signal || bar_overlap) && external_yield_until.is_none() {
+                        lw.check_now(fx_tick_now, false)
                     } else {
                         None
                     }
                 }
-                CaptureMode::Live => launch_watch.poll_new_gui_process(fx_tick_now, false),
-                CaptureMode::Yield { .. } => launch_watch.poll_new_gui_process(fx_tick_now, true),
-            };
+                CaptureMode::Live => lw.poll_new_gui_process(fx_tick_now, false),
+                CaptureMode::Yield { .. } => lw.poll_new_gui_process(fx_tick_now, true),
+            });
             let prev_mode = wgc_lifecycle.mode();
             let action = wgc_lifecycle.step(
                 fx_tick_now,
@@ -733,6 +895,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     external_yield_until,
                     new_gui_process: detected_proc.is_some(),
                     foreground_window_changed: fg_changed,
+                    bar_overlap,
                     menu_active: menu_open,
                     wake_signal,
                     fx_active,
@@ -745,7 +908,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 LifecycleAction::PauseToAsleep => {
                     let t0 = Instant::now();
                     capture.pause_keep_backdrop(|| renderer.trim());
-                    launch_watch.sync_baseline();
+                    if let Some(lw) = launch_watch.as_mut() {
+                        lw.sync_baseline();
+                    }
                     trimmed_idle = true;
                     log::info!(
                         "[wgc] mode -> Asleep (pause_ms={})",
@@ -771,9 +936,11 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     let t0 = Instant::now();
                     capture.resume_wgc();
                     let start_ms = t0.elapsed().as_millis();
-                    launch_watch.sync_baseline();
+                    if let Some(lw) = launch_watch.as_mut() {
+                        lw.sync_baseline();
+                    }
                     log::info!(
-                        "[wgc] mode -> Live (from={}, start_ms={start_ms})",
+                        "[wgc] mode -> Live (from={}, bar_overlap={bar_overlap}, start_ms={start_ms})",
                         prev_mode.name()
                     );
                 }
@@ -850,6 +1017,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let (suppress_render, force_settled_render) = yield_ctrl
             .resume_settle
             .step(Instant::now(), cap.updated && cap.has_frame);
+
+        if suppress_render || force_settled_render {
+            // Keep forcing full bar copies across the settle window and into the first
+            // post-settle frame so transitional LogonUI/fullscreen frames can never linger
+            // when DWM reports partial dirty regions on the real desktop frame.
+            capture.invalidate_backdrop_cache();
+        }
 
         if !suppress_render {
             yield_ctrl.track_backdrop_cleanliness(&mut capture, &fs_detector, cap);
@@ -977,6 +1151,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
     }
 
+    window::unregister_session_notification(glass_hwnd);
     Ok(())
 }
 

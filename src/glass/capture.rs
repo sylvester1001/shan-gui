@@ -91,6 +91,10 @@ pub struct DesktopCapture {
     strip_cache_format: DXGI_FORMAT,
     strip_min_height: u32,
     menu_strip_enabled: bool,
+    /// Forces the next WGC frame to copy the bar/strip/plate regions unconditionally,
+    /// ignoring per-frame `DirtyRegions()`, so resuming after `Asleep`, `Yield`, or a
+    /// session unlock can never keep a stale pre-pause backdrop.
+    force_next_copy: bool,
     change_probe: BackdropChangeProbe,
 }
 
@@ -187,6 +191,7 @@ impl DesktopCapture {
             strip_cache_format: tex_format,
             strip_min_height: DEFAULT_MENU_STRIP_HEIGHT,
             menu_strip_enabled: false,
+            force_next_copy: true,
             change_probe: BackdropChangeProbe::new(tex_format),
         })
     }
@@ -325,6 +330,12 @@ impl DesktopCapture {
         self.last_reinit_attempt = None;
     }
 
+    /// Forces the next WGC frame to copy the backdrop/strip/plate regions unconditionally,
+    /// ignoring per-frame `DirtyRegions()`.
+    pub fn invalidate_backdrop_cache(&mut self) {
+        self.force_next_copy = true;
+    }
+
     /// Pauses the WGC session and frees its 4K DWM frame pool while keeping the last
     /// captured `backdrop_sharp` and `strip_cache_tex` intact so the bar continues
     /// rendering real Liquid Glass refraction with zero capture overhead.
@@ -337,6 +348,7 @@ impl DesktopCapture {
         if let Some(wgc) = self.wgc.as_mut() {
             wgc.pause();
         }
+        self.force_next_copy = true;
         self.change_probe.reset();
         flush_and_trim();
         super::control::set_wgc_active(false);
@@ -347,6 +359,25 @@ impl DesktopCapture {
         if !self.use_wgc {
             return false;
         }
+        self.force_next_copy = true;
+        self.change_probe.reset();
+        let ok = self.ensure_wgc_running();
+        super::control::set_wgc_active(ok);
+        ok
+    }
+
+    /// Tears down any existing WGC session and starts a brand-new one against the active
+    /// desktop (e.g. after `WTS_SESSION_UNLOCK` or `EVENT_SYSTEM_DESKTOPSWITCH`), guaranteeing
+    /// that a post-secure-desktop stalled session is cleanly replaced and the next frame
+    /// unconditionally overwrites `backdrop_sharp`.
+    pub fn force_restart_wgc(&mut self) -> bool {
+        if !self.use_wgc {
+            return false;
+        }
+        if let Some(wgc) = self.wgc.as_mut() {
+            wgc.pause();
+        }
+        self.force_next_copy = true;
         self.change_probe.reset();
         let ok = self.ensure_wgc_running();
         super::control::set_wgc_active(ok);
@@ -521,12 +552,12 @@ impl DesktopCapture {
         });
 
         let dirty = latest.dirty_regions();
-        let force_initial = !self.has_frame || format_changed;
-        let bar_dirty = force_initial || dirty_intersects(dirty, bar_local);
+        let force_copy = !self.has_frame || format_changed || self.force_next_copy;
+        let bar_dirty = force_copy || dirty_intersects(dirty, bar_local);
         let plate_dirty = plate_local.is_some_and(|rect| {
-            force_initial || self.plate_tex.is_none() || dirty_intersects(dirty, rect)
+            force_copy || self.plate_tex.is_none() || dirty_intersects(dirty, rect)
         });
-        let strip_dirty = force_initial
+        let strip_dirty = force_copy
             || self.strip_cache_tex.is_none()
             || (self.menu_strip_enabled && dirty_intersects(dirty, strip_local));
 
@@ -553,7 +584,8 @@ impl DesktopCapture {
                 );
             }
             self.has_frame = true;
-            bar_pixels_changed = if force_initial {
+            self.force_next_copy = false;
+            bar_pixels_changed = if force_copy {
                 self.change_probe.reset();
                 true
             } else if dirty.is_some() {
