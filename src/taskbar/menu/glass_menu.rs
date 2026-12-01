@@ -27,12 +27,13 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-            DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, HWND_MESSAGE,
-            HWND_TOPMOST, IsWindow, KillTimer, MSG, PostMessageW, RegisterClassW, SW_HIDE,
-            SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
-            SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-            UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP,
-            WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
+            DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, HTCLIENT,
+            HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG,
+            PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+            SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+            WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
+            WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
             WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_POPUP,
         },
@@ -182,6 +183,7 @@ fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
         let menu_wc = WNDCLASSW {
             lpfnWndProc: Some(menu_wndproc),
             hInstance: h_inst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: menu_class,
             ..Default::default()
         };
@@ -1083,6 +1085,14 @@ unsafe extern "system" fn menu_wndproc(
 ) -> LRESULT {
     if msg == WM_DESTROY {
         return LRESULT(0);
+    }
+    if msg == WM_SETCURSOR && ((lparam.0 & 0xffff) as u32) == HTCLIENT {
+        unsafe {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(arrow));
+            }
+        }
+        return LRESULT(1);
     }
     let mut handled = true;
     let action = CURRENT_MENU.with(|slot| {
