@@ -260,6 +260,20 @@ impl DesktopCapture {
         Some((self.plate_tex.as_ref()?, self.plate_srv.as_ref()?))
     }
 
+    /// Returns true when the active `plate_region` is already populated from and fully
+    /// covered vertically by the cached bottom desktop strip, allowing a menu opening
+    /// from `Asleep` to animate immediately at full VSync before WGC restarts.
+    pub fn plate_covered_by_strip_cache(&self) -> bool {
+        let Some(region) = self.plate_region else {
+            return false;
+        };
+        if self.plate_tex.is_none() || self.strip_cache_tex.is_none() {
+            return false;
+        }
+        let strip_top_screen = self.mon_rect.top + self.strip_cache_origin_y as i32;
+        region.top >= strip_top_screen
+    }
+
     /// WGC: push the current HWND list again. DDA: set `WDA_EXCLUDEFROMCAPTURE`
     /// on every registered window, including a popup that appeared after startup.
     pub fn refresh_popup_exclusion(&mut self) {

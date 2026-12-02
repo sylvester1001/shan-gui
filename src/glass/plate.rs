@@ -171,17 +171,17 @@ float4 sample_overlay_refracted(
     if (is_crisp_rest) {
         return sample_overlay_layer(tex, local, sz, 0.0);
     }
+    float4 c_g = (blur_px <= 0.25)
+        ? sample_tex_guarded(tex, local, sz)
+        : sample_overlay_layer(tex, local, sz, blur_px);
     if (dot(ca_shift, ca_shift) < 0.04) {
-        if (blur_px <= 0.25) {
-            return sample_tex_guarded(tex, local, sz);
-        }
-        return sample_overlay_layer(tex, local, sz, blur_px);
+        return c_g;
     }
-    float eff_blur = max(blur_px, 0.35);
-    float4 c_r = sample_overlay_layer(tex, local + ca_shift, sz, eff_blur);
-    float4 c_g = sample_overlay_layer(tex, local, sz, eff_blur);
-    float4 c_b = sample_overlay_layer(tex, local - ca_shift, sz, eff_blur);
-    return float4(c_r.r, c_g.g, c_b.b, c_g.a);
+    // Single-tap bilinear chromatic edge dispersion (avoids 3x9 FXC O3 unroll explosion while
+    // preserving the subtle prismatic rim shimmer on refracted menu glyphs/icons).
+    float r_ch = lerp(c_g.r, sample_tex_guarded(tex, local + ca_shift, sz).r, 0.65);
+    float b_ch = lerp(c_g.b, sample_tex_guarded(tex, local - ca_shift, sz).b, 0.65);
+    return float4(r_ch, c_g.g, b_ch, c_g.a);
 }
 
 float4 ps_overlay(VSOut inp) : SV_Target {
@@ -536,10 +536,10 @@ impl PlatePhase {
 }
 
 /// Apple iOS 26 / macOS Tahoe Liquid Glass menu spring & optical lens constants.
-const LIQUID_OPEN_DURATION_SEC: f32 = 0.38;
-const LIQUID_OPEN_BOUNCE: f32 = 0.20;
-const LIQUID_CLOSE_DURATION_SEC: f32 = 0.25;
-const LIQUID_CLOSE_BOUNCE: f32 = 0.06;
+const LIQUID_OPEN_DURATION_SEC: f32 = 0.27;
+const LIQUID_OPEN_BOUNCE: f32 = 0.16;
+const LIQUID_CLOSE_DURATION_SEC: f32 = 0.19;
+const LIQUID_CLOSE_BOUNCE: f32 = 0.05;
 const LIQUID_LEAD_EXP: f32 = 1.60;
 const LIQUID_FOLLOW_EXP: f32 = 1.40;
 /// Keeps the expanding/closing menu genuinely droplet-round before relaxing into card corners.
@@ -1446,6 +1446,26 @@ impl GlassPlate {
         self.hwnd = Some(hwnd);
         self.rebuild_swapchain(renderer, hwnd, 16, 16, true)?;
         self.size = (16, 16);
+        // Pre-compile both the menu overlay shader and blur shader at startup so the
+        // very first right-click never blocks on FXC `D3DCompile`.
+        if self.overlay_pipeline.is_none() {
+            match OverlayPipeline::new(&renderer.device) {
+                Ok(pipe) => self.overlay_pipeline = Some(pipe),
+                Err(err) => log::warn!("precreate menu overlay pipeline failed: {err:#}"),
+            }
+        }
+        if self.blur.is_none() {
+            match DualKawaseBlur::new(
+                renderer.device.clone(),
+                renderer.context.clone(),
+                16,
+                16,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            ) {
+                Ok(blur) => self.blur = Some(blur),
+                Err(err) => log::warn!("precreate menu blur pipeline failed: {err:#}"),
+            }
+        }
         unsafe {
             let _ = DwmFlush();
         }
@@ -1628,11 +1648,14 @@ impl GlassPlate {
             return;
         }
         let (plate_w, plate_h) = self.size;
-        if self
-            .blur
-            .as_ref()
-            .is_none_or(|blur| !blur.matches(plate_w, plate_h))
-        {
+        if let Some(blur) = self.blur.as_mut() {
+            if !blur.matches(plate_w, plate_h) {
+                if let Err(err) = blur.resize(plate_w, plate_h, capture.tex_format()) {
+                    log::warn!("menu plate blur resize failed: {err:?}");
+                    return;
+                }
+            }
+        } else {
             match DualKawaseBlur::new(
                 renderer.device.clone(),
                 renderer.context.clone(),
@@ -1927,9 +1950,6 @@ impl GlassPlate {
         if size_changed || self.swap_chain.is_none() || self._comp_target.is_none() {
             self.rebuild_swapchain(renderer, hwnd, width, height, false)?;
             self.size = (width, height);
-            if size_changed {
-                self.blur = None;
-            }
             self.pending_window_rect = Some((plate, content));
         } else if rect_changed {
             self.pending_window_rect = Some((plate, content));
@@ -2395,8 +2415,9 @@ mod tests {
         assert!(!plan.keep_prev_overlay);
         assert!(logic.is_fading());
 
-        // Mid-flight: glass is pouring upward and content is softly focusing in.
-        for _ in 0..8 {
+        // Mid-flight (~64ms into the 270ms spring): glass is pouring upward and content is
+        // softly focusing in with active optical rim refraction.
+        for _ in 0..4 {
             logic.step_motion_dt(0.016);
         }
         let mid = logic.motion.eval_frame(&req, 1.0);

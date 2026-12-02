@@ -18,3 +18,7 @@ pub use window_menu::{AppContextMenu, ContextMenuKind, request_app_context_menu}
 pub(crate) fn is_open() -> bool {
     popup::is_menu_open()
 }
+
+pub(crate) fn warm_host_async() {
+    glass_menu::warm_host_async();
+}

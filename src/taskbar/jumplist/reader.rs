@@ -146,14 +146,55 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
-const START_MENU_RESCAN_COOLDOWN: Duration = Duration::from_secs(60);
+const START_MENU_RESCAN_COOLDOWN: Duration = Duration::from_secs(300);
 
 struct StartMenuAumidIndex {
     exe_to_aumid: HashMap<String, String>,
     last_scan: Option<Instant>,
+    scanning: bool,
 }
 
 static START_MENU_AUMID_INDEX: OnceLock<Mutex<StartMenuAumidIndex>> = OnceLock::new();
+
+fn aumid_index_lock() -> &'static Mutex<StartMenuAumidIndex> {
+    START_MENU_AUMID_INDEX.get_or_init(|| {
+        Mutex::new(StartMenuAumidIndex {
+            exe_to_aumid: HashMap::new(),
+            last_scan: None,
+            scanning: false,
+        })
+    })
+}
+
+/// Pre-warms the Start Menu `.lnk -> AUMID` lookup table on a background thread so
+/// even the very first right-click after startup or long idle never blocks on disk/COM I/O.
+pub fn warm_aumid_index_async() {
+    let lock = aumid_index_lock();
+    let should_spawn = {
+        let Ok(mut index) = lock.lock() else {
+            return;
+        };
+        if index.scanning {
+            false
+        } else {
+            index.scanning = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("jumplist-aumid-index".to_string())
+        .spawn(move || {
+            let map = scan_start_menu_aumids();
+            if let Ok(mut index) = aumid_index_lock().lock() {
+                index.exe_to_aumid = map;
+                index.last_scan = Some(Instant::now());
+                index.scanning = false;
+            }
+        });
+}
 
 fn normalize_exe_lookup_key(path: &str) -> String {
     let trimmed = path.trim().trim_matches('"');
@@ -163,33 +204,60 @@ fn normalize_exe_lookup_key(path: &str) -> String {
 
 /// Resolves the `PKEY_AppUserModel_ID` declared by a Win32 app's Start Menu `.lnk` shortcut
 /// when its running HWND does not expose a window-level AUMID (e.g. Electron / GPUI apps using
-/// `SetCurrentProcessExplicitAppUserModelID`). Cached in memory with a 60s miss cooldown.
+/// `SetCurrentProcessExplicitAppUserModelID`).
+///
+/// After the initial population (pre-warmed asynchronously at startup), cache misses NEVER
+/// block the right-click menu path: stale refreshes run asynchronously in the background.
 fn start_menu_aumid_for_exe(exe_path: &str) -> Option<String> {
     let key = normalize_exe_lookup_key(exe_path);
     if key.is_empty() {
         return None;
     }
-    let lock = START_MENU_AUMID_INDEX.get_or_init(|| {
-        Mutex::new(StartMenuAumidIndex {
-            exe_to_aumid: HashMap::new(),
-            last_scan: None,
-        })
-    });
-    let mut index = lock.lock().ok()?;
-    if let Some(hit) = index.exe_to_aumid.get(&key) {
-        return Some(hit.clone());
+    let lock = aumid_index_lock();
+    enum Action {
+        Hit(String),
+        SyncFirstScan,
+        AsyncRefresh,
+        Miss,
     }
-    let should_scan = index
-        .last_scan
-        .is_none_or(|t| t.elapsed() >= START_MENU_RESCAN_COOLDOWN);
-    if should_scan {
-        index.exe_to_aumid = scan_start_menu_aumids();
-        index.last_scan = Some(Instant::now());
+    let action = {
+        let Ok(mut index) = lock.lock() else {
+            return None;
+        };
         if let Some(hit) = index.exe_to_aumid.get(&key) {
-            return Some(hit.clone());
+            Action::Hit(hit.clone())
+        } else if index.last_scan.is_none() && !index.scanning {
+            index.scanning = true;
+            Action::SyncFirstScan
+        } else if !index.scanning
+            && index
+                .last_scan
+                .is_some_and(|t| t.elapsed() >= START_MENU_RESCAN_COOLDOWN)
+        {
+            Action::AsyncRefresh
+        } else {
+            Action::Miss
         }
+    };
+
+    match action {
+        Action::Hit(hit) => Some(hit),
+        Action::SyncFirstScan => {
+            let map = scan_start_menu_aumids();
+            let hit = map.get(&key).cloned();
+            if let Ok(mut index) = lock.lock() {
+                index.exe_to_aumid = map;
+                index.last_scan = Some(Instant::now());
+                index.scanning = false;
+            }
+            hit
+        }
+        Action::AsyncRefresh => {
+            warm_aumid_index_async();
+            None
+        }
+        Action::Miss => None,
     }
-    None
 }
 
 fn scan_start_menu_aumids() -> HashMap<String, String> {

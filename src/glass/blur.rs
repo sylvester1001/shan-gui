@@ -129,6 +129,25 @@ impl DualKawaseBlur {
         self.width == width && self.height == height
     }
 
+    /// Reallocates only the intermediate render targets for a new plate size while
+    /// preserving the compiled vertex/pixel shaders and constant buffer (zero `D3DCompile`).
+    pub fn resize(&mut self, width: u32, height: u32, format: DXGI_FORMAT) -> Result<()> {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.width == width && self.height == height && self.format == format {
+            return Ok(());
+        }
+        let (half_a, half_b, output) = create_targets(&self.device, width, height, format)?;
+        self.width = width;
+        self.height = height;
+        self.format = format;
+        self.scratch_full = None;
+        self.half_a = half_a;
+        self.half_b = half_b;
+        self.output = output;
+        Ok(())
+    }
+
     pub fn output_srv(&self) -> &ID3D11ShaderResourceView {
         &self.output.srv
     }

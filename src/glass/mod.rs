@@ -889,6 +889,10 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 CaptureMode::Yield { .. } => lw.poll_new_gui_process(fx_tick_now, true),
             });
             let prev_mode = wgc_lifecycle.mode();
+            let defer_wgc_for_menu_open = matches!(wgc_lifecycle.mode(), CaptureMode::Asleep)
+                && menu_open
+                && menu_fading
+                && capture.plate_covered_by_strip_cache();
             let action = wgc_lifecycle.step(
                 fx_tick_now,
                 LifecycleInputs {
@@ -896,7 +900,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     new_gui_process: detected_proc.is_some(),
                     foreground_window_changed: fg_changed,
                     bar_overlap,
-                    menu_active: menu_open,
+                    menu_active: menu_open && !defer_wgc_for_menu_open,
                     wake_signal,
                     fx_active,
                     // Never allow WGC to transition into `Asleep` before a real captured

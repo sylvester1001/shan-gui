@@ -268,6 +268,8 @@ fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
             return;
         };
         let _ = ready_tx.send(host.0 as isize);
+        // Pre-initialize COM + DirectWrite on the menu host thread while idle at startup.
+        text::warm_draw_context();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -275,6 +277,16 @@ fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Pre-spawns `glass-menu-host` and initializes its DirectWrite context in the background
+/// at startup so the very first right-click never pays thread/DirectWrite cold start.
+pub(crate) fn warm_host_async() {
+    let _ = std::thread::Builder::new()
+        .name("glass-menu-warm".to_string())
+        .spawn(|| {
+            let _ = ensure_host_hwnd();
+        });
 }
 
 unsafe extern "system" fn host_wndproc(
