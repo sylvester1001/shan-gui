@@ -117,57 +117,52 @@ fn normalize_exe_path(path: &str) -> String {
     joined
 }
 
-/// Context-menu rows for one track slot. Window actions stay in the existing
-/// order; pin and launch rows sit after them.
+/// Context-menu rows for one track slot or single preview window card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackMenuAction {
     RestoreOrMaximize,
     Minimize,
-    Close,
     OpenNew,
     Pin,
     Unpin,
-    ActivateWindow(usize),
-    MinimizeAll,
+    Close,
     CloseAll,
     Separator,
 }
 
+/// Native Windows 11 taskbar app footer order:
+/// `[App Name (OpenNew)]`, `[Pin / Unpin]`, `[Close / CloseAll]` (always at the very bottom).
 pub fn track_menu_actions(
     pinned: bool,
     can_launch: bool,
     window_count: usize,
 ) -> Vec<TrackMenuAction> {
     let mut actions = Vec::new();
-    if window_count > 1 {
-        for index in 0..window_count {
-            actions.push(TrackMenuAction::ActivateWindow(index));
-        }
-        actions.push(TrackMenuAction::Separator);
-        actions.push(TrackMenuAction::MinimizeAll);
-        actions.push(TrackMenuAction::CloseAll);
-    } else if window_count == 1 {
-        actions.push(TrackMenuAction::RestoreOrMaximize);
-        actions.push(TrackMenuAction::Minimize);
-        actions.push(TrackMenuAction::Close);
-    }
-
-    let mut tail = Vec::new();
-    if window_count > 0 && can_launch {
-        tail.push(TrackMenuAction::OpenNew);
+    if can_launch {
+        actions.push(TrackMenuAction::OpenNew);
     }
     if pinned {
-        tail.push(TrackMenuAction::Unpin);
+        actions.push(TrackMenuAction::Unpin);
     } else if can_launch {
-        tail.push(TrackMenuAction::Pin);
+        actions.push(TrackMenuAction::Pin);
     }
-    if !tail.is_empty() {
-        if !actions.is_empty() {
-            actions.push(TrackMenuAction::Separator);
-        }
-        actions.extend(tail);
+    if window_count == 1 {
+        actions.push(TrackMenuAction::Close);
+    } else if window_count > 1 {
+        actions.push(TrackMenuAction::CloseAll);
     }
     actions
+}
+
+/// Native Windows 11 right-click menu on a single window thumbnail inside the hover preview:
+/// `Restore/Maximize`, `Minimize`, separator, `Close` (always at the very bottom).
+pub fn preview_window_menu_actions() -> Vec<TrackMenuAction> {
+    vec![
+        TrackMenuAction::RestoreOrMaximize,
+        TrackMenuAction::Minimize,
+        TrackMenuAction::Separator,
+        TrackMenuAction::Close,
+    ]
 }
 
 pub fn track_summary(track: &[TrackEntry]) -> String {
@@ -587,45 +582,34 @@ mod tests {
     }
 
     #[test]
-    fn track_menu_lists_pin_actions_after_window_actions() {
+    fn track_menu_matches_native_win11_footer_with_close_always_last() {
         use TrackMenuAction::{
-            ActivateWindow, Close, CloseAll, Minimize, MinimizeAll, OpenNew, Pin,
-            RestoreOrMaximize, Separator, Unpin,
+            Close, CloseAll, Minimize, OpenNew, Pin, RestoreOrMaximize, Separator, Unpin,
         };
 
-        assert_eq!(track_menu_actions(true, true, 0), vec![Unpin]);
+        assert_eq!(track_menu_actions(true, true, 0), vec![OpenNew, Unpin]);
         assert_eq!(
             track_menu_actions(true, true, 1),
-            vec![
-                RestoreOrMaximize,
-                Minimize,
-                Close,
-                Separator,
-                OpenNew,
-                Unpin
-            ]
+            vec![OpenNew, Unpin, Close]
         );
         assert_eq!(
             track_menu_actions(false, true, 1),
-            vec![RestoreOrMaximize, Minimize, Close, Separator, OpenNew, Pin]
+            vec![OpenNew, Pin, Close]
         );
-        assert_eq!(
-            track_menu_actions(false, false, 1),
-            vec![RestoreOrMaximize, Minimize, Close]
-        );
+        assert_eq!(track_menu_actions(false, false, 1), vec![Close]);
         assert_eq!(
             track_menu_actions(false, true, 2),
-            vec![
-                ActivateWindow(0),
-                ActivateWindow(1),
-                Separator,
-                MinimizeAll,
-                CloseAll,
-                Separator,
-                OpenNew,
-                Pin,
-            ]
+            vec![OpenNew, Pin, CloseAll]
+        );
+        assert_eq!(
+            track_menu_actions(true, true, 3),
+            vec![OpenNew, Unpin, CloseAll]
         );
         assert!(track_menu_actions(false, false, 0).is_empty());
+
+        assert_eq!(
+            preview_window_menu_actions(),
+            vec![RestoreOrMaximize, Minimize, Separator, Close]
+        );
     }
 }

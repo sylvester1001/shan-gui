@@ -11,5 +11,5 @@ pub use order::{
 };
 pub use track::{
     TrackMenuAction, apply_pin, apply_unpin, can_launch, launch_config_from_windows,
-    merge_pinned_and_running, track_menu_actions, track_summary,
+    merge_pinned_and_running, preview_window_menu_actions, track_menu_actions, track_summary,
 };

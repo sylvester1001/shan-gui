@@ -15,7 +15,7 @@ use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
         hover_tip,
-        menu::{AppContextMenu, request_app_context_menu},
+        menu::{AppContextMenu, ContextMenuKind, request_app_context_menu},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
         pins::{
             TrackMode, VisualSlot, can_launch, launch_config_from_windows,
@@ -393,7 +393,7 @@ impl IslandUiView {
                 app_icon,
                 aumid,
                 exe_path,
-                include_jump_list: true,
+                kind: ContextMenuKind::TaskbarApp,
             },
             anchor,
             self.menu_look(),

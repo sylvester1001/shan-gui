@@ -65,7 +65,7 @@ use crate::config::{BarConfig, PinnedAppConfig};
 use crate::glass::bridge::{self, HoverGlowTarget, PlateRequest};
 use crate::layout::PhysRect;
 use crate::taskbar::menu::place::{MenuAnchor, inflate};
-use crate::taskbar::menu::{AppContextMenu, request_app_context_menu};
+use crate::taskbar::menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 use crate::taskbar::tasks::{WindowAction, activate_window_foreground, perform_action};
 use crate::theme::MenuLook;
 
@@ -1138,7 +1138,7 @@ fn on_hit_right_click(state: &mut HostState, lx: i32, ly: i32) -> Option<Deferre
         app_icon: win.icon,
         aumid: None,
         exe_path: None,
-        include_jump_list: false,
+        kind: ContextMenuKind::PreviewWindow,
     };
     let anchor = active.target.anchor;
     let look = active.target.look.clone();
