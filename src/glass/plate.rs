@@ -536,10 +536,12 @@ impl PlatePhase {
 }
 
 /// Apple iOS 26 / macOS Tahoe Liquid Glass menu spring & optical lens constants.
-const LIQUID_OPEN_DURATION_SEC: f32 = 0.27;
-const LIQUID_OPEN_BOUNCE: f32 = 0.16;
-const LIQUID_CLOSE_DURATION_SEC: f32 = 0.19;
-const LIQUID_CLOSE_BOUNCE: f32 = 0.05;
+/// Tuned to the silky-yet-crisp sweet spot (~230ms open/morph, ~170ms close) so per-frame
+/// motion stays fluid without a lingering tail.
+const LIQUID_OPEN_DURATION_SEC: f32 = 0.23;
+const LIQUID_OPEN_BOUNCE: f32 = 0.13;
+const LIQUID_CLOSE_DURATION_SEC: f32 = 0.17;
+const LIQUID_CLOSE_BOUNCE: f32 = 0.04;
 const LIQUID_LEAD_EXP: f32 = 1.60;
 const LIQUID_FOLLOW_EXP: f32 = 1.40;
 /// Keeps the expanding/closing menu genuinely droplet-round before relaxing into card corners.
@@ -672,7 +674,7 @@ impl Spring1D {
     }
 
     fn is_settled(self, target: f32) -> bool {
-        (self.x - target).abs() < 0.0008 && self.v.abs() < 0.004
+        (self.x - target).abs() < 0.0008 && self.v.abs() < 0.006
     }
 }
 
@@ -822,6 +824,9 @@ impl LiquidMotion {
         self.move_dir = [0.0, -1.0];
         self.spring = Spring1D { x: 0.0, v: 0.0 };
         self.moving = true;
+        // Advance one 8ms half-frame immediately so frame 0 renders the emerging liquid
+        // droplet on the very first VSync instead of spending a full VSync at opacity 0.
+        self.step_dt(request.scale, 0.008);
         self.last_tick = std::time::Instant::now();
         self.canvas_plate
     }
@@ -932,29 +937,29 @@ impl LiquidMotion {
             },
             MotionMode::LiquidOpen => {
                 let pc = self.spring.x.clamp(0.0, 1.0);
-                let plate_opacity = smoothstep_f32(0.0, 0.14, pc);
+                let plate_opacity = smoothstep_f32(0.0, 0.12, pc);
                 let energy = if self.moving {
-                    1.0 - smoothstep_f32(0.18, 0.92, pc)
+                    1.0 - smoothstep_f32(0.14, 0.88, pc)
                 } else {
                     0.0
                 };
                 let new_a = if self.moving {
-                    smoothstep_f32(0.10, 0.78, pc)
+                    smoothstep_f32(0.08, 0.74, pc)
                 } else {
                     1.0
                 };
                 let new_blur_px = if self.moving {
-                    (1.0 - smoothstep_f32(0.15, 0.88, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
+                    (1.0 - smoothstep_f32(0.12, 0.84, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
                 } else {
                     0.0
                 };
                 let new_scale = if self.moving {
-                    lerp_f32(0.74, 1.0, smoothstep_f32(0.0, 0.90, pc))
+                    lerp_f32(0.76, 1.0, smoothstep_f32(0.0, 0.88, pc))
                 } else {
                     1.0
                 };
                 let ride_y = if self.moving {
-                    (1.0 - new_a) * 10.0 * scale
+                    (1.0 - new_a) * 9.0 * scale
                 } else {
                     0.0
                 };
@@ -978,12 +983,12 @@ impl LiquidMotion {
                 let energy = if self.moving {
                     (pc * std::f32::consts::PI)
                         .sin()
-                        .max((1.0 - smoothstep_f32(0.25, 0.92, pc)) * 0.85)
+                        .max((1.0 - smoothstep_f32(0.20, 0.88, pc)) * 0.85)
                 } else {
                     0.0
                 };
                 let old_a = if self.moving {
-                    1.0 - smoothstep_f32(0.0, 0.30, pc)
+                    1.0 - smoothstep_f32(0.0, 0.28, pc)
                 } else {
                     0.0
                 };
@@ -998,12 +1003,12 @@ impl LiquidMotion {
                 ];
 
                 let new_a = if self.moving {
-                    smoothstep_f32(0.20, 0.84, pc)
+                    smoothstep_f32(0.18, 0.80, pc)
                 } else {
                     1.0
                 };
                 let new_blur_px = if self.moving {
-                    (1.0 - smoothstep_f32(0.20, 0.88, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
+                    (1.0 - smoothstep_f32(0.18, 0.85, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
                 } else {
                     0.0
                 };
@@ -1041,17 +1046,17 @@ impl LiquidMotion {
             MotionMode::LiquidClose => {
                 let pc = self.spring.x.clamp(0.0, 1.0);
                 let energy = if self.moving {
-                    smoothstep_f32(0.0, 0.45, pc)
+                    smoothstep_f32(0.0, 0.42, pc)
                 } else {
                     0.0
                 };
                 let plate_opacity = if self.moving {
-                    1.0 - smoothstep_f32(0.32, 0.92, pc)
+                    1.0 - smoothstep_f32(0.26, 0.90, pc)
                 } else {
                     0.0
                 };
                 let out_a = if self.moving {
-                    1.0 - smoothstep_f32(0.0, 0.42, pc)
+                    1.0 - smoothstep_f32(0.0, 0.36, pc)
                 } else {
                     0.0
                 };
@@ -2415,9 +2420,9 @@ mod tests {
         assert!(!plan.keep_prev_overlay);
         assert!(logic.is_fading());
 
-        // Mid-flight (~64ms into the 270ms spring): glass is pouring upward and content is
-        // softly focusing in with active optical rim refraction.
-        for _ in 0..4 {
+        // Mid-flight (~32ms into the crisp 190ms spring): glass is pouring upward and content
+        // is softly focusing in with active optical rim refraction.
+        for _ in 0..2 {
             logic.step_motion_dt(0.016);
         }
         let mid = logic.motion.eval_frame(&req, 1.0);
