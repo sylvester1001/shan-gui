@@ -13,17 +13,20 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::{
     Win32::{
         Foundation::{HGLOBAL, MAX_PATH, PROPERTYKEY, SIZE},
         Graphics::Gdi::DeleteObject,
-        Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
+        Storage::{
+            EnhancedStorage::PKEY_AppUserModel_ID,
+            FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, SearchPathW},
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree, CoUninitialize, IPersistStream, IStream, STGM_READ,
+                CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream, IStream, STGM_READ,
                 STGM_SHARE_DENY_WRITE, STGM_SHARE_EXCLUSIVE, STGM_TRANSACTED, STATFLAG_NONAME,
                 STATSTG,
                 StructuredStorage::{
@@ -143,13 +146,148 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
+const START_MENU_RESCAN_COOLDOWN: Duration = Duration::from_secs(60);
+
+struct StartMenuAumidIndex {
+    exe_to_aumid: HashMap<String, String>,
+    last_scan: Option<Instant>,
+}
+
+static START_MENU_AUMID_INDEX: OnceLock<Mutex<StartMenuAumidIndex>> = OnceLock::new();
+
+fn normalize_exe_lookup_key(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let clean = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    clean.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Resolves the `PKEY_AppUserModel_ID` declared by a Win32 app's Start Menu `.lnk` shortcut
+/// when its running HWND does not expose a window-level AUMID (e.g. Electron / GPUI apps using
+/// `SetCurrentProcessExplicitAppUserModelID`). Cached in memory with a 60s miss cooldown.
+fn start_menu_aumid_for_exe(exe_path: &str) -> Option<String> {
+    let key = normalize_exe_lookup_key(exe_path);
+    if key.is_empty() {
+        return None;
+    }
+    let lock = START_MENU_AUMID_INDEX.get_or_init(|| {
+        Mutex::new(StartMenuAumidIndex {
+            exe_to_aumid: HashMap::new(),
+            last_scan: None,
+        })
+    });
+    let mut index = lock.lock().ok()?;
+    if let Some(hit) = index.exe_to_aumid.get(&key) {
+        return Some(hit.clone());
+    }
+    let should_scan = index
+        .last_scan
+        .is_none_or(|t| t.elapsed() >= START_MENU_RESCAN_COOLDOWN);
+    if should_scan {
+        index.exe_to_aumid = scan_start_menu_aumids();
+        index.last_scan = Some(Instant::now());
+        if let Some(hit) = index.exe_to_aumid.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+fn scan_start_menu_aumids() -> HashMap<String, String> {
+    let _com = ComStaGuard::enter();
+    let mut map = HashMap::new();
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(programdata) = std::env::var_os("ProgramData") {
+        roots.push(
+            PathBuf::from(programdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    for root in roots {
+        collect_shortcut_aumids(&root, 0, &mut map);
+    }
+    map
+}
+
+fn collect_shortcut_aumids(dir: &Path, depth: usize, out: &mut HashMap<String, String>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_shortcut_aumids(&path, depth + 1, out);
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            if let Some((exe_key, aumid)) = read_shortcut_exe_and_aumid(&path) {
+                out.entry(exe_key).or_insert(aumid);
+            }
+        }
+    }
+}
+
+fn read_shortcut_exe_and_aumid(lnk_path: &Path) -> Option<(String, String)> {
+    let wide_lnk = encode_wide(lnk_path.to_str()?);
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
+
+        let store: IPropertyStore = link.cast().ok()?;
+        let mut pv = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let aumid = PropVariantToStringAlloc(&pv).ok().map(|p| take_pwstr(p));
+        let _ = PropVariantClear(&mut pv);
+        let aumid = aumid?.trim().to_string();
+        if aumid.is_empty() {
+            return None;
+        }
+
+        let mut path_buf = [0u16; MAX_PATH as usize];
+        let _ = link.GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
+        let target = expand_env_vars(&utf16_z_to_string(&path_buf));
+        let exe_key = normalize_exe_lookup_key(&target);
+        if exe_key.is_empty() {
+            return None;
+        }
+        Some((exe_key, aumid))
+    }
+}
+
 /// Reads and caches the Jump List sections for an application identified by optional
 /// `aumid` and/or `exe_path`. Safe to call from `glass-menu-host` (COM STA initialized automatically).
 pub fn load_jump_list(aumid: Option<&str>, exe_path: Option<&str>) -> Vec<JumpListSection> {
     let Some((auto_dir, custom_dir)) = recent_dirs() else {
         return Vec::new();
     };
-    let candidates = candidate_app_id_hashes(aumid, exe_path);
+    let explicit_aumid = aumid.map(str::trim).filter(|s| !s.is_empty());
+    let shortcut_aumid = if explicit_aumid.is_none() {
+        exe_path.and_then(start_menu_aumid_for_exe)
+    } else {
+        None
+    };
+    let effective_aumid = explicit_aumid.or(shortcut_aumid.as_deref());
+    let candidates = candidate_app_id_hashes(effective_aumid, exe_path);
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -458,7 +596,7 @@ fn resolve_auto_entry(stg: &IStorage, entry: &DestEntry) -> Option<JumpListItem>
     };
 
     if let Some(stream) = stream {
-        if let Some(mut item) = load_shell_link_from_stream(&stream, Some(&entry.path)) {
+        if let Some(mut item) = load_shell_link_from_stream(&stream, Some(&entry.path), false) {
             if item.title.is_empty() {
                 item.title = fallback_title_from_path(&entry.path);
             }
@@ -579,7 +717,7 @@ fn read_custom_destinations(path: &Path) -> Option<ParsedCustom> {
 
 fn load_custom_object(stream: &IStream, clsid: GUID) -> Option<JumpListItem> {
     if clsid == CLSID_SHELL_LINK {
-        load_shell_link_from_stream(stream, None)
+        load_shell_link_from_stream(stream, None, true)
     } else if clsid == CLSID_SHELL_ITEM {
         load_shell_item_from_stream(stream)
     } else {
@@ -621,7 +759,11 @@ fn load_shell_item_from_stream(stream: &IStream) -> Option<JumpListItem> {
     }
 }
 
-fn load_shell_link_from_stream(stream: &IStream, hint_path: Option<&str>) -> Option<JumpListItem> {
+fn load_shell_link_from_stream(
+    stream: &IStream,
+    hint_path: Option<&str>,
+    require_explicit_title: bool,
+) -> Option<JumpListItem> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistStream = link.cast().ok()?;
@@ -639,7 +781,7 @@ fn load_shell_link_from_stream(stream: &IStream, hint_path: Option<&str>) -> Opt
             }
         }
 
-        // 1. Read PKEY_Title (used by Custom Tasks, Firefox, Cursor, etc.).
+        // 1. Read PKEY_Title (required by Windows Shell for CustomDestinations IShellLink entries).
         let prop_title = link
             .cast::<IPropertyStore>()
             .ok()
@@ -650,7 +792,11 @@ fn load_shell_link_from_stream(stream: &IStream, hint_path: Option<&str>) -> Opt
                 raw
             })
             .map(|s| resolve_indirect_string(&s))
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
+
+        if require_explicit_title && prop_title.is_none() {
+            return None;
+        }
 
         // 2. Read raw target path, arguments, working dir, icon location, and IDList.
         let mut path_buf = [0u16; MAX_PATH as usize];
@@ -830,11 +976,8 @@ fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Op
     }
 
     let extracted = if let Some(icon_p) = explicit_icon {
-        if !is_network_path(icon_p) && Path::new(icon_p).is_file() {
-            extract_resource_icon(icon_p, icon_index)
-        } else {
-            None
-        }
+        resolve_icon_resource_path(icon_p)
+            .and_then(|resolved| extract_resource_icon(&resolved, icon_index))
     } else if !path.is_empty() {
         extract_shell_file_icon(path)
     } else {
@@ -848,6 +991,26 @@ fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Op
         cache.insert(cache_key, extracted.clone());
     }
     extracted
+}
+
+/// Resolves an explicit icon resource path for `ExtractIconExW`, expanding bare system
+/// filenames (like `"explorer.exe"` or `"shell32.dll"`) via Win32 `SearchPathW`.
+fn resolve_icon_resource_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || is_network_path(trimmed) {
+        return None;
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        return Path::new(trimmed).is_file().then(|| trimmed.to_string());
+    }
+    let wide = encode_wide(trimmed);
+    let mut buf = [0u16; MAX_PATH as usize];
+    let len = unsafe { SearchPathW(None, PCWSTR(wide.as_ptr()), None, Some(&mut buf), None) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return None;
+    }
+    let found = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&found).is_file().then_some(found)
 }
 
 fn extract_resource_icon(file_path: &str, index: i32) -> Option<PreviewIcon> {
@@ -1215,5 +1378,53 @@ mod tests {
             parsed_any > 0,
             "At least one installed app CustomDestinations file should yield categories or tasks"
         );
+    }
+
+    #[test]
+    fn bare_system_icon_name_resolves_via_search_path() {
+        let resolved = resolve_icon_resource_path("explorer.exe");
+        assert!(
+            resolved
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(r"\explorer.exe")),
+            "expected SearchPathW to resolve explorer.exe, got {resolved:?}"
+        );
+        let icon = icon_for_path("", Some("explorer.exe"), 0);
+        assert!(icon.is_some(), "bare explorer.exe icon 0 should extract cleanly");
+    }
+
+    #[test]
+    fn start_menu_aumid_lookup_loads_installed_app_jump_lists_cleanly() {
+        // Exercise Start Menu `.lnk` -> AUMID resolution on installed apps if present on this machine.
+        for exe in [r"E:\Cursor\cursor\Cursor.exe", r"D:\Zed\Zed.exe"] {
+            if !Path::new(exe).is_file() {
+                continue;
+            }
+            let aumid = start_menu_aumid_for_exe(exe);
+            assert!(
+                aumid.is_some(),
+                "expected Start Menu shortcut AUMID for installed {exe}"
+            );
+            let sections = load_jump_list(None, Some(exe));
+            assert!(
+                !sections.is_empty(),
+                "expected non-empty Jump List sections for {exe} (aumid={aumid:?})"
+            );
+            for sec in &sections {
+                for item in &sec.items {
+                    assert!(
+                        !item.title.eq_ignore_ascii_case("zed.exe"),
+                        "empty-title CustomDestination entry should never fall back to Zed.exe"
+                    );
+                    if sec.title == "Recent Folders" {
+                        assert!(
+                            item.icon.is_some(),
+                            "Recent Folders item '{}' should resolve its icon",
+                            item.title
+                        );
+                    }
+                }
+            }
+        }
     }
 }
