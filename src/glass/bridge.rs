@@ -29,6 +29,12 @@ pub fn current_theme() -> GlassThemeKind {
     GlassThemeKind::from_u8(BAR_THEME.load(Ordering::Acquire))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupKind {
+    Menu,
+    Preview,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PlateRequest {
     /// Glass window, larger than the menu by the shadow pad.
@@ -41,6 +47,10 @@ pub struct PlateRequest {
     pub material: Material,
     /// Invisible hit-test / keyboard input window. The plate stays directly beneath it.
     pub content_hwnd: isize,
+    /// Distinguishes context menus (which use liquid spring open/morph/close) from hover previews.
+    pub kind: PopupKind,
+    /// Optional taskbar button / click anchor in physical screen coordinates for liquid open/close.
+    pub anchor: Option<PhysRect>,
 }
 
 #[derive(Clone)]
@@ -264,6 +274,8 @@ mod tests {
             scale: 1.0,
             material: crate::theme::light(),
             content_hwnd: 0,
+            kind: PopupKind::Menu,
+            anchor: None,
         }
     }
 

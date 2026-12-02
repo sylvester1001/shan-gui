@@ -119,6 +119,7 @@ pub(super) enum PreviewCommand {
         look: MenuLook,
     },
     HideNow,
+    HandoffToMenu,
 }
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
@@ -136,7 +137,7 @@ pub(super) fn post_command(cmd: PreviewCommand) {
     if let Ok(mut q) = COMMAND_QUEUE.lock() {
         // Coalesce redundant commands to keep UI responsiveness crisp under rapid mouse sweeps.
         match &cmd {
-            PreviewCommand::HideNow => q.clear(),
+            PreviewCommand::HideNow | PreviewCommand::HandoffToMenu => q.clear(),
             PreviewCommand::HoverEnter(_) => {
                 q.retain(|existing| {
                     !matches!(
@@ -423,6 +424,7 @@ struct ActivePreview {
     opened_by_click: bool,
     hide_armed: bool,
     closing_since: Option<Instant>,
+    handoff_since: Option<Instant>,
     prev_lbtn: bool,
     prev_rbtn: bool,
 }
@@ -767,6 +769,9 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
         PreviewCommand::HideNow => {
             hide_immediately(state);
         }
+        PreviewCommand::HandoffToMenu => {
+            start_handoff_fade(state);
+        }
     }
 }
 
@@ -933,6 +938,8 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
             scale: layout.scale,
             material: target.look.material,
             content_hwnd: state.hit_hwnd.0 as isize,
+            kind: bridge::PopupKind::Preview,
+            anchor: Some(target.anchor.button),
         },
         width,
         height,
@@ -958,6 +965,7 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
         opened_by_click,
         hide_armed: false,
         closing_since: None,
+        handoff_since: None,
         prev_lbtn,
         prev_rbtn,
     });
@@ -1254,10 +1262,26 @@ fn on_tick(state: &mut HostState) {
         return;
     }
 
+    if let Some(since) = active.handoff_since {
+        // Fast, silky 65ms thumbnail dissolve synced with the morph's 0%->25% old-content exit
+        // so the preview interior never pops abruptly into an empty transparent hole.
+        const HANDOFF_FADE_MS: f32 = 65.0;
+        let t = (since.elapsed().as_secs_f32() * 1000.0 / HANDOFF_FADE_MS).clamp(0.0, 1.0);
+        let alpha = ((1.0 - t) * (1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+        for thumb in &mut state.thumbs {
+            thumb.set_alpha(alpha);
+        }
+        if t >= 1.0 {
+            finish_hide(state);
+        }
+        return;
+    }
+
     // If `GlassPlate` generation was superseded by another popup (e.g. a context menu
-    // finished rasterizing and took over the plate), detach thumbnails immediately.
+    // finished rasterizing and took over the plate), smoothly dissolve thumbnails without
+    // sending a stale close signal back to `GlassPlate`.
     if active.closing_since.is_none() && bridge::is_closing_for(active.generation) {
-        hide_immediately(state);
+        start_handoff_fade(state);
         return;
     }
 
@@ -1371,6 +1395,30 @@ fn start_fade_close(state: &mut HostState) {
     // Keep `hit_hwnd` alive (click-through via `WM_NCHITTEST -> HTTRANSPARENT`) until
     // `finish_hide` so `GlassPlate` never loses its Z-order anchor mid-fade.
     PREVIEW_OPEN.store(false, Ordering::Release);
+}
+
+fn start_handoff_fade(state: &mut HostState) {
+    state.pending_open = None;
+    unsafe {
+        let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
+        let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
+        let _ = ShowWindow(state.hit_hwnd, SW_HIDE);
+    }
+    PREVIEW_OPEN.store(false, Ordering::Release);
+    let Some(active) = state.active.as_mut() else {
+        return;
+    };
+    if active.handoff_since.is_some() {
+        return;
+    }
+    if state.thumbs.iter().all(|t| !t.visible) {
+        finish_hide(state);
+        return;
+    }
+    active.handoff_since = Some(Instant::now());
+    unsafe {
+        let _ = SetTimer(Some(state.host_hwnd), TIMER_TICK, 8, None);
+    }
 }
 
 fn hide_immediately(state: &mut HostState) {

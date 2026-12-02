@@ -123,6 +123,8 @@ fn build_glass_cb(
         opacity: 1.0,
         noise: 0.0,
         legibility_mode: 0.0,
+        center_offset: [0.0, 0.0],
+        _pad0: [0.0, 0.0],
     };
     apply_params_to_cb(&mut cb, p, scale, false, bridge::current_theme());
     cb
@@ -976,9 +978,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             last_theme = theme_kind;
         }
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
-        // When click FX is running and we have a DWM-paced frame waitable, poll capture
-        // non-blockingly so particle motion locks smoothly to display refresh rate.
-        let cap_timeout = if fx_active && !renderer.waitable_obj.is_invalid() {
+        // When click FX or liquid popup motion is running, poll capture non-blockingly so
+        // animation frames lock smoothly to the display refresh rate via DWM pacing.
+        let cap_timeout = if (fx_active && !renderer.waitable_obj.is_invalid()) || menu_fading {
             0
         } else if fast_poll || theme_changed {
             8
@@ -1119,6 +1121,15 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         if menu_fading || cap.updated || menu_plate.needs_redraw() {
             diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
             menu_plate.draw(&renderer, &capture, &cb);
+            // Pace active popup spring/morph motion cleanly to DWM VSync when the main
+            // bar did not already pace this frame, preventing both polling jitter and spin.
+            if menu_fading && !should_render {
+                if matches!(wgc_lifecycle.mode(), CaptureMode::Yield { .. }) {
+                    std::thread::sleep(Duration::from_millis(8));
+                } else {
+                    let _ = unsafe { DwmFlush() };
+                }
+            }
         }
 
         latency::maybe_log();

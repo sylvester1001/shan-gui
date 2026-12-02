@@ -664,7 +664,8 @@ impl IslandUiView {
                 MouseButton::Right,
                 cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                     cx.stop_propagation();
-                    crate::taskbar::preview::hide_now();
+                    // Keep any open hover preview alive until `glass_menu` rasterizes and
+                    // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
                     view.open_track_menu(
                         menu_pin.clone(),
                         std::slice::from_ref(&menu_window),
@@ -765,7 +766,8 @@ impl IslandUiView {
             cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                 cx.stop_propagation();
                 hover_tip::hide_now();
-                crate::taskbar::preview::hide_now();
+                // Keep any open hover preview alive until `glass_menu` rasterizes and
+                // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
                 view.open_track_menu(
                     menu_pin.clone(),
                     &menu_windows,

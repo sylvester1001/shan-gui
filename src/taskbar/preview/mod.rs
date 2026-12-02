@@ -94,9 +94,16 @@ pub fn sync_live(windows: &[TaskWindowItem], look: MenuLook) {
     });
 }
 
-/// Immediately dismiss any pending or visible preview (e.g., on right-click, drag, click, fullscreen).
+/// Immediately dismiss any pending or visible preview (e.g., on drag, click, fullscreen).
 pub fn hide_now() {
     host::post_command(host::PreviewCommand::HideNow);
+}
+
+/// Smoothly hand off an active preview to a newly published context menu on the shared
+/// `GlassPlate`: hides preview hit-testing immediately and dissolves DWM thumbnails over
+/// ~65ms without sending a close signal to the glass plate.
+pub fn handoff_to_menu() {
+    host::post_command(host::PreviewCommand::HandoffToMenu);
 }
 
 /// Returns true while a hover preview panel is open.

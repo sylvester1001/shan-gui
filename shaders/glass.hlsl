@@ -35,6 +35,8 @@ cbuffer GlassParamsCB : register(b0) {
     float opacity;
     float noise;
     float legibility_mode;
+    float2 center_offset;
+    float2 _pad0;
 };
 
 float4 fade(float4 c) {
@@ -101,7 +103,7 @@ float3 sampleBackdropAt(float2 p_sample, float sharp_weight) {
 
 float4 ps_main(VSOut inp) : SV_Target {
     float2 p = inp.pos.xy;
-    float2 center = win_size * 0.5;
+    float2 center = win_size * 0.5 + center_offset;
     float2 rel = p - center;
     float cp = max(corner_power, 2.0);
     float d = sdSquircleBox(rel, half_size, corner_radius, cp);

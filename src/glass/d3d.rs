@@ -79,6 +79,10 @@ pub struct GlassParamsCb {
     pub noise: f32,
     /// Optical legibility protection: `< 0` dark-glass highlight compression, `> 0` light-glass shadow lift.
     pub legibility_mode: f32,
+    /// Offset of the glass capsule center relative to `win_size * 0.5` in physical px.
+    /// The bar passes `[0.0, 0.0]`; `GlassPlate` animates this during liquid open/morph/close.
+    pub center_offset: [f32; 2],
+    pub _pad0: [f32; 2],
 }
 
 pub struct D3DGlassRenderer {

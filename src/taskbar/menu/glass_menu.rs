@@ -551,9 +551,9 @@ fn show_menu(req: OpenRequest) -> Result<()> {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
 
-        // Atomically hand off from any active hover preview right as the rasterized menu
-        // replaces the shared `GlassPlate` so thumbnails never vanish ahead of the glass.
-        crate::taskbar::preview::hide_now();
+        // Publish the new menu onto the shared `GlassPlate` FIRST so any active hover
+        // preview stays live (`prev_opacity == 1.0`) and triggers a continuous liquid
+        // morph, then dissolve preview thumbnails without sending a stale close signal.
         let generation = bridge::publish_open_with_overlay(
             PlateRequest {
                 plate,
@@ -563,11 +563,14 @@ fn show_menu(req: OpenRequest) -> Result<()> {
                 scale,
                 content_hwnd: raw_hwnd,
                 material,
+                kind: bridge::PopupKind::Menu,
+                anchor: Some(anchor.button),
             },
             width,
             height,
             initial_pixels,
         );
+        crate::taskbar::preview::handoff_to_menu();
 
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let set_fg_ret = SetForegroundWindow(hwnd).as_bool();
