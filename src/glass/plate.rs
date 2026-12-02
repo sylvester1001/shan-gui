@@ -438,11 +438,20 @@ impl PlateLogic {
     }
 
     fn start_open(&mut self, request: PlateRequest) {
+        let switched_popup = self
+            .phase
+            .request()
+            .is_some_and(|prev| prev.content_hwnd != request.content_hwnd);
         self.phase = PlatePhase::Active {
             request,
             last_drawn_opacity: -1.0,
         };
         self.overlay_dirty = true;
+        if switched_popup {
+            // Switching between distinct popups (e.g. hover preview -> context menu)
+            // starts a clean 0 -> 1 fade-in instead of snapping at the prior plate's opacity.
+            self.clock = FadeClock::idle();
+        }
         self.clock.retarget(1.0, DEFAULT_FADE);
     }
 
@@ -964,6 +973,12 @@ impl GlassPlate {
     }
 
     fn place_under_menu(&self) {
+        // Never alter Z-order while fading out: if the popup's content/hit carrier hides
+        // before the fade completes, falling back to `HWND_TOPMOST` would yank the glass
+        // plate above fading DWM thumbnails and cause a mid-fade flicker.
+        if self.logic.phase.is_closing() {
+            return;
+        }
         let Some(plate) = self.hwnd else {
             return;
         };

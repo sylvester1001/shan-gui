@@ -36,7 +36,8 @@ const WM_APP_SYNC: u32 = 0x8001;
 const WM_APP_HIDE_NOW: u32 = 0x8002;
 const TIMER_SHOW: usize = 1;
 const TIMER_HIDE: usize = 2;
-const SHOW_DELAY_MS: u32 = 220;
+/// Matches Windows 11 native taskbar hover delay (`SPI_GETMOUSEHOVERTIME` = 400ms).
+const SHOW_DELAY_MS: u32 = 400;
 const HIDE_GRACE_MS: u32 = 90;
 
 #[derive(Default)]

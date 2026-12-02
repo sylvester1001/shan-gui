@@ -382,7 +382,6 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         return Ok(());
     }
     crate::taskbar::hover_tip::hide_now();
-    crate::taskbar::preview::hide_now();
 
     let (rows, on_select) = match payload {
         OpenPayload::Ready { rows, on_select } => (rows, on_select),
@@ -552,6 +551,9 @@ fn show_menu(req: OpenRequest) -> Result<()> {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
 
+        // Atomically hand off from any active hover preview right as the rasterized menu
+        // replaces the shared `GlassPlate` so thumbnails never vanish ahead of the glass.
+        crate::taskbar::preview::hide_now();
         let generation = bridge::publish_open_with_overlay(
             PlateRequest {
                 plate,

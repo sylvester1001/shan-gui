@@ -82,7 +82,8 @@ const TIMER_OPEN: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TICK: usize = 3;
 
-const OPEN_DELAY_MS: u32 = 220;
+/// Matches Windows 11 native taskbar thumbnail hover delay (`SPI_GETMOUSEHOVERTIME` = 400ms).
+const OPEN_DELAY_MS: u32 = 400;
 const HIDE_GRACE_MS: u32 = 180;
 const TICK_INTERVAL_MS: u32 = 16;
 const CLOSE_MAX_MS: u64 = 260;
@@ -242,15 +243,17 @@ impl ThumbWindow {
 
     fn detach(&mut self) {
         unsafe {
+            // Hide the carrier window BEFORE unregistering its DWM thumbnail so the
+            // dark GDI paint brush can never flash for a composition frame.
+            if self.visible {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.visible = false;
+            }
             if self.hthum != 0 {
                 let _ = DwmUnregisterThumbnail(self.hthum);
                 self.hthum = 0;
             }
             self.src_hwnd = 0;
-            if self.visible {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                self.visible = false;
-            }
             self.last_alpha = 0;
         }
     }
@@ -600,6 +603,19 @@ unsafe extern "system" fn hit_wndproc(
         return LRESULT(1);
     }
     match msg {
+        WM_NCHITTEST => {
+            let closing = HOST_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|s| s.active.as_ref())
+                    .is_some_and(|a| a.closing_since.is_some())
+            });
+            if closing {
+                LRESULT(HTTRANSPARENT as isize)
+            } else {
+                LRESULT(HTCLIENT as isize)
+            }
+        }
         WM_MOUSEMOVE => {
             track_leave(hwnd);
             let (lx, ly) = point_of(lparam);
@@ -1143,7 +1159,8 @@ fn on_hit_right_click(state: &mut HostState, lx: i32, ly: i32) -> Option<Deferre
     let anchor = active.target.anchor;
     let look = active.target.look.clone();
 
-    hide_immediately(state);
+    // Let `glass_menu` hand off atomically once the context menu is rasterized so
+    // thumbnails never vanish ahead of the glass plate (no empty-frame flash).
     Some(DeferredAction::OpenContextMenu { menu, anchor, look })
 }
 
@@ -1232,12 +1249,13 @@ fn on_tick(state: &mut HostState) {
     };
 
     // Immediate preemption if right-click menu took over or fullscreen activated.
-    if crate::taskbar::menu::is_open() || crate::taskbar::fullscreen::is_fullscreen_hidden() {
+    if crate::taskbar::fullscreen::is_fullscreen_hidden() {
         hide_immediately(state);
         return;
     }
 
-    // If `GlassPlate` generation was superseded by another popup, detach immediately.
+    // If `GlassPlate` generation was superseded by another popup (e.g. a context menu
+    // finished rasterizing and took over the plate), detach thumbnails immediately.
     if active.closing_since.is_none() && bridge::is_closing_for(active.generation) {
         hide_immediately(state);
         return;
@@ -1248,7 +1266,6 @@ fn on_tick(state: &mut HostState) {
     for thumb in &mut state.thumbs {
         thumb.set_alpha(alpha);
     }
-    ensure_thumbs_above_hit(&state.thumbs, state.hit_hwnd);
 
     if let Some(closing_since) = active.closing_since {
         if opacity <= 0.005 || closing_since.elapsed() >= Duration::from_millis(CLOSE_MAX_MS) {
@@ -1256,6 +1273,7 @@ fn on_tick(state: &mut HostState) {
         }
         return;
     }
+    ensure_thumbs_above_hit(&state.thumbs, state.hit_hwnd);
 
     // Escape key dismisses immediately.
     if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 } {
@@ -1350,10 +1368,8 @@ fn start_fade_close(state: &mut HostState) {
     }
     active.closing_since = Some(Instant::now());
     bridge::publish_close_if_gen(active.generation);
-    // Stop intercepting clicks immediately while glass + thumbnails fade out together.
-    unsafe {
-        let _ = ShowWindow(state.hit_hwnd, SW_HIDE);
-    }
+    // Keep `hit_hwnd` alive (click-through via `WM_NCHITTEST -> HTTRANSPARENT`) until
+    // `finish_hide` so `GlassPlate` never loses its Z-order anchor mid-fade.
     PREVIEW_OPEN.store(false, Ordering::Release);
 }
 
