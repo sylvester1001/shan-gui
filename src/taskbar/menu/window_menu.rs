@@ -260,7 +260,7 @@ fn run_menu_action(
         }
         TrackMenuAction::OpenNew => {
             if let Some(app) = launch {
-                log::info!("[pins] launch new window {}", app.name);
+                log::debug!("[pins] launch new window {}", app.name);
                 crate::taskbar::launch::launch(&app);
             }
         }

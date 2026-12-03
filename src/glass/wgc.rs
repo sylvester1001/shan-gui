@@ -181,7 +181,7 @@ impl WgcSession {
             .context("SetWindowExclusionList failed")?;
 
         session.StartCapture().context("StartCapture")?;
-        log::info!(
+        log::debug!(
             "WGC session started pool=free-threaded buffers=2 interval=1ms dirty=report-only cursor=off excluded_windows={window_count}"
         );
 

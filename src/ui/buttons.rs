@@ -213,7 +213,7 @@ impl IslandUiView {
         if self.drag.as_ref().is_none_or(|drag| !drag.dragging)
             && summary != self.last_track_summary
         {
-            log::info!(
+            log::debug!(
                 "[pins] track {summary} (restart baseline {})",
                 track_summary(&merged)
             );

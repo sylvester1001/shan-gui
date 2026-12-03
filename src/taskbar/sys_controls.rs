@@ -306,7 +306,7 @@ pub fn toggle_ime() {
                             std::thread::sleep(Duration::from_millis(50));
                             let after_imc = read_ime_label(own_hwnd);
                             if after_imc != before {
-                                log::info!("IME toggled via IMC_SETCONVERSIONMODE: {before} -> {after_imc}");
+                                log::debug!("IME toggled via IMC_SETCONVERSIONMODE: {before} -> {after_imc}");
                                 return;
                             }
                         }
@@ -317,7 +317,7 @@ pub fn toggle_ime() {
                     send_key_chord(&[VK_SHIFT]);
                     std::thread::sleep(Duration::from_millis(50));
                     let after_shift = read_ime_label(own_hwnd);
-                    log::info!("IME toggled via Shift tap: {before} -> {after_shift}");
+                    log::debug!("IME toggled via Shift tap: {before} -> {after_shift}");
                     if after_shift == before && GetKeyboardLayoutList(None) > 1 {
                         send_key_chord(&[VK_LWIN, VK_SPACE]);
                     }
@@ -327,7 +327,7 @@ pub fn toggle_ime() {
                 let count = GetKeyboardLayoutList(None);
                 if count > 1 {
                     send_key_chord(&[VK_LWIN, VK_SPACE]);
-                    log::info!("IME layout cycled via Win+Space (was {before})");
+                    log::debug!("IME layout cycled via Win+Space (was {before})");
                 }
             }
         })
