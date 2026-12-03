@@ -11,6 +11,7 @@ pub(crate) mod lifecycle;
 pub mod params;
 mod plate;
 mod probe;
+pub(crate) mod shaders;
 mod wgc;
 mod window;
 

@@ -1,13 +1,13 @@
 use crate::glass::params::FileMtimeWatcher;
+use crate::glass::shaders;
 use anyhow::{Context, Result, anyhow};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::{
-            Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
             Direct3D::{
                 D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
-                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BUFFER_DESC,
@@ -36,7 +36,7 @@ use windows::{
         },
         System::Threading::WaitForSingleObjectEx,
     },
-    core::{Interface, PCSTR, s},
+    core::Interface,
 };
 
 const FALLBACK_HLSL: &str = include_str!("../../shaders/glass.hlsl");
@@ -204,9 +204,16 @@ impl D3DGlassRenderer {
             comp_target.SetRoot(&comp_visual).context("SetRoot")?;
             comp_device.Commit().context("DComp Commit")?;
 
-            let shader_src = std::fs::read_to_string("shaders/glass.hlsl")
-                .unwrap_or_else(|_| FALLBACK_HLSL.to_string());
-            let (vs, ps) = compile_shaders(&device, &shader_src)?;
+            let (vs, ps) = shaders::load_or_compile_vs_ps(
+                &device,
+                "shaders/glass.hlsl",
+                FALLBACK_HLSL,
+                shaders::GLASS_VS_DXBC,
+                shaders::GLASS_PS_DXBC,
+                "vs_main",
+                "ps_main",
+                "glass",
+            )?;
 
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<GlassParamsCb>() as u32,
@@ -429,67 +436,18 @@ fn find_adapter_and_output_for_window(
     }
 }
 
-fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errs: Option<ID3DBlob> = None;
-        let res = D3DCompile(
-            src.as_ptr() as *const _,
-            src.len(),
-            s!("shaders/glass.hlsl"),
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errs),
-        );
-        if let Err(e) = res {
-            let msg = errs
-                .map(|b| {
-                    let slice = std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize(),
-                    );
-                    String::from_utf8_lossy(slice).into_owned()
-                })
-                .unwrap_or_else(|| format!("{e:?}"));
-            return Err(anyhow!("HLSL compile error ({}): {}", entry.display(), msg));
-        }
-        code.ok_or_else(|| anyhow!("D3DCompile returned null blob"))
-    }
-}
-
 fn compile_shaders(
     device: &ID3D11Device,
     src: &str,
 ) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
-    unsafe {
-        let vs_blob = compile_blob(src, s!("vs_main"), s!("vs_5_0"))?;
-        let ps_blob = compile_blob(src, s!("ps_main"), s!("ps_5_0"))?;
-
-        let vs_bytes = std::slice::from_raw_parts(
-            vs_blob.GetBufferPointer() as *const u8,
-            vs_blob.GetBufferSize(),
-        );
-        let ps_bytes = std::slice::from_raw_parts(
-            ps_blob.GetBufferPointer() as *const u8,
-            ps_blob.GetBufferSize(),
-        );
-
-        let mut vs = None;
-        device
-            .CreateVertexShader(vs_bytes, None, Some(&mut vs))
-            .context("CreateVertexShader")?;
-        let mut ps = None;
-        device
-            .CreatePixelShader(ps_bytes, None, Some(&mut ps))
-            .context("CreatePixelShader")?;
-
-        Ok((vs.unwrap(), ps.unwrap()))
-    }
+    shaders::compile_vs_ps_dynamic(
+        device,
+        "shaders/glass.hlsl",
+        src,
+        "vs_main",
+        "ps_main",
+        "glass",
+    )
 }
 
 #[cfg(test)]
@@ -498,9 +456,9 @@ mod tests {
 
     #[test]
     fn glass_hlsl_compiles_cleanly() {
-        compile_blob(FALLBACK_HLSL, s!("vs_main"), s!("vs_5_0"))
+        shaders::compile_hlsl_dynamic("shaders/glass.hlsl", FALLBACK_HLSL, "vs_main", "vs_5_0")
             .expect("glass.hlsl vs_main should compile");
-        compile_blob(FALLBACK_HLSL, s!("ps_main"), s!("ps_5_0"))
+        shaders::compile_hlsl_dynamic("shaders/glass.hlsl", FALLBACK_HLSL, "ps_main", "ps_5_0")
             .expect("glass.hlsl ps_main should compile");
     }
 }
