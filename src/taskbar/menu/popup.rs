@@ -1,4 +1,4 @@
-//! Menu-slot coordination and label helpers shared by glass menus.
+//! Menu-slot coordination shared by glass menus.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6,16 +6,6 @@ use super::diag;
 
 static NEXT_MENU_TOKEN: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MENU_TOKEN: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn truncate_menu_label(label: &str, max_chars: usize) -> String {
-    let mut chars = label.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}...")
-    } else {
-        prefix
-    }
-}
 
 /// Immediately claims ownership for a new glass menu request without blocking
 /// the GPUI UI thread or allowing a stale token to starve later clicks.

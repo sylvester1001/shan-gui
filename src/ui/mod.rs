@@ -164,6 +164,8 @@ impl IslandUiView {
                 }
                 start_status_sampler(ui_hwnd_raw);
                 crate::taskbar::tray_probe::spawn_tray_probe_once();
+                crate::taskbar::jumplist::warm_aumid_index_async();
+                crate::taskbar::menu::warm_host_async();
                 let _ = this.update(cx, |view, cx| {
                     view.refresh_windows();
                     view.refresh_system_status();

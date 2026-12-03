@@ -8,7 +8,7 @@ mod control;
 mod elevation;
 mod enumerate;
 mod foreground;
-mod icons;
+pub(crate) mod icons;
 mod identity;
 mod model;
 mod picture;

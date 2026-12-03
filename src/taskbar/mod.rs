@@ -2,6 +2,7 @@ pub mod flyout;
 pub mod launch;
 pub mod fullscreen;
 pub mod hover_tip;
+pub mod jumplist;
 pub mod menu;
 pub mod pinned;
 pub mod pins;

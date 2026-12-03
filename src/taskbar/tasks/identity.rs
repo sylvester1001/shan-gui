@@ -103,7 +103,7 @@ pub(super) fn query_window_identity(hwnd: HWND, class_name: &str) -> WindowIdent
     let pid = resolve_effective_pid(hwnd, class_name);
     let (exe_path, proc_aumid) = query_process_identity(pid);
     let is_packaged = proc_aumid.is_some();
-    let aumid = prop_aumid.or(proc_aumid);
+    let aumid = canonicalize_aumid(prop_aumid.or(proc_aumid), class_name, exe_path.as_deref());
 
     let app_key = aumid
         .as_deref()
@@ -118,6 +118,30 @@ pub(super) fn query_window_identity(hwnd: HWND, class_name: &str) -> WindowIdent
         exe_path,
         is_packaged,
     }
+}
+
+const EXPLORER_AUMID: &str = "Microsoft.Windows.Explorer";
+
+/// Synthesizes Windows's canonical Shell AUMID for built-in hosts (notably File Explorer
+/// `CabinetWClass` windows) that omit `PKEY_AppUserModel_ID` on their HWND so they always
+/// match their pinned slot in place instead of spawning a duplicate trailing entry.
+fn canonicalize_aumid(
+    aumid: Option<String>,
+    class_name: &str,
+    exe_path: Option<&str>,
+) -> Option<String> {
+    if aumid.is_some() {
+        return aumid;
+    }
+    let is_explorer_class = class_name.eq_ignore_ascii_case("CabinetWClass");
+    let is_explorer_exe = exe_path.is_some_and(|p| {
+        let lower = p.replace('/', "\\").to_ascii_lowercase();
+        lower == "explorer.exe" || lower.ends_with(r"\explorer.exe")
+    });
+    if is_explorer_class || is_explorer_exe {
+        return Some(EXPLORER_AUMID.to_string());
+    }
+    None
 }
 
 fn query_process_identity(pid: u32) -> (Option<String>, Option<String>) {
@@ -164,5 +188,34 @@ fn query_process_identity(pid: u32) -> (Option<String>, Option<String>) {
 
         let _ = windows::Win32::Foundation::CloseHandle(handle);
         (exe_path, proc_aumid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_aumid_assigns_explorer_for_cabinet_windows_without_aumid() {
+        assert_eq!(
+            canonicalize_aumid(None, "CabinetWClass", Some(r"C:\Windows\explorer.exe")),
+            Some("Microsoft.Windows.Explorer".to_string())
+        );
+        assert_eq!(
+            canonicalize_aumid(None, "CabinetWClass", None),
+            Some("Microsoft.Windows.Explorer".to_string())
+        );
+        assert_eq!(
+            canonicalize_aumid(
+                Some("Custom.App".to_string()),
+                "CabinetWClass",
+                Some(r"C:\Windows\explorer.exe"),
+            ),
+            Some("Custom.App".to_string())
+        );
+        assert_eq!(
+            canonicalize_aumid(None, "Notepad", Some(r"C:\Windows\notepad.exe")),
+            None
+        );
     }
 }

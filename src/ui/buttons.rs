@@ -15,7 +15,7 @@ use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
         hover_tip,
-        menu::{AppContextMenu, request_app_context_menu},
+        menu::{AppContextMenu, ContextMenuKind, request_app_context_menu},
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
         pins::{
             TrackMode, VisualSlot, can_launch, launch_config_from_windows,
@@ -213,7 +213,7 @@ impl IslandUiView {
         if self.drag.as_ref().is_none_or(|drag| !drag.dragging)
             && summary != self.last_track_summary
         {
-            log::info!(
+            log::debug!(
                 "[pins] track {summary} (restart baseline {})",
                 track_summary(&merged)
             );
@@ -352,6 +352,33 @@ impl IslandUiView {
             Some(_) => None,
             None => launch_config_from_windows(windows),
         };
+        let aumid = windows
+            .first()
+            .and_then(|w| w.aumid.clone())
+            .or_else(|| pinned.as_ref().and_then(|p| p.aumid.clone()))
+            .or_else(|| launch.as_ref().and_then(|l| l.aumid.clone()));
+        let exe_path = windows
+            .first()
+            .and_then(|w| w.exe_path.clone())
+            .or_else(|| pinned.as_ref().and_then(|p| p.exe_path.clone()))
+            .or_else(|| launch.as_ref().and_then(|l| l.exe_path.clone()));
+        let app_name = pinned
+            .as_ref()
+            .map(|p| p.name.clone())
+            .or_else(|| launch.as_ref().map(|l| l.name.clone()))
+            .unwrap_or_else(|| "打开新窗口".to_string());
+        let app_icon = windows
+            .first()
+            .and_then(|w| w.icon.as_ref())
+            .and_then(crate::taskbar::preview::icon_from_render_image)
+            .or_else(|| {
+                pinned
+                    .as_ref()
+                    .and_then(|p| self.pin_item(&p.id))
+                    .and_then(|item| item.icon)
+                    .as_ref()
+                    .and_then(crate::taskbar::preview::icon_from_render_image)
+            });
         request_app_context_menu(
             AppContextMenu {
                 config_path: self.config_watcher.config_path(),
@@ -362,6 +389,11 @@ impl IslandUiView {
                     .iter()
                     .map(|window| (window.hwnd_raw, window.title.clone(), window.is_active))
                     .collect(),
+                app_name,
+                app_icon,
+                aumid,
+                exe_path,
+                kind: ContextMenuKind::TaskbarApp,
             },
             anchor,
             self.menu_look(),
@@ -632,7 +664,8 @@ impl IslandUiView {
                 MouseButton::Right,
                 cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                     cx.stop_propagation();
-                    crate::taskbar::preview::hide_now();
+                    // Keep any open hover preview alive until `glass_menu` rasterizes and
+                    // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
                     view.open_track_menu(
                         menu_pin.clone(),
                         std::slice::from_ref(&menu_window),
@@ -733,7 +766,8 @@ impl IslandUiView {
             cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                 cx.stop_propagation();
                 hover_tip::hide_now();
-                crate::taskbar::preview::hide_now();
+                // Keep any open hover preview alive until `glass_menu` rasterizes and
+                // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
                 view.open_track_menu(
                     menu_pin.clone(),
                     &menu_windows,

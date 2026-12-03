@@ -351,38 +351,42 @@ fn bgra_to_render_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage
     ))))
 }
 
-fn hbitmap_to_render_image(hbm_color: HBITMAP) -> Option<Arc<RenderImage>> {
+pub(crate) fn hbitmap_to_bgra(hbm_color: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     if hbm_color.is_invalid() {
         return None;
     }
-    let (w, h, bgra) = unsafe { extract_bitmap_bgra(hbm_color, None) }?;
-    bgra_to_render_image(w, h, bgra)
+    unsafe { extract_bitmap_bgra(hbm_color, None) }
 }
 
-fn hicon_to_render_image(hicon: HICON) -> Option<Arc<RenderImage>> {
+pub(crate) fn hicon_to_bgra(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     if hicon.is_invalid() {
         return None;
     }
-
     unsafe {
         let mut info = ICONINFO::default();
         if GetIconInfo(hicon, &mut info).is_err() {
             return None;
         }
-
         let mask = (!info.hbmMask.is_invalid()).then_some(info.hbmMask);
         let result = extract_bitmap_bgra(info.hbmColor, mask);
-
         if !info.hbmColor.is_invalid() {
             let _ = DeleteObject(info.hbmColor.into());
         }
         if !info.hbmMask.is_invalid() {
             let _ = DeleteObject(info.hbmMask.into());
         }
-
-        let (w, h, bgra) = result?;
-        bgra_to_render_image(w, h, bgra)
+        result
     }
+}
+
+fn hbitmap_to_render_image(hbm_color: HBITMAP) -> Option<Arc<RenderImage>> {
+    let (w, h, bgra) = hbitmap_to_bgra(hbm_color)?;
+    bgra_to_render_image(w, h, bgra)
+}
+
+fn hicon_to_render_image(hicon: HICON) -> Option<Arc<RenderImage>> {
+    let (w, h, bgra) = hicon_to_bgra(hicon)?;
+    bgra_to_render_image(w, h, bgra)
 }
 
 unsafe fn extract_bitmap_bgra(

@@ -33,6 +33,10 @@ pub(crate) struct LabelPaint {
     pub color: u32,
 }
 
+pub(crate) fn warm_draw_context() {
+    let _ = with_draw_context(|_| Ok(()));
+}
+
 pub(crate) fn text_size(text: &str, fonts: &MenuFonts, scale: f32) -> Result<(i32, i32)> {
     with_draw_context(|draw| {
         let layout = draw.layout(text, fonts, scale, 10_000.0)?;

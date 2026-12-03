@@ -1,25 +1,42 @@
-//! Per-window context menu and grouped-window picker.
+//! Per-window & taskbar app context menus with native Windows 11 Jump List sections
+//! and a single unified footer (`<App Name>`, `Pin/Unpin`, `Close / CloseAll` always last).
 
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{IsIconic, IsWindow, IsZoomed},
+    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+    UI::{
+        Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY},
+        WindowsAndMessaging::{IsIconic, IsWindow, IsZoomed},
+    },
 };
+use windows::core::PCWSTR;
 
 use super::bar_menu::mark_bar_config_dirty;
-use super::glass_menu::{self, GlassRow};
+use super::glass_menu::{self, GlassRow, MenuIcon};
 use super::place::MenuAnchor;
-use super::popup::truncate_menu_label;
 use crate::config::{BarConfig, PinnedAppConfig};
+use crate::taskbar::jumplist::{self, JumpLaunchTarget};
 use crate::taskbar::pins::{
-    TrackMenuAction, apply_pin, apply_unpin, can_launch, track_menu_actions,
+    TrackMenuAction, apply_pin, apply_unpin, can_launch, preview_window_menu_actions,
+    track_menu_actions,
 };
+use crate::taskbar::preview::PreviewIcon;
 use crate::taskbar::tasks::{
-    WindowAction, activate_window_foreground, clear_last_external_fg, perform_action,
-    set_last_external_fg,
+    WindowAction, clear_last_external_fg, perform_action, set_last_external_fg,
 };
 use crate::theme::MenuLook;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMenuKind {
+    /// Right-clicking an app slot on the taskbar: Jump List (if any) + native Win11 footer.
+    TaskbarApp,
+    /// Right-clicking one thumbnail card inside the hover preview: Restore/Maximize, Minimize, Close.
+    PreviewWindow,
+}
 
 #[derive(Clone)]
 pub struct AppContextMenu {
@@ -28,95 +45,179 @@ pub struct AppContextMenu {
     pub pinned_id: Option<String>,
     pub launch: Option<PinnedAppConfig>,
     pub windows: Vec<(isize, String, bool)>,
+    pub app_name: String,
+    pub app_icon: Option<PreviewIcon>,
+    pub aumid: Option<String>,
+    pub exe_path: Option<String>,
+    pub kind: ContextMenuKind,
 }
 
-/// Right-click menu for one unified-track slot.
-///
-/// Window rows call `perform_action`. Pin and unpin write `pinned_apps` and
-/// mark the bar config dirty so the island hot-reloads.
-pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
-    let can_launch_app = request.launch.as_ref().is_some_and(can_launch);
-    let pinned = request.pinned_id.is_some();
-    let plan = track_menu_actions(pinned, can_launch_app, request.windows.len());
-    let commands: Vec<TrackMenuAction> = plan
-        .iter()
-        .copied()
-        .filter(|action| *action != TrackMenuAction::Separator)
-        .collect();
-    if commands.is_empty() {
-        return;
-    }
+enum MenuCommand {
+    Track(TrackMenuAction),
+    Jump(JumpLaunchTarget),
+}
 
+/// Right-click menu for one unified-track slot or preview window card.
+///
+/// Jump List loading and localized Shell display names run lazily on `glass-menu-host`
+/// so the GPUI UI thread never blocks on COM/filesystem reads.
+pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
+    glass_menu::open_glass_menu_lazy(anchor, look, move || build_app_menu(request))
+}
+
+fn build_app_menu(request: AppContextMenu) -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) {
     let AppContextMenu {
         config_path,
         config,
         pinned_id,
         launch,
         windows,
+        app_name,
+        app_icon,
+        aumid,
+        exe_path,
+        kind,
     } = request;
-    let commands_for_run = commands;
-    let windows_for_run = windows.clone();
-    let mut rows = Vec::new();
-    let mut command_index = 0usize;
-    for action in plan {
+
+    let can_launch_app = launch.as_ref().is_some_and(can_launch);
+    let pinned = pinned_id.is_some();
+
+    let display_name = aumid
+        .as_deref()
+        .and_then(resolve_shell_app_display_name)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(app_name);
+
+    let mut rows: Vec<GlassRow> = Vec::new();
+    let mut commands: Vec<MenuCommand> = Vec::new();
+
+    if kind == ContextMenuKind::TaskbarApp {
+        let sections = jumplist::load_jump_list(aumid.as_deref(), exe_path.as_deref());
+        let mut added_jump_items = false;
+        for section in sections {
+            if section.items.is_empty() {
+                continue;
+            }
+            rows.push(GlassRow::header(section.title));
+            for item in section.items {
+                let id = commands.len();
+                commands.push(MenuCommand::Jump(item.target));
+                rows.push(GlassRow::item_with_icon(
+                    id,
+                    item.title,
+                    true,
+                    false,
+                    item.icon.map(MenuIcon::Bitmap),
+                ));
+                added_jump_items = true;
+            }
+        }
+        let footer = track_menu_actions(pinned, can_launch_app, windows.len());
+        if added_jump_items && !footer.is_empty() {
+            rows.push(GlassRow::separator());
+        }
+        append_track_actions(
+            &mut rows,
+            &mut commands,
+            &footer,
+            &windows,
+            &display_name,
+            app_icon.as_ref(),
+        );
+    } else {
+        let plan = preview_window_menu_actions();
+        append_track_actions(
+            &mut rows,
+            &mut commands,
+            &plan,
+            &windows,
+            &display_name,
+            app_icon.as_ref(),
+        );
+    }
+
+    let callback: Box<dyn FnOnce(usize) + Send> = Box::new(move |id| {
+        let Some(cmd) = commands.get(id) else {
+            return;
+        };
+        match cmd {
+            MenuCommand::Jump(target) => jumplist::launch_jump_target(target),
+            MenuCommand::Track(action) => run_menu_action(
+                *action,
+                &windows,
+                &config_path,
+                config,
+                pinned_id,
+                launch,
+            ),
+        }
+    });
+    (rows, callback)
+}
+
+fn append_track_actions(
+    rows: &mut Vec<GlassRow>,
+    commands: &mut Vec<MenuCommand>,
+    plan: &[TrackMenuAction],
+    windows: &[(isize, String, bool)],
+    app_name: &str,
+    app_icon: Option<&PreviewIcon>,
+) {
+    for &action in plan {
         if action == TrackMenuAction::Separator {
             rows.push(GlassRow::separator());
             continue;
         }
-        if let Some(row) = planned_row(command_index, action, &windows) {
-            rows.push(row);
-            command_index += 1;
-        }
+        let id = commands.len();
+        commands.push(MenuCommand::Track(action));
+        rows.push(planned_row(id, action, windows, app_name, app_icon));
     }
-
-    glass_menu::open_glass_menu(rows, anchor, look, move |id| {
-        let Some(action) = commands_for_run.get(id).copied() else {
-            return;
-        };
-        run_menu_action(
-            action,
-            &windows_for_run,
-            &config_path,
-            config,
-            pinned_id,
-            launch,
-        );
-    });
 }
 
 fn planned_row(
     id: usize,
     action: TrackMenuAction,
     windows: &[(isize, String, bool)],
-) -> Option<GlassRow> {
-    let row = match action {
+    app_name: &str,
+    app_icon: Option<&PreviewIcon>,
+) -> GlassRow {
+    match action {
         TrackMenuAction::RestoreOrMaximize => {
-            let label = match windows.first().and_then(|window| window_chrome(window.0)) {
-                Some((iconic, zoomed)) if iconic || zoomed => "还原",
-                _ => "最大化",
+            let (label, icon) = match windows.first().and_then(|window| window_chrome(window.0)) {
+                Some((iconic, zoomed)) if iconic || zoomed => ("还原", MenuIcon::Restore),
+                _ => ("最大化", MenuIcon::Maximize),
             };
-            GlassRow::item(id, label, true, false)
+            GlassRow::item_with_icon(id, label, true, false, Some(icon))
         }
         TrackMenuAction::Minimize => {
             let iconic = windows
                 .first()
                 .and_then(|window| window_chrome(window.0))
                 .is_some_and(|(iconic, _)| iconic);
-            GlassRow::item(id, "最小化", !iconic, false)
+            GlassRow::item_with_icon(id, "最小化", !iconic, false, Some(MenuIcon::Minimize))
         }
-        TrackMenuAction::Close => GlassRow::item(id, "关闭窗口", true, false),
-        TrackMenuAction::OpenNew => GlassRow::item(id, "打开新窗口", true, false),
-        TrackMenuAction::Pin => GlassRow::item(id, "固定到任务栏", true, false),
-        TrackMenuAction::Unpin => GlassRow::item(id, "从任务栏取消固定", true, false),
-        TrackMenuAction::MinimizeAll => GlassRow::item(id, "全部最小化", true, false),
-        TrackMenuAction::CloseAll => GlassRow::item(id, "全部关闭", true, false),
-        TrackMenuAction::ActivateWindow(index) => {
-            let (_, title, is_active) = windows.get(index)?;
-            GlassRow::item(id, truncate_menu_label(title, 52), true, *is_active)
+        TrackMenuAction::Close => {
+            GlassRow::item_with_icon(id, "关闭窗口", true, false, Some(MenuIcon::Close))
+        }
+        TrackMenuAction::OpenNew => {
+            let label = if app_name.trim().is_empty() {
+                "打开新窗口".to_string()
+            } else {
+                app_name.to_string()
+            };
+            GlassRow::item_with_icon(id, label, true, false, app_icon.cloned().map(MenuIcon::Bitmap))
+        }
+        TrackMenuAction::Pin => {
+            GlassRow::item_with_icon(id, "固定到任务栏", true, false, Some(MenuIcon::Pin))
+        }
+        TrackMenuAction::Unpin => {
+            GlassRow::item_with_icon(id, "从任务栏取消固定", true, false, Some(MenuIcon::Unpin))
+        }
+        TrackMenuAction::CloseAll => {
+            GlassRow::item_with_icon(id, "关闭所有窗口", true, false, Some(MenuIcon::Close))
         }
         TrackMenuAction::Separator => GlassRow::separator(),
-    };
-    Some(row)
+    }
 }
 
 fn run_menu_action(
@@ -152,25 +253,14 @@ fn run_menu_action(
             };
             perform_action(*hwnd_raw, WindowAction::Close);
         }
-        TrackMenuAction::MinimizeAll => {
-            for (hwnd_raw, _, _) in windows {
-                perform_action(*hwnd_raw, WindowAction::Minimize);
-            }
-            clear_last_external_fg();
-        }
         TrackMenuAction::CloseAll => {
             for (hwnd_raw, _, _) in windows {
                 perform_action(*hwnd_raw, WindowAction::Close);
             }
         }
-        TrackMenuAction::ActivateWindow(index) => {
-            if let Some((hwnd_raw, _, _)) = windows.get(index) {
-                activate_window_foreground(*hwnd_raw);
-            }
-        }
         TrackMenuAction::OpenNew => {
             if let Some(app) = launch {
-                log::info!("[pins] launch new window {}", app.name);
+                log::debug!("[pins] launch new window {}", app.name);
                 crate::taskbar::launch::launch(&app);
             }
         }
@@ -197,6 +287,37 @@ fn run_menu_action(
             }
         }
         TrackMenuAction::Separator => {}
+    }
+}
+
+/// Resolves the localized Windows Shell display name for an AUMID (e.g., `文件资源管理器`
+/// for `Microsoft.Windows.Explorer` on zh-CN Windows).
+fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
+    if aumid.trim().is_empty() {
+        return None;
+    }
+    let parsing_name = format!("shell:AppsFolder\\{aumid}");
+    let wide: Vec<u16> = OsStr::new(&parsing_name)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(
+            PCWSTR(wide.as_ptr()),
+            None,
+        )
+        .ok()
+        .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
+        .and_then(|pw| {
+            let text = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            text.filter(|s| !s.trim().is_empty())
+        });
+        if com_init {
+            CoUninitialize();
+        }
+        result
     }
 }
 
@@ -233,5 +354,19 @@ fn window_chrome(hwnd_raw: isize) -> Option<(bool, bool)> {
             return None;
         }
         Some((IsIconic(target).as_bool(), IsZoomed(target).as_bool()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_display_name_resolves_for_explorer_aumid() {
+        let name = resolve_shell_app_display_name("Microsoft.Windows.Explorer");
+        assert!(
+            name.as_deref().is_some_and(|s| !s.is_empty()),
+            "Explorer localized display name should resolve, got {name:?}"
+        );
     }
 }

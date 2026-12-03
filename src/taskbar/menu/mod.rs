@@ -13,8 +13,12 @@ pub use bar_menu::{
     mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions,
 };
 pub use place::MenuAnchor;
-pub use window_menu::{AppContextMenu, request_app_context_menu};
+pub use window_menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 
 pub(crate) fn is_open() -> bool {
     popup::is_menu_open()
+}
+
+pub(crate) fn warm_host_async() {
+    glass_menu::warm_host_async();
 }

@@ -55,7 +55,11 @@ struct WgcFrameOutcome {
     bar_pixels_changed: bool,
 }
 
-const DEFAULT_MENU_STRIP_HEIGHT: u32 = 640;
+/// Default bottom desktop strip cached while hovering or opening menus.
+/// 1440px covers even tall 4K Jump List menus (up to 960 logical px at 150% DPI)
+/// on frame 0 from `Asleep` without stalling on a synchronous `WgcSession::start()`,
+/// while automatically clamping to the monitor height on 1080p/1440p displays.
+const DEFAULT_MENU_STRIP_HEIGHT: u32 = 1440;
 
 pub struct DesktopCapture {
     device: ID3D11Device,
@@ -258,6 +262,20 @@ impl DesktopCapture {
 
     pub fn plate_sources(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView)> {
         Some((self.plate_tex.as_ref()?, self.plate_srv.as_ref()?))
+    }
+
+    /// Returns true when the active `plate_region` is already populated from and fully
+    /// covered vertically by the cached bottom desktop strip, allowing a menu opening
+    /// from `Asleep` to animate immediately at full VSync before WGC restarts.
+    pub fn plate_covered_by_strip_cache(&self) -> bool {
+        let Some(region) = self.plate_region else {
+            return false;
+        };
+        if self.plate_tex.is_none() || self.strip_cache_tex.is_none() {
+            return false;
+        }
+        let strip_top_screen = self.mon_rect.top + self.strip_cache_origin_y as i32;
+        region.top >= strip_top_screen
     }
 
     /// WGC: push the current HWND list again. DDA: set `WDA_EXCLUDEFROMCAPTURE`
@@ -1109,8 +1127,8 @@ mod tests {
 
     #[test]
     fn bottom_strip_bounds_caps_4k_cache_and_clamps_small_displays() {
-        assert_eq!(bottom_strip_bounds(2160, DEFAULT_MENU_STRIP_HEIGHT), (1520, 640));
-        assert_eq!(bottom_strip_bounds(1080, DEFAULT_MENU_STRIP_HEIGHT), (440, 640));
+        assert_eq!(bottom_strip_bounds(2160, DEFAULT_MENU_STRIP_HEIGHT), (720, 1440));
+        assert_eq!(bottom_strip_bounds(1080, DEFAULT_MENU_STRIP_HEIGHT), (0, 1080));
         assert_eq!(bottom_strip_bounds(600, DEFAULT_MENU_STRIP_HEIGHT), (0, 600));
         assert_eq!(bottom_strip_bounds(2160, 1600), (560, 1600));
     }

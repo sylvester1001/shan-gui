@@ -246,9 +246,9 @@ pub fn sync_with_detector(detector: &FullscreenDetector) -> bool {
         if let Some(cloak) = transition {
             set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, cloak);
             if !prev_yielded && now_yielded {
-                log::info!("Fullscreen yield state -> hidden");
+                log::debug!("Fullscreen yield state -> hidden");
             } else if prev_yielded && !now_yielded {
-                log::info!("Fullscreen yield state -> visible (defer_uncloak={})", cloak);
+                log::debug!("Fullscreen yield state -> visible (defer_uncloak={})", cloak);
             }
         }
         (st.ui_hwnd, st.glass_hwnd, transition.is_some(), now_yielded)

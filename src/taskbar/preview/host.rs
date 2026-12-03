@@ -65,7 +65,7 @@ use crate::config::{BarConfig, PinnedAppConfig};
 use crate::glass::bridge::{self, HoverGlowTarget, PlateRequest};
 use crate::layout::PhysRect;
 use crate::taskbar::menu::place::{MenuAnchor, inflate};
-use crate::taskbar::menu::{AppContextMenu, request_app_context_menu};
+use crate::taskbar::menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 use crate::taskbar::tasks::{WindowAction, activate_window_foreground, perform_action};
 use crate::theme::MenuLook;
 
@@ -82,7 +82,8 @@ const TIMER_OPEN: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TICK: usize = 3;
 
-const OPEN_DELAY_MS: u32 = 220;
+/// Matches Windows 11 native taskbar thumbnail hover delay (`SPI_GETMOUSEHOVERTIME` = 400ms).
+const OPEN_DELAY_MS: u32 = 400;
 const HIDE_GRACE_MS: u32 = 180;
 const TICK_INTERVAL_MS: u32 = 16;
 const CLOSE_MAX_MS: u64 = 260;
@@ -118,6 +119,7 @@ pub(super) enum PreviewCommand {
         look: MenuLook,
     },
     HideNow,
+    HandoffToMenu,
 }
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
@@ -135,7 +137,7 @@ pub(super) fn post_command(cmd: PreviewCommand) {
     if let Ok(mut q) = COMMAND_QUEUE.lock() {
         // Coalesce redundant commands to keep UI responsiveness crisp under rapid mouse sweeps.
         match &cmd {
-            PreviewCommand::HideNow => q.clear(),
+            PreviewCommand::HideNow | PreviewCommand::HandoffToMenu => q.clear(),
             PreviewCommand::HoverEnter(_) => {
                 q.retain(|existing| {
                     !matches!(
@@ -242,15 +244,17 @@ impl ThumbWindow {
 
     fn detach(&mut self) {
         unsafe {
+            // Hide the carrier window BEFORE unregistering its DWM thumbnail so the
+            // dark GDI paint brush can never flash for a composition frame.
+            if self.visible {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.visible = false;
+            }
             if self.hthum != 0 {
                 let _ = DwmUnregisterThumbnail(self.hthum);
                 self.hthum = 0;
             }
             self.src_hwnd = 0;
-            if self.visible {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                self.visible = false;
-            }
             self.last_alpha = 0;
         }
     }
@@ -420,6 +424,7 @@ struct ActivePreview {
     opened_by_click: bool,
     hide_armed: bool,
     closing_since: Option<Instant>,
+    handoff_since: Option<Instant>,
     prev_lbtn: bool,
     prev_rbtn: bool,
 }
@@ -600,6 +605,19 @@ unsafe extern "system" fn hit_wndproc(
         return LRESULT(1);
     }
     match msg {
+        WM_NCHITTEST => {
+            let closing = HOST_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|s| s.active.as_ref())
+                    .is_some_and(|a| a.closing_since.is_some())
+            });
+            if closing {
+                LRESULT(HTTRANSPARENT as isize)
+            } else {
+                LRESULT(HTCLIENT as isize)
+            }
+        }
         WM_MOUSEMOVE => {
             track_leave(hwnd);
             let (lx, ly) = point_of(lparam);
@@ -750,6 +768,9 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
         }
         PreviewCommand::HideNow => {
             hide_immediately(state);
+        }
+        PreviewCommand::HandoffToMenu => {
+            start_handoff_fade(state);
         }
     }
 }
@@ -917,6 +938,8 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
             scale: layout.scale,
             material: target.look.material,
             content_hwnd: state.hit_hwnd.0 as isize,
+            kind: bridge::PopupKind::Preview,
+            anchor: Some(target.anchor.button),
         },
         width,
         height,
@@ -942,6 +965,7 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
         opened_by_click,
         hide_armed: false,
         closing_since: None,
+        handoff_since: None,
         prev_lbtn,
         prev_rbtn,
     });
@@ -1123,17 +1147,28 @@ fn on_hit_right_click(state: &mut HostState, lx: i32, ly: i32) -> Option<Deferre
     let active = state.active.as_ref()?;
     let win = active.target.windows.get(idx)?.clone();
     let pinned = active.target.pinned.clone();
+    let app_name = pinned
+        .as_ref()
+        .map(|p| p.name.clone())
+        .or_else(|| active.target.launch.as_ref().map(|l| l.name.clone()))
+        .unwrap_or_else(|| "打开新窗口".to_string());
     let menu = AppContextMenu {
         config_path: active.target.config_path.clone(),
         config: active.target.config.clone(),
         pinned_id: pinned.map(|p| p.id),
         launch: active.target.launch.clone(),
         windows: vec![(win.hwnd_raw, win.title, win.is_active)],
+        app_name,
+        app_icon: win.icon,
+        aumid: None,
+        exe_path: None,
+        kind: ContextMenuKind::PreviewWindow,
     };
     let anchor = active.target.anchor;
     let look = active.target.look.clone();
 
-    hide_immediately(state);
+    // Let `glass_menu` hand off atomically once the context menu is rasterized so
+    // thumbnails never vanish ahead of the glass plate (no empty-frame flash).
     Some(DeferredAction::OpenContextMenu { menu, anchor, look })
 }
 
@@ -1222,14 +1257,31 @@ fn on_tick(state: &mut HostState) {
     };
 
     // Immediate preemption if right-click menu took over or fullscreen activated.
-    if crate::taskbar::menu::is_open() || crate::taskbar::fullscreen::is_fullscreen_hidden() {
+    if crate::taskbar::fullscreen::is_fullscreen_hidden() {
         hide_immediately(state);
         return;
     }
 
-    // If `GlassPlate` generation was superseded by another popup, detach immediately.
+    if let Some(since) = active.handoff_since {
+        // Fast, silky 65ms thumbnail dissolve synced with the morph's 0%->25% old-content exit
+        // so the preview interior never pops abruptly into an empty transparent hole.
+        const HANDOFF_FADE_MS: f32 = 65.0;
+        let t = (since.elapsed().as_secs_f32() * 1000.0 / HANDOFF_FADE_MS).clamp(0.0, 1.0);
+        let alpha = ((1.0 - t) * (1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+        for thumb in &mut state.thumbs {
+            thumb.set_alpha(alpha);
+        }
+        if t >= 1.0 {
+            finish_hide(state);
+        }
+        return;
+    }
+
+    // If `GlassPlate` generation was superseded by another popup (e.g. a context menu
+    // finished rasterizing and took over the plate), smoothly dissolve thumbnails without
+    // sending a stale close signal back to `GlassPlate`.
     if active.closing_since.is_none() && bridge::is_closing_for(active.generation) {
-        hide_immediately(state);
+        start_handoff_fade(state);
         return;
     }
 
@@ -1238,7 +1290,6 @@ fn on_tick(state: &mut HostState) {
     for thumb in &mut state.thumbs {
         thumb.set_alpha(alpha);
     }
-    ensure_thumbs_above_hit(&state.thumbs, state.hit_hwnd);
 
     if let Some(closing_since) = active.closing_since {
         if opacity <= 0.005 || closing_since.elapsed() >= Duration::from_millis(CLOSE_MAX_MS) {
@@ -1246,6 +1297,7 @@ fn on_tick(state: &mut HostState) {
         }
         return;
     }
+    ensure_thumbs_above_hit(&state.thumbs, state.hit_hwnd);
 
     // Escape key dismisses immediately.
     if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 } {
@@ -1340,11 +1392,33 @@ fn start_fade_close(state: &mut HostState) {
     }
     active.closing_since = Some(Instant::now());
     bridge::publish_close_if_gen(active.generation);
-    // Stop intercepting clicks immediately while glass + thumbnails fade out together.
+    // Keep `hit_hwnd` alive (click-through via `WM_NCHITTEST -> HTTRANSPARENT`) until
+    // `finish_hide` so `GlassPlate` never loses its Z-order anchor mid-fade.
+    PREVIEW_OPEN.store(false, Ordering::Release);
+}
+
+fn start_handoff_fade(state: &mut HostState) {
+    state.pending_open = None;
     unsafe {
+        let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
+        let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
         let _ = ShowWindow(state.hit_hwnd, SW_HIDE);
     }
     PREVIEW_OPEN.store(false, Ordering::Release);
+    let Some(active) = state.active.as_mut() else {
+        return;
+    };
+    if active.handoff_since.is_some() {
+        return;
+    }
+    if state.thumbs.iter().all(|t| !t.visible) {
+        finish_hide(state);
+        return;
+    }
+    active.handoff_since = Some(Instant::now());
+    unsafe {
+        let _ = SetTimer(Some(state.host_hwnd), TIMER_TICK, 8, None);
+    }
 }
 
 fn hide_immediately(state: &mut HostState) {
