@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, anyhow};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D,
@@ -35,12 +35,13 @@ use windows::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT,
-                DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain1,
+                CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
+                IDXGISwapChain1, IDXGISwapChain2,
             },
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObjectEx},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, GW_HWNDPREV, GetWindow, HWND_TOPMOST, IsWindow,
             IsWindowVisible, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -49,7 +50,7 @@ use windows::{
             WS_POPUP, WS_VISIBLE,
         },
     },
-    core::{PCSTR, s, w},
+    core::{Interface, PCSTR, s, w},
 };
 
 use crate::{
@@ -882,6 +883,9 @@ impl LiquidMotion {
         self.move_dir = [0.0, 1.0];
         self.spring = Spring1D { x: 0.0, v: 0.0 };
         self.moving = true;
+        // Advance one 8ms half-frame immediately so frame 0 begins tucking inward on
+        // the very first VSync instead of duplicating the resting open state for a frame.
+        self.step_dt(request.scale, 0.008);
         self.last_tick = std::time::Instant::now();
     }
 
@@ -897,6 +901,14 @@ impl LiquidMotion {
             MotionMode::FadeOnly => return,
         };
         self.moving = self.spring.step_dt(1.0, dur, bounce, dt);
+        if self.mode == MotionMode::LiquidClose && self.spring.x >= 0.96 {
+            // Once the closing droplet has faded completely (`plate_opacity == 0` at `0.96`),
+            // finish immediately so `conceal()` clears on the next tick instead of ticking an
+            // invisible ~200ms exponential tail.
+            self.spring.x = 1.0;
+            self.spring.v = 0.0;
+            self.moving = false;
+        }
         self.cur_box = eval_liquid_box(
             self.from_box,
             self.to_box,
@@ -1051,7 +1063,7 @@ impl LiquidMotion {
                     0.0
                 };
                 let plate_opacity = if self.moving {
-                    1.0 - smoothstep_f32(0.26, 0.90, pc)
+                    1.0 - smoothstep_f32(0.20, 0.96, pc)
                 } else {
                     0.0
                 };
@@ -1372,11 +1384,104 @@ impl HoverGlowAnim {
     }
 }
 
+/// Lightweight per-transition frame pacing telemetry emitted ONLY when
+/// `RUST_LOG=ShanGui::menu_perf=info` (or `debug`) is enabled.
+struct AnimTelemetry {
+    active_mode: Option<MotionMode>,
+    started_at: std::time::Instant,
+    last_present: Option<std::time::Instant>,
+    frames: u32,
+    intervals: u32,
+    busy_drops: u32,
+    min_dt_ms: f32,
+    max_dt_ms: f32,
+    sum_dt_ms: f32,
+}
+
+impl AnimTelemetry {
+    fn new() -> Self {
+        Self {
+            active_mode: None,
+            started_at: std::time::Instant::now(),
+            last_present: None,
+            frames: 0,
+            intervals: 0,
+            busy_drops: 0,
+            min_dt_ms: f32::MAX,
+            max_dt_ms: 0.0,
+            sum_dt_ms: 0.0,
+        }
+    }
+
+    fn start(&mut self, mode: MotionMode) {
+        self.finish();
+        if mode == MotionMode::FadeOnly {
+            return;
+        }
+        self.active_mode = Some(mode);
+        self.started_at = std::time::Instant::now();
+        self.last_present = None;
+        self.frames = 0;
+        self.intervals = 0;
+        self.busy_drops = 0;
+        self.min_dt_ms = f32::MAX;
+        self.max_dt_ms = 0.0;
+        self.sum_dt_ms = 0.0;
+    }
+
+    fn record_present(&mut self) {
+        if self.active_mode.is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_present {
+            let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+            self.min_dt_ms = self.min_dt_ms.min(dt_ms);
+            self.max_dt_ms = self.max_dt_ms.max(dt_ms);
+            self.sum_dt_ms += dt_ms;
+            self.intervals += 1;
+        }
+        self.last_present = Some(now);
+        self.frames += 1;
+    }
+
+    fn record_busy(&mut self) {
+        if self.active_mode.is_some() {
+            self.busy_drops += 1;
+        }
+    }
+
+    fn finish(&mut self) {
+        let Some(mode) = self.active_mode.take() else {
+            return;
+        };
+        if self.frames == 0 || !log::log_enabled!(target: "ShanGui::menu_perf", log::Level::Info) {
+            return;
+        }
+        let total_ms = self.started_at.elapsed().as_secs_f32() * 1000.0;
+        let (min_ms, avg_ms, max_ms, avg_fps) = if self.intervals > 0 {
+            let avg = self.sum_dt_ms / self.intervals as f32;
+            let fps = if avg > 0.01 { 1000.0 / avg } else { 0.0 };
+            (self.min_dt_ms, avg, self.max_dt_ms, fps)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        log::info!(
+            target: "ShanGui::menu_perf",
+            "[menu_perf] mode={mode:?} frames={} total={total_ms:.0}ms fps={avg_fps:.1} dt_ms(min={min_ms:.1} avg={avg_ms:.1} max={max_ms:.1}) busy_drops={}",
+            self.frames,
+            self.busy_drops
+        );
+    }
+}
+
 pub struct GlassPlate {
     logic: PlateLogic,
     hover_glow: HoverGlowAnim,
+    telemetry: AnimTelemetry,
     hwnd: Option<HWND>,
     swap_chain: Option<IDXGISwapChain1>,
+    waitable_obj: HANDLE,
     rtv: Option<ID3D11RenderTargetView>,
     cb: Option<ID3D11Buffer>,
     _comp_target: Option<IDCompositionTarget>,
@@ -1396,6 +1501,14 @@ pub struct GlassPlate {
     logged_no_src_gen: u64,
     presents_in_gen: u32,
     blur: Option<DualKawaseBlur>,
+    blur_dirty: bool,
+    last_blur_radius: f32,
+}
+
+impl Drop for GlassPlate {
+    fn drop(&mut self) {
+        self.close_waitable();
+    }
 }
 
 impl GlassPlate {
@@ -1403,8 +1516,10 @@ impl GlassPlate {
         Self {
             logic: PlateLogic::new(),
             hover_glow: HoverGlowAnim::new(),
+            telemetry: AnimTelemetry::new(),
             hwnd: None,
             swap_chain: None,
+            waitable_obj: HANDLE::default(),
             rtv: None,
             cb: None,
             _comp_target: None,
@@ -1424,7 +1539,25 @@ impl GlassPlate {
             logged_no_src_gen: 0,
             presents_in_gen: 0,
             blur: None,
+            blur_dirty: true,
+            last_blur_radius: -1.0,
         }
+    }
+
+    fn close_waitable(&mut self) {
+        if !self.waitable_obj.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.waitable_obj);
+            }
+            self.waitable_obj = HANDLE::default();
+        }
+    }
+
+    fn wait_for_frame(&self, timeout_ms: u32) -> bool {
+        if self.waitable_obj.is_invalid() {
+            return true;
+        }
+        unsafe { WaitForSingleObjectEx(self.waitable_obj, timeout_ms, false) == WAIT_OBJECT_0 }
     }
 
     fn clear_prev_overlay(&mut self) {
@@ -1482,6 +1615,10 @@ impl GlassPlate {
         self.logic.is_fading() || (self.logic.visible() && self.hover_glow.is_active())
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.logic.phase.is_closing()
+    }
+
     pub fn visible(&self) -> bool {
         self.logic.visible()
     }
@@ -1490,21 +1627,30 @@ impl GlassPlate {
         self.logic.needs_redraw() || (self.logic.visible() && self.hover_glow.is_active())
     }
 
-    /// Apply a new open/close from the menu thread and advance the liquid spring / fade clock.
+    /// Apply a new open/close from the menu thread; active spring motion steps right
+    /// inside `draw()` (after any bar VSync wait) so frames never render stale `dt`.
     pub fn begin_frame(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
-        // Advance current live motion first so any mid-flight interruption or close
-        // captures the exact up-to-date liquid box position and spring velocity.
-        self.logic.step_motion();
-
         let snap = bridge::snapshot();
+        if snap.generation != self.logic.seen_generation
+            || snap.closing
+            || self.logic.phase.is_closing()
+        {
+            // Advance live motion before state transitions so interruptions or closes
+            // capture the exact current liquid box and reach `should_conceal()` promptly.
+            self.logic.step_motion();
+        }
         if snap.generation != self.logic.seen_generation {
             self.logic.seen_generation = snap.generation;
             self.hover_glow.reset();
             if snap.closing {
                 self.logic.start_close();
+                if self.logic.motion.mode == MotionMode::LiquidClose {
+                    self.telemetry.start(MotionMode::LiquidClose);
+                }
             } else if let Some(request) = snap.show {
                 let was_new = self.hwnd.is_none();
                 let plan = self.logic.start_open(request);
+                self.telemetry.start(self.logic.motion.mode);
                 if plan.keep_prev_overlay {
                     // Move (never alias) the prior overlay texture so uploading the new menu
                     // bitmap cannot overwrite the fading-out previous menu even when sizes match.
@@ -1522,6 +1668,7 @@ impl GlassPlate {
                     });
                     log::warn!("glass menu plate failed: {err:#}");
                     self.logic.fail_open();
+                    self.telemetry.finish();
                     self.clear_prev_overlay();
                     capture.set_plate_region(None);
                 } else {
@@ -1532,6 +1679,7 @@ impl GlassPlate {
                         capture.refresh_popup_exclusion();
                     }
                     capture.set_plate_region(Some(plan.canvas_plate));
+                    self.blur_dirty = true;
                     self.presents_in_gen = 0;
                     diag::trace("plate", || {
                         format!(
@@ -1548,12 +1696,19 @@ impl GlassPlate {
                 }
             }
         } else if snap.closing {
+            let was_closing = self.logic.phase.is_closing();
             self.logic.start_close();
+            if !was_closing && self.logic.motion.mode == MotionMode::LiquidClose {
+                self.telemetry.start(MotionMode::LiquidClose);
+            }
         }
 
         // Release the temporary previous-menu texture as soon as a morph settles.
-        if !self.logic.motion.is_moving() && self.prev_overlay_tex.is_some() {
-            self.clear_prev_overlay();
+        if !self.logic.motion.is_moving() {
+            self.telemetry.finish();
+            if self.prev_overlay_tex.is_some() {
+                self.clear_prev_overlay();
+            }
         }
 
         self.hover_glow.step(if snap.closing { None } else { snap.hover_glow });
@@ -1576,7 +1731,7 @@ impl GlassPlate {
         if self.logic.should_conceal() {
             self.conceal(renderer, capture);
         } else if self.logic.phase.is_pending_clear() {
-            let busy = self.clear_nonblocking(renderer) == PresentOutcome::Busy;
+            let busy = self.clear_nonblocking(renderer, 32) == PresentOutcome::Busy;
             self.logic.finish_pending_clear(busy);
         }
     }
@@ -1587,13 +1742,23 @@ impl GlassPlate {
         if self.logic.phase.request().is_none() && self.hwnd.is_none() {
             return;
         }
+        let already_clear = self
+            .logic
+            .phase
+            .last_drawn_opacity()
+            .is_some_and(|op| op <= 0.001);
         self.hover_glow.reset();
+        self.telemetry.finish();
         self.clear_prev_overlay();
         self.needs_comp_commit = false;
         self.pending_window_rect = None;
         bridge::set_opacity(0.0);
         capture.set_plate_region(None);
-        let busy = self.clear_nonblocking(renderer) == PresentOutcome::Busy;
+        let busy = if already_clear {
+            false
+        } else {
+            self.clear_nonblocking(renderer, 0) == PresentOutcome::Busy
+        };
         self.logic.finish_conceal(busy);
         diag::trace("plate", || {
             format!(
@@ -1603,18 +1768,18 @@ impl GlassPlate {
         });
     }
 
-    fn clear_nonblocking(&self, renderer: &D3DGlassRenderer) -> PresentOutcome {
+    fn clear_nonblocking(&self, renderer: &D3DGlassRenderer, wait_ms: u32) -> PresentOutcome {
         let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) else {
             return PresentOutcome::Presented;
         };
+        if !self.wait_for_frame(wait_ms) {
+            return PresentOutcome::Busy;
+        }
         unsafe {
             renderer
                 .context
                 .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
-            let hr = swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-            if hr == DXGI_ERROR_WAS_STILL_DRAWING {
-                return PresentOutcome::Busy;
-            }
+            let _ = swap_chain.Present(0, DXGI_PRESENT(0));
             let _ = renderer._comp_device.Commit();
             PresentOutcome::Presented
         }
@@ -1625,8 +1790,12 @@ impl GlassPlate {
         renderer: &D3DGlassRenderer,
         capture: &DesktopCapture,
         base: &GlassParamsCb,
+        backdrop_updated: bool,
     ) {
         if !self.visible() {
+            return;
+        }
+        if self.swap_chain.is_none() || self.rtv.is_none() || self.cb.is_none() {
             return;
         }
         let Some(request) = self.logic.phase.request() else {
@@ -1647,11 +1816,6 @@ impl GlassPlate {
             };
             (tex.clone(), srv.clone())
         };
-        let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
-        let opacity = frame.plate_opacity;
-        if opacity <= 0.001 && !self.needs_comp_commit {
-            return;
-        }
         let (plate_w, plate_h) = self.size;
         if let Some(blur) = self.blur.as_mut() {
             if !blur.matches(plate_w, plate_h) {
@@ -1659,6 +1823,7 @@ impl GlassPlate {
                     log::warn!("menu plate blur resize failed: {err:?}");
                     return;
                 }
+                self.blur_dirty = true;
             }
         } else {
             match DualKawaseBlur::new(
@@ -1668,27 +1833,68 @@ impl GlassPlate {
                 plate_h,
                 capture.tex_format(),
             ) {
-                Ok(blur) => self.blur = Some(blur),
+                Ok(blur) => {
+                    self.blur = Some(blur);
+                    self.blur_dirty = true;
+                }
                 Err(err) => {
                     log::warn!("menu plate blur failed: {err:?}");
                     return;
                 }
             }
         }
+        // Acquire the swap chain's DXGI VSync frame slot BEFORE stepping the spring so
+        // every animated frame samples post-VBlank time and paces cleanly at hardware
+        // refresh rate (60Hz–240Hz+) with zero desktop-wide `DwmFlush()` stalls.
+        let wait_ms = if self.is_fading() { 32 } else { 16 };
+        if !self.wait_for_frame(wait_ms) {
+            self.telemetry.record_busy();
+            return;
+        }
+        self.logic.step_motion();
+        let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
+        let opacity = frame.plate_opacity;
+        bridge::set_opacity(opacity);
+        if opacity <= 0.001 && !self.needs_comp_commit {
+            // Balance the acquired waitable semaphore slot with a transparent present so
+            // the plate clears cleanly on this VBlank and the semaphore never drifts.
+            if let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) {
+                unsafe {
+                    renderer
+                        .context
+                        .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
+                    let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+                    let _ = renderer._comp_device.Commit();
+                }
+            }
+            self.logic.mark_presented(0.0);
+            if !self.logic.motion.is_moving() {
+                self.telemetry.finish();
+            }
+            return;
+        }
+        let radius = (request.material.blur_radius * request.scale.max(1.0)).max(1.0);
+        if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
+            self.blur_dirty = true;
+        }
         let blur_srv = {
             let Some(blur) = self.blur.as_mut() else {
                 return;
             };
-            let radius = (request.material.blur_radius * request.scale.max(1.0)).max(1.0);
-            if let Err(err) = blur.run(
-                &sharp_tex,
-                &sharp_srv,
-                capture.tex_format(),
-                &renderer.sampler_clamp,
-                &renderer.blend_state,
-                radius,
-            ) {
-                log::warn!("menu plate blur pass failed: {err:?}");
+            if self.blur_dirty {
+                if let Err(err) = blur.run(
+                    &sharp_tex,
+                    &sharp_srv,
+                    capture.tex_format(),
+                    &renderer.sampler_clamp,
+                    &renderer.blend_state,
+                    radius,
+                ) {
+                    log::warn!("menu plate blur pass failed: {err:?}");
+                } else {
+                    self.blur_dirty = false;
+                    self.last_blur_radius = radius;
+                }
             }
             blur.output_srv().clone()
         };
@@ -1739,9 +1945,11 @@ impl GlassPlate {
             }
             Ok(PresentOutcome::Busy) => {
                 // Swap chain busy (`DXGI_ERROR_WAS_STILL_DRAWING`); retry on next tick.
+                self.telemetry.record_busy();
             }
             Ok(PresentOutcome::Presented) => {
                 self.presents_in_gen = self.presents_in_gen.saturating_add(1);
+                self.telemetry.record_present();
                 if self.logged_present_gen != self.logic.seen_generation {
                     self.logged_present_gen = self.logic.seen_generation;
                     diag::trace("plate", || {
@@ -1755,6 +1963,9 @@ impl GlassPlate {
                     });
                 }
                 self.logic.mark_presented(opacity);
+                if !self.logic.motion.is_moving() {
+                    self.telemetry.finish();
+                }
             }
         }
     }
@@ -1986,6 +2197,7 @@ impl GlassPlate {
                     let _ = comp.Commit();
                 }
             }
+            self.close_waitable();
             self.rtv = None;
             self.swap_chain = None;
 
@@ -2001,15 +2213,24 @@ impl GlassPlate {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                // Triple-buffered waitable DirectComposition FlipSequential swap chain paced
+                // strictly 1:1 with hardware VSync (`Present(1, 0)` + `SetMaximumFrameLatency(1)`).
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             };
             let swap_chain = factory
                 .CreateSwapChainForComposition(device, &desc, None)
                 .context("menu plate swap chain")?;
+            let waitable_obj = match swap_chain.cast::<IDXGISwapChain2>() {
+                Ok(sc2) => {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    sc2.GetFrameLatencyWaitableObject()
+                }
+                Err(_) => HANDLE::default(),
+            };
             let back: ID3D11Texture2D = swap_chain.GetBuffer(0).context("plate back buffer")?;
             let mut rtv = None;
             device
@@ -2017,6 +2238,9 @@ impl GlassPlate {
                 .context("plate RTV")?;
             if clear_immediately {
                 if let Some(rtv_ref) = rtv.as_ref() {
+                    if !waitable_obj.is_invalid() {
+                        let _ = WaitForSingleObjectEx(waitable_obj, 0, false);
+                    }
                     renderer
                         .context
                         .ClearRenderTargetView(rtv_ref, &[0.0, 0.0, 0.0, 0.0]);
@@ -2068,6 +2292,7 @@ impl GlassPlate {
             }
 
             self.swap_chain = Some(swap_chain);
+            self.waitable_obj = waitable_obj;
             self.rtv = rtv;
         }
         Ok(())
@@ -2234,11 +2459,19 @@ impl GlassPlate {
                     .PSSetShaderResources(0, Some(&[None, None]));
             }
 
-            let hr = swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-            if hr == DXGI_ERROR_WAS_STILL_DRAWING {
-                return Ok(PresentOutcome::Busy);
-            }
-            hr.ok().context("plate Present")?;
+            // Use `SyncInterval = 0` on the initial bind/move commit frame so DWM attaches
+            // the new surface/geometry without double-queuing two `SyncInterval = 1` frames;
+            // every subsequent animation frame uses `SyncInterval = 1` paired 1:1 with
+            // `wait_for_frame()` for rock-solid monitor-refresh cadence (60Hz–240Hz+).
+            let sync_interval = if self.needs_comp_commit || self.pending_window_rect.is_some() {
+                0
+            } else {
+                1
+            };
+            swap_chain
+                .Present(sync_interval, DXGI_PRESENT(0))
+                .ok()
+                .context("plate Present")?;
             if let Some((rect, content_hwnd)) = self.pending_window_rect.take() {
                 self.apply_window_rect(rect, content_hwnd);
                 self.needs_comp_commit = true;

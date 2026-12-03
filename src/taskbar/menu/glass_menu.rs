@@ -374,15 +374,28 @@ fn enqueue_open_request(anchor: MenuAnchor, look: MenuLook, payload: OpenPayload
 }
 
 fn handle_open_request(req: OpenRequest) {
-    // Synchronously close any prior glass menu on this same host thread before opening.
-    close_active_menu("superseded");
-    if let Err(err) = show_menu(req) {
-        diag::trace("glass_menu", || format!("show_menu error: {err:#}"));
-        log::warn!("glass menu failed: {err:#}");
+    // Tear down any prior input carrier without emitting a premature `LiquidClose` so
+    // switching directly from Menu A -> Menu B stays steady during lazy Jump List load
+    // and morphs continuously into Menu B.
+    let superseded_gen = close_active_menu_for_handoff();
+    match show_menu(req) {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Some(menu_gen) = superseded_gen {
+                bridge::publish_close_if_gen(menu_gen);
+            }
+        }
+        Err(err) => {
+            if let Some(menu_gen) = superseded_gen {
+                bridge::publish_close_if_gen(menu_gen);
+            }
+            diag::trace("glass_menu", || format!("show_menu error: {err:#}"));
+            log::warn!("glass menu failed: {err:#}");
+        }
     }
 }
 
-fn show_menu(req: OpenRequest) -> Result<()> {
+fn show_menu(req: OpenRequest) -> Result<bool> {
     let OpenRequest {
         token,
         anchor,
@@ -391,7 +404,7 @@ fn show_menu(req: OpenRequest) -> Result<()> {
     } = req;
     if !is_current_token(token) {
         release_menu_token(token);
-        return Ok(());
+        return Ok(false);
     }
     crate::taskbar::hover_tip::hide_now();
 
@@ -401,7 +414,7 @@ fn show_menu(req: OpenRequest) -> Result<()> {
     };
     if !rows.iter().any(|row| !row.separator && !row.header) || !is_current_token(token) {
         release_menu_token(token);
-        return Ok(());
+        return Ok(false);
     }
 
     let scale = anchor.scale.max(1.0);
@@ -487,7 +500,7 @@ fn show_menu(req: OpenRequest) -> Result<()> {
     unsafe {
         if !is_current_token(token) {
             release_menu_token(token);
-            return Ok(());
+            return Ok(false);
         }
         let h_inst = match GetModuleHandleW(None).context("GetModuleHandleW") {
             Ok(h) => h,
@@ -608,7 +621,7 @@ fn show_menu(req: OpenRequest) -> Result<()> {
         });
         let _ = SetTimer(Some(hwnd), TIMER_TICK, 16, None);
     }
-    Ok(())
+    Ok(true)
 }
 
 struct Measured {
@@ -755,20 +768,32 @@ fn display_label(row: &GlassRow) -> String {
 }
 
 fn close_active_menu(reason: &str) {
+    let _ = close_active_menu_inner(reason, true);
+}
+
+fn close_active_menu_for_handoff() -> Option<u64> {
+    close_active_menu_inner("superseded", false)
+}
+
+fn close_active_menu_inner(reason: &str, publish_close: bool) -> Option<u64> {
     let active = CURRENT_MENU.with(|slot| slot.borrow_mut().take());
-    let Some(active) = active else {
-        return;
-    };
+    let mut active = active?;
     let hwnd = active.hwnd;
+    let menu_gen = active.state.generation;
     diag::trace("glass_menu", || {
         format!(
             "close token={} gen={} reason={reason} age_ms={} seen_active={}",
             active.state.token,
-            active.state.generation,
+            menu_gen,
             active.state.opened_at.elapsed().as_millis(),
             active.state.seen_active
         )
     });
+    if !publish_close {
+        // Suppress `ActiveMenu::drop`'s close publication so the shared glass plate stays
+        // steady during handoff and morphs directly into the incoming menu.
+        active.state.generation = 0;
+    }
     // Drop `ActiveMenu` before destroying the HWND so `bridge::publish_close_if_gen`
     // and `release_menu_token` run cleanly with no RefCell borrow held.
     drop(active);
@@ -779,6 +804,7 @@ fn close_active_menu(reason: &str) {
             let _ = DestroyWindow(hwnd);
         }
     }
+    (menu_gen != 0).then_some(menu_gen)
 }
 
 fn take_activation(state: &mut MenuState) -> Option<(usize, Box<dyn FnOnce(usize) + Send>)> {
