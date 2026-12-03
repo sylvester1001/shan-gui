@@ -3,8 +3,6 @@
 //! Verified against live Windows 11 `DestList` version 6 (`f01b4d95cf55d32a.automaticDestinations-ms`)
 //! as well as Windows 10 v3/v4 and legacy v1 formats.
 
-use std::cmp::Ordering;
-
 /// Parsed entry from the `"DestList"` stream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DestEntry {
@@ -109,26 +107,22 @@ pub fn sort_recent(entries: &[DestEntry]) -> Vec<DestEntry> {
 
 /// Returns unpinned entries ordered for a `Frequent` ("常用") section:
 /// Windows keeps the `DestList` itself ordered by weighted recency/frequency, so preserving
-/// higher `access_count` then newest `last_time` matches Explorer's Frequent list cleanly.
+/// higher quantized `access_count` then newest `last_time` matches Explorer's Frequent list
+/// cleanly while maintaining a strict total order (required by `slice::sort_by`).
 pub fn sort_frequent(entries: &[DestEntry]) -> Vec<DestEntry> {
     let mut out = entries.to_vec();
-    out.sort_by(|a, b| {
-        let ca = if a.access_count.is_finite() {
-            a.access_count
+    let score_bucket = |c: f32| -> u64 {
+        if c.is_finite() && c > 0.0 {
+            // Quantize into 0.25-wide buckets so near-equal float counts (e.g. 0.99 vs 1.0)
+            // tie cleanly and fall back to recency without violating transitivity.
+            (c * 4.0).round().min(u64::MAX as f32) as u64
         } else {
-            0.0
-        };
-        let cb = if b.access_count.is_finite() {
-            b.access_count
-        } else {
-            0.0
-        };
-        // Treat very close access scores (e.g. 0.99 vs 1.0) as ties broken by recency.
-        if (cb - ca).abs() > 0.25 {
-            cb.partial_cmp(&ca).unwrap_or(Ordering::Equal)
-        } else {
-            b.last_time.cmp(&a.last_time)
+            0
         }
+    };
+    out.sort_by(|a, b| {
+        (score_bucket(b.access_count), b.last_time)
+            .cmp(&(score_bucket(a.access_count), a.last_time))
     });
     out
 }
@@ -200,5 +194,36 @@ mod tests {
         let freq = sort_frequent(&parsed.unpinned);
         assert_eq!(freq[0].entry_id, 0x21);
         assert_eq!(freq[1].entry_id, 0x20);
+    }
+
+    #[test]
+    fn sort_frequent_enforces_strict_total_order_on_close_floats_and_nans() {
+        // Cascading 0.20 steps with opposing timestamps previously violated transitivity
+        // and panicked in Rust's `driftsort` / `smallsort`.
+        let entries: Vec<DestEntry> = [
+            (1, 1.0, 900),
+            (2, 1.2, 800),
+            (3, 1.4, 700),
+            (4, 1.6, 600),
+            (5, f32::NAN, 500),
+            (6, f32::INFINITY, 400),
+            (7, -1.0, 300),
+            (8, 1.01, 950),
+        ]
+        .into_iter()
+        .map(|(entry_id, access_count, last_time)| DestEntry {
+            entry_id,
+            access_count,
+            last_time,
+            pin_index: None,
+            path: String::new(),
+        })
+        .collect();
+
+        let sorted = sort_frequent(&entries);
+        assert_eq!(sorted.len(), entries.len());
+        // 1.4 and 1.6 quantize into the same 0.25 bucket (6), broken cleanly by recency.
+        assert_eq!(sorted[0].entry_id, 3);
+        assert_eq!(sorted[1].entry_id, 4);
     }
 }
