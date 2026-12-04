@@ -897,7 +897,10 @@ impl PlateLogic {
                 self.clock.retarget(1.0, std::time::Duration::ZERO);
                 let target_box = LiquidBox::from_content(request.content, request.corner_px);
                 let max_dist_px = LIQUID_MORPH_MAX_DIST_LOGICAL * request.scale.max(1.0);
-                let can_morph = prev_req.is_some()
+                // Reserve `LiquidMorph` exclusively for in-place `Preview -> Menu` transitions;
+                // `Menu -> Menu` switches always open cleanly from the destination icon's anchor
+                // without sideways translation or hold-time races.
+                let can_morph = prev_req.is_some_and(|prev| prev.kind == bridge::PopupKind::Preview)
                     && prev_opacity > 0.15
                     && prev_live_box.is_some_and(|pb| (target_box.cx - pb.cx).abs() <= max_dist_px);
 
@@ -2364,7 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn liquid_morph_triggers_for_nearby_menu_and_preview_to_menu_but_skips_far_and_preview() {
+    fn liquid_morph_triggers_for_preview_to_menu_only_and_menus_always_open_fresh() {
         let mut logic = PlateLogic::new();
         // Preview opens in FadeOnly mode (no Preview <-> Preview morph in this iteration).
         let preview_a = dummy_request_at(300, 420, 340, 220, bridge::PopupKind::Preview);
@@ -2377,7 +2380,7 @@ mod tests {
         assert_eq!(logic.motion.mode, MotionMode::FadeOnly);
         assert!(!plan_p2.keep_prev_overlay);
 
-        // Simulate visible preview then right-click -> Menu: must morph!
+        // Simulate visible preview then right-click -> Menu: must morph seamlessly in place.
         logic.clock.retarget(1.0, std::time::Duration::ZERO);
         let menu_a = dummy_request_at(480, 340, 240, 300, bridge::PopupKind::Menu);
         let plan_pm = logic.start_open(menu_a);
@@ -2386,16 +2389,16 @@ mod tests {
         assert!(plan_pm.canvas_plate.left <= preview_b.plate.left.min(menu_a.plate.left));
         assert!(plan_pm.canvas_plate.right >= preview_b.plate.right.max(menu_a.plate.right));
 
-        // Let menu_a advance briefly, then switch to adjacent menu_b within 420 logical px (630 phys px @ 1.5x).
+        // Adjacent Menu -> Menu always opens fresh from destination anchor (no sideways morph).
         for _ in 0..12 {
             logic.step_motion_dt(0.016);
         }
         let menu_b = dummy_request_at(640, 380, 220, 260, bridge::PopupKind::Menu);
         let plan_mm = logic.start_open(menu_b);
-        assert_eq!(logic.motion.mode, MotionMode::LiquidMorph);
-        assert!(plan_mm.keep_prev_overlay);
+        assert_eq!(logic.motion.mode, MotionMode::LiquidOpen);
+        assert!(!plan_mm.keep_prev_overlay);
 
-        // Switching to a distant menu (> 420 logical px away) falls back to fresh LiquidOpen.
+        // Distant Menu -> Menu also opens fresh from destination anchor.
         let menu_far = dummy_request_at(1600, 380, 220, 260, bridge::PopupKind::Menu);
         let plan_far = logic.start_open(menu_far);
         assert_eq!(logic.motion.mode, MotionMode::LiquidOpen);
