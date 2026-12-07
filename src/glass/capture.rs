@@ -86,15 +86,18 @@ pub struct DesktopCapture {
     plate_tex: Option<ID3D11Texture2D>,
     plate_srv: Option<ID3D11ShaderResourceView>,
     plate_size: (u32, u32),
-    /// Compact bottom desktop strip cached on demand when the menu is open or pointer is
-    /// near the bar so opening a right-click menu on a static desktop renders immediately
-    /// without ever holding a full-monitor 4K WGC frame against DWM.
+    /// Compact bottom desktop strip kept synchronized with WGC dirty rects while `Live`
+    /// so opening a right-click menu on a static desktop renders immediately without
+    /// holding a full-monitor 4K WGC frame against DWM or showing stale backdrop pixels.
     strip_cache_tex: Option<ID3D11Texture2D>,
     strip_cache_origin_y: u32,
     strip_cache_size: (u32, u32),
     strip_cache_format: DXGI_FORMAT,
     strip_min_height: u32,
-    menu_strip_enabled: bool,
+    /// True whenever desktop content above the bar may have changed while WGC was not `Live`
+    /// (e.g. fullscreen/lock pause, or a window/toast appearing or hiding during `Asleep`).
+    /// Prevents `set_plate_region` and `defer_wgc_lifecycle` from reusing stale strip pixels.
+    strip_cache_stale: bool,
     /// Monitor-local clipped bounds of `glass_hwnd` so DWM's own `Present()` echo in
     /// WGC `DirtyRegions()` can be recognized and suppressed without dropping real updates.
     glass_local: PhysRect,
@@ -212,7 +215,7 @@ impl DesktopCapture {
             strip_cache_size: (0, 0),
             strip_cache_format: tex_format,
             strip_min_height: DEFAULT_MENU_STRIP_HEIGHT,
-            menu_strip_enabled: false,
+            strip_cache_stale: true,
             glass_local,
             self_present_echo: 0,
             force_next_copy: true,
@@ -229,8 +232,12 @@ impl DesktopCapture {
         self.has_frame
     }
 
-    pub fn set_menu_strip_enabled(&mut self, enabled: bool) {
-        self.menu_strip_enabled = enabled;
+    pub fn mark_strip_cache_stale(&mut self) {
+        self.strip_cache_stale = true;
+    }
+
+    pub fn is_strip_cache_stale(&self) -> bool {
+        self.strip_cache_stale
     }
 
     pub fn set_idle_wait(&mut self, wait_ms: u32) {
@@ -238,8 +245,10 @@ impl DesktopCapture {
     }
 
     /// Screen rect to copy out of the same display frame. `None` stops the extra copy.
-    /// Immediately populates `plate_tex` from the bottom strip cache so opening a menu
-    /// on a completely static desktop never stalls and never pins a 4K WGC buffer.
+    /// Immediately populates `plate_tex` from the bottom strip cache when fresh so opening
+    /// a menu on a completely static desktop never stalls and never pins a 4K WGC buffer.
+    /// When the strip cache is marked stale, clears `plate_tex` so the menu waits for a
+    /// fresh live WGC frame instead of flashing stale black or ghost-notification pixels.
     pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
         self.plate_region = region;
         let Some(region) = region else {
@@ -253,6 +262,12 @@ impl DesktopCapture {
         if needed_from_bottom > self.strip_min_height {
             self.strip_min_height = needed_from_bottom.min(mon_h);
         }
+        if self.strip_cache_stale {
+            self.plate_size = (0, 0);
+            self.plate_tex = None;
+            self.plate_srv = None;
+            return;
+        }
         if let Some(src) = self.strip_cache_tex.clone() {
             let (w, h) = self.strip_cache_size;
             let origin_y = self.strip_cache_origin_y;
@@ -265,9 +280,12 @@ impl DesktopCapture {
     }
 
     /// Returns true when the active `plate_region` is already populated from and fully
-    /// covered vertically by the cached bottom desktop strip, allowing a menu opening
+    /// covered vertically by a fresh cached bottom desktop strip, allowing a menu opening
     /// from `Asleep` to animate immediately at full VSync before WGC restarts.
     pub fn plate_covered_by_strip_cache(&self) -> bool {
+        if self.strip_cache_stale {
+            return false;
+        }
         let Some(region) = self.plate_region else {
             return false;
         };
@@ -355,6 +373,7 @@ impl DesktopCapture {
     /// Releases the active capture handle while hidden for fullscreen so games and
     /// fullscreen video players face zero DWM/DXGI duplication contention.
     pub fn pause(&mut self) {
+        self.strip_cache_stale = true;
         if self.use_wgc {
             if let Some(wgc) = self.wgc.as_mut() {
                 wgc.pause();
@@ -374,6 +393,7 @@ impl DesktopCapture {
     /// ignoring per-frame `DirtyRegions()`.
     pub fn invalidate_backdrop_cache(&mut self) {
         self.force_next_copy = true;
+        self.strip_cache_stale = true;
     }
 
     /// Records that `glass_hwnd` just called `Present()`, allowing WGC to recognize and
@@ -430,6 +450,7 @@ impl DesktopCapture {
         }
         self.self_present_echo = 0;
         self.force_next_copy = true;
+        self.strip_cache_stale = true;
         self.change_probe.reset();
         let ok = self.ensure_wgc_running();
         super::control::set_wgc_active(ok);
@@ -619,16 +640,17 @@ impl DesktopCapture {
                 || self.plate_tex.is_none()
                 || dirty_intersects_excluding_echo(dirty, rect, self.glass_local, suppress_echo).0
         });
-        let strip_dirty = force_copy
+        let strip_needs_full = force_copy
             || self.strip_cache_tex.is_none()
-            || (self.menu_strip_enabled
-                && dirty_intersects_excluding_echo(
-                    dirty,
-                    strip_local,
-                    self.glass_local,
-                    suppress_echo,
-                )
-                .0);
+            || self.strip_cache_stale
+            || self.strip_cache_size != (desc.Width, strip_h)
+            || self.strip_cache_origin_y != strip_origin_y
+            || self.strip_cache_format != self.tex_format;
+        let strip_dirty_rect = if strip_needs_full {
+            None
+        } else {
+            dirty_bounds_excluding_echo(dirty, strip_local, self.glass_local, suppress_echo)
+        };
 
         let mut bar_pixels_changed = false;
         if bar_dirty {
@@ -693,8 +715,10 @@ impl DesktopCapture {
                 );
             }
         }
-        if strip_dirty {
+        if strip_needs_full {
             self.cache_monitor_frame(latest.texture(), desc.Width, desc.Height);
+        } else if let Some(dirty_rect) = strip_dirty_rect {
+            self.cache_monitor_strip_rect(latest.texture(), dirty_rect);
         }
         if plate_dirty {
             self.copy_plate(latest.texture(), desc.Width, desc.Height);
@@ -980,6 +1004,51 @@ fn dirty_intersects_excluding_echo(
     (intersects, saw_echo)
 }
 
+/// Returns the clamped bounding rectangle of all WGC dirty regions intersecting `target`
+/// (excluding `echo_rect` when `suppress_echo` is true), or `None` when nothing in `target`
+/// changed. Used to keep `strip_cache_tex` pixel-exact with a single minimal GPU sub-copy.
+fn dirty_bounds_excluding_echo(
+    dirty: Option<&[PhysRect]>,
+    target: PhysRect,
+    echo_rect: PhysRect,
+    suppress_echo: bool,
+) -> Option<PhysRect> {
+    if target.width() <= 0 || target.height() <= 0 {
+        return None;
+    }
+    let Some(rects) = dirty else {
+        return Some(target);
+    };
+    let mut bounds: Option<PhysRect> = None;
+    for &r in rects {
+        if suppress_echo && r == echo_rect {
+            continue;
+        }
+        let left = r.left.max(target.left);
+        let top = r.top.max(target.top);
+        let right = r.right.min(target.right);
+        let bottom = r.bottom.min(target.bottom);
+        if left >= right || top >= bottom {
+            continue;
+        }
+        bounds = Some(match bounds {
+            None => PhysRect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            Some(acc) => PhysRect {
+                left: acc.left.min(left),
+                top: acc.top.min(top),
+                right: acc.right.max(right),
+                bottom: acc.bottom.max(bottom),
+            },
+        });
+    }
+    bounds
+}
+
 fn bottom_strip_bounds(tex_h: u32, min_height: u32) -> (u32, u32) {
     let strip_h = min_height.max(1).min(tex_h);
     let origin_y = tex_h.saturating_sub(strip_h);
@@ -1033,6 +1102,39 @@ impl DesktopCapture {
                 self.context
                     .CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, Some(&src_box));
             }
+            self.strip_cache_stale = false;
+        }
+    }
+
+    /// Incrementally updates only the dirty sub-rectangle inside the already-allocated
+    /// `strip_cache_tex`, keeping dismissed toasts and minimized windows from leaving
+    /// ghost pixels even while the pointer is away from the taskbar.
+    fn cache_monitor_strip_rect(&mut self, src: &ID3D11Texture2D, dirty_rect: PhysRect) {
+        let Some(dst) = self.strip_cache_tex.as_ref() else {
+            return;
+        };
+        let (strip_w, strip_h) = self.strip_cache_size;
+        let origin_y = self.strip_cache_origin_y as i32;
+        let left = dirty_rect.left.clamp(0, strip_w as i32);
+        let right = dirty_rect.right.clamp(0, strip_w as i32);
+        let top = dirty_rect.top.clamp(origin_y, origin_y + strip_h as i32);
+        let bottom = dirty_rect.bottom.clamp(origin_y, origin_y + strip_h as i32);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let dst_x = left as u32;
+        let dst_y = (top - origin_y) as u32;
+        let src_box = D3D11_BOX {
+            left: left as u32,
+            top: top as u32,
+            front: 0,
+            right: right as u32,
+            bottom: bottom as u32,
+            back: 1,
+        };
+        unsafe {
+            self.context
+                .CopySubresourceRegion(dst, 0, dst_x, dst_y, 0, src, 0, Some(&src_box));
         }
     }
 
@@ -1202,6 +1304,70 @@ mod tests {
         assert_eq!(
             dirty_intersects_excluding_echo(Some(&fullscreen_wallpaper), bar, glass_echo, true),
             (true, false)
+        );
+    }
+
+    #[test]
+    fn dirty_bounds_clamps_toast_and_window_updates_while_ignoring_self_echo() {
+        let strip = PhysRect {
+            left: 0,
+            top: 720,
+            right: 3840,
+            bottom: 2160,
+        };
+        let glass_echo = PhysRect {
+            left: 0,
+            top: 2022,
+            right: 3840,
+            bottom: 2160,
+        };
+        // Full-frame dirty (None) yields the entire strip.
+        assert_eq!(
+            dirty_bounds_excluding_echo(None, strip, glass_echo, true),
+            Some(strip)
+        );
+        // Updates entirely above the strip yield None.
+        let top_only = [PhysRect {
+            left: 100,
+            top: 40,
+            right: 1200,
+            bottom: 600,
+        }];
+        assert_eq!(
+            dirty_bounds_excluding_echo(Some(&top_only), strip, glass_echo, true),
+            None
+        );
+        // Pure glass self-echo is ignored while suppress_echo is armed.
+        assert_eq!(
+            dirty_bounds_excluding_echo(Some(&[glass_echo]), strip, glass_echo, true),
+            None
+        );
+        // Bottom-right toast notification disappearing yields its exact clamped box.
+        let toast = PhysRect {
+            left: 3420,
+            top: 1720,
+            right: 3820,
+            bottom: 1960,
+        };
+        assert_eq!(
+            dirty_bounds_excluding_echo(Some(&[glass_echo, toast]), strip, glass_echo, true),
+            Some(toast)
+        );
+        // Tall window crossing strip top clamps cleanly and unions with another dirty rect.
+        let tall_win = PhysRect {
+            left: 200,
+            top: 100,
+            right: 1600,
+            bottom: 1500,
+        };
+        assert_eq!(
+            dirty_bounds_excluding_echo(Some(&[tall_win, toast]), strip, glass_echo, true),
+            Some(PhysRect {
+                left: 200,
+                top: 720,
+                right: 3820,
+                bottom: 1960,
+            })
         );
     }
 }

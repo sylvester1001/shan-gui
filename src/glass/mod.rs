@@ -854,6 +854,14 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         yield_ctrl.maintain_zorder(glass_hwnd, ui_hwnd);
 
+        // Consume any top-level show/hide/minimize/foreground event observed while WGC was
+        // paused/asleep BEFORE `menu_plate.begin_frame()` calls `set_plate_region()`, so a
+        // newly opened menu can never copy stale pixels (e.g. dismissed toast notifications
+        // or a minimized black window) out of `strip_cache_tex`.
+        if control::take_strip_stale() && capture.is_wgc() && !wgc_lifecycle.is_live() {
+            capture.mark_strip_cache_stale();
+        }
+
         diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
         menu_plate.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading();
@@ -865,7 +873,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             .map(|engine| engine.update(fx_space, fx_tick_now))
             .unwrap_or((false, false));
         let pointer_hot = pointer_in_bar_hotzone(bar_rect);
-        capture.set_menu_strip_enabled(menu_open || pointer_hot);
 
         let fast_poll = menu_active
             || fx_active
@@ -883,10 +890,20 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 || menu_plate.is_closing()
                 || capture.plate_covered_by_strip_cache());
         if capture.is_wgc() && !defer_wgc_lifecycle {
-            let wake_signal = control::take_capture_wake();
+            let mut wake_signal = control::take_capture_wake();
             let fg_changed = control::take_foreground_window();
             let bar_overlap = control::take_bar_overlap();
             let external_yield_until = control::take_launch_yield(fx_tick_now);
+            // If desktop windows changed while WGC was `Asleep`, pre-warm WGC as soon as
+            // the pointer enters the bar hotzone so the strip cache refreshes before the
+            // user clicks instead of stalling or flashing stale backdrop on menu open.
+            if pointer_hot
+                && capture.is_strip_cache_stale()
+                && matches!(wgc_lifecycle.mode(), CaptureMode::Asleep)
+                && !fx_active
+            {
+                wake_signal = true;
+            }
             let detected_proc = launch_watch.as_mut().and_then(|lw| match wgc_lifecycle.mode() {
                 CaptureMode::Asleep => {
                     if (wake_signal || bar_overlap) && external_yield_until.is_none() {
@@ -988,9 +1005,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             last_theme = theme_kind;
         }
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
-        // When click FX or liquid popup motion is running, poll capture non-blockingly so
-        // animation frames lock smoothly to the display refresh rate via DWM pacing.
-        let cap_timeout = if (fx_active && !renderer.waitable_obj.is_invalid()) || menu_fading {
+        // When click FX or liquid popup motion is running with a ready backdrop, poll capture
+        // non-blockingly so animation frames lock smoothly to the display refresh rate via DWM
+        // pacing. When a menu is waiting on its very first fresh WGC frame after a stale strip,
+        // wait briefly on the WGC frame event instead of busy-spinning.
+        let cap_timeout = if (fx_active && !renderer.waitable_obj.is_invalid())
+            || (menu_fading && capture.plate_sources().is_some())
+        {
             0
         } else if fast_poll || theme_changed {
             8

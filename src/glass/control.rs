@@ -23,6 +23,7 @@ struct YieldState {
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static FG_WINDOW_CHANGED: AtomicBool = AtomicBool::new(false);
 static BAR_OVERLAP_PENDING: AtomicBool = AtomicBool::new(false);
+static STRIP_STALE_PENDING: AtomicBool = AtomicBool::new(false);
 static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static SECURE_DESKTOP: AtomicBool = AtomicBool::new(false);
 static SESSION_UNLOCK_PENDING: AtomicBool = AtomicBool::new(false);
@@ -75,6 +76,17 @@ pub fn notify_bar_overlap() {
 
 pub fn take_bar_overlap() -> bool {
     BAR_OVERLAP_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// Marks the cached bottom menu strip potentially out of date (e.g. a top-level window
+/// or toast notification appeared, hid, or minimized while WGC was `Asleep`). Intentionally
+/// does NOT wake the glass loop so idle power stays zero until the user interacts with the bar.
+pub fn notify_strip_stale() {
+    STRIP_STALE_PENDING.store(true, Ordering::Release);
+}
+
+pub fn take_strip_stale() -> bool {
+    STRIP_STALE_PENDING.swap(false, Ordering::AcqRel)
 }
 
 /// Signals that the user session locked, disconnected, or entered suspend so WGC pauses
@@ -248,5 +260,11 @@ mod tests {
         notify_secure_desktop_exit();
         assert!(!is_desktop_paused());
         assert!(take_desktop_switch());
+
+        let _ = take_strip_stale();
+        assert!(!take_strip_stale());
+        notify_strip_stale();
+        assert!(take_strip_stale());
+        assert!(!take_strip_stale());
     }
 }

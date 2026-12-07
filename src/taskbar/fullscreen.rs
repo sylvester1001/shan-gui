@@ -29,10 +29,10 @@ use windows::Win32::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
         WindowsAndMessaging::{
-            DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER,
-            GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect,
+            DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_DESKTOPSWITCH,
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
+            GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect,
             GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MSG, PostMessageW,
             TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
         },
@@ -355,11 +355,18 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED) {
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
+    ) {
         if is_fullscreen_hidden() {
             return;
         }
         if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+            return;
+        }
+        if matches!(event, EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED) {
+            crate::glass::control::notify_strip_stale();
             return;
         }
         let allow_cloaked = event == EVENT_OBJECT_SHOW;
@@ -371,6 +378,8 @@ unsafe extern "system" fn win_event_proc(
                 crate::glass::control::request_capture_wake();
             } else if touches_capture {
                 crate::glass::control::request_capture_wake();
+            } else {
+                crate::glass::control::notify_strip_stale();
             }
         });
         return;
@@ -393,6 +402,7 @@ unsafe extern "system" fn win_event_proc(
                     detector.classify_bar_intersection(hwnd, true);
                 let prev_touched = PREV_FG_TOUCHED_CAPTURE.swap(touches_capture, Ordering::AcqRel);
                 crate::glass::control::notify_foreground_window(overlaps_bar);
+                crate::glass::control::notify_strip_stale();
                 if !yielded {
                     // Wake WGC when the new foreground window touches the capture band, when
                     // the previous foreground window did (e.g. closing/minimizing a window
@@ -422,11 +432,13 @@ unsafe extern "system" fn win_event_proc(
                 }
             }
             EVENT_SYSTEM_MINIMIZESTART => {
+                crate::glass::control::notify_strip_stale();
                 if !yielded {
                     crate::glass::control::request_capture_wake();
                 }
             }
             EVENT_SYSTEM_MINIMIZEEND => {
+                crate::glass::control::notify_strip_stale();
                 if !yielded {
                     let (overlaps_bar, touches_capture) =
                         detector.classify_bar_intersection(hwnd, false);
@@ -477,7 +489,7 @@ fn run_win_event_watcher() {
             ),
             SetWinEventHook(
                 EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_HIDE,
                 None,
                 Some(win_event_proc),
                 0,
@@ -485,7 +497,7 @@ fn run_win_event_watcher() {
                 flags,
             ),
             SetWinEventHook(
-                EVENT_OBJECT_UNCLOAKED,
+                EVENT_OBJECT_CLOAKED,
                 EVENT_OBJECT_UNCLOAKED,
                 None,
                 Some(win_event_proc),
