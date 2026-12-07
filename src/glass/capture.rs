@@ -43,16 +43,32 @@ impl Drop for FrameReleaseGuard<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureUpdate {
     pub has_frame: bool,
-    pub updated: bool,
+    /// True when the bar backdrop region updated and the taskbar needs a redraw.
+    pub bar_updated: bool,
+    /// True when the active menu/preview plate region updated and the plate needs a re-blur.
+    pub plate_updated: bool,
     pub available: bool,
     /// True when pixels behind the bar itself actually changed (resets WGC idle-sleep).
     pub bar_pixels_changed: bool,
 }
 
+impl CaptureUpdate {
+    pub fn any_updated(self) -> bool {
+        self.bar_updated || self.plate_updated
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct WgcFrameOutcome {
-    updated: bool,
+    bar_updated: bool,
+    plate_updated: bool,
     bar_pixels_changed: bool,
+}
+
+impl WgcFrameOutcome {
+    fn any_updated(self) -> bool {
+        self.bar_updated || self.plate_updated
+    }
 }
 
 /// Default bottom desktop strip cached while hovering or opening menus.
@@ -103,6 +119,10 @@ pub struct DesktopCapture {
     glass_local: PhysRect,
     /// Pending self-echo budget incremented whenever `glass_hwnd` presents a frame.
     self_present_echo: u8,
+    /// Pending self-echo budget incremented whenever `GlassPlate` presents a frame, so
+    /// DWM's dirty-rect echo for the excluded plate window cannot self-trigger bar/plate
+    /// re-blurs on a static desktop.
+    plate_present_echo: u8,
     /// Forces the next WGC frame to copy the bar/strip/plate regions unconditionally,
     /// ignoring per-frame `DirtyRegions()`, so resuming after `Asleep`, `Yield`, or a
     /// session unlock can never keep a stale pre-pause backdrop.
@@ -218,6 +238,7 @@ impl DesktopCapture {
             strip_cache_stale: true,
             glass_local,
             self_present_echo: 0,
+            plate_present_echo: 0,
             force_next_copy: true,
             change_probe: BackdropChangeProbe::new(tex_format),
             last_dirty_log: Instant::now() - Duration::from_secs(1),
@@ -250,6 +271,9 @@ impl DesktopCapture {
     /// When the strip cache is marked stale, clears `plate_tex` so the menu waits for a
     /// fresh live WGC frame instead of flashing stale black or ghost-notification pixels.
     pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
+        if self.plate_region != region {
+            self.plate_present_echo = 0;
+        }
         self.plate_region = region;
         let Some(region) = region else {
             self.plate_size = (0, 0);
@@ -380,6 +404,7 @@ impl DesktopCapture {
             }
             super::control::set_wgc_active(false);
             self.self_present_echo = 0;
+            self.plate_present_echo = 0;
             self.change_probe.reset();
             self.has_frame = false;
             return;
@@ -405,6 +430,15 @@ impl DesktopCapture {
         }
     }
 
+    /// Records that `GlassPlate` just called `Present()`, allowing WGC to recognize and
+    /// drop the single DWM `DirtyRegions` echo for the active `plate_local` rect instead
+    /// of self-triggering bar/plate re-blurs during menu animation.
+    pub fn note_plate_present(&mut self) {
+        if self.use_wgc {
+            self.plate_present_echo = self.plate_present_echo.saturating_add(1).min(2);
+        }
+    }
+
     /// Pauses the WGC session and frees its 4K DWM frame pool while keeping the last
     /// captured `backdrop_sharp` and `strip_cache_tex` intact so the bar continues
     /// rendering real Liquid Glass refraction with zero capture overhead.
@@ -418,6 +452,7 @@ impl DesktopCapture {
             wgc.pause();
         }
         self.self_present_echo = 0;
+        self.plate_present_echo = 0;
         self.force_next_copy = true;
         self.change_probe.reset();
         flush_and_trim();
@@ -430,6 +465,7 @@ impl DesktopCapture {
             return false;
         }
         self.self_present_echo = 0;
+        self.plate_present_echo = 0;
         self.force_next_copy = true;
         self.change_probe.reset();
         let ok = self.ensure_wgc_running();
@@ -449,6 +485,7 @@ impl DesktopCapture {
             wgc.pause();
         }
         self.self_present_echo = 0;
+        self.plate_present_echo = 0;
         self.force_next_copy = true;
         self.strip_cache_stale = true;
         self.change_probe.reset();
@@ -488,14 +525,14 @@ impl DesktopCapture {
         self.update_dda(timeout_ms)
     }
 
-    /// Pull a newer WGC frame without waiting. Returns `(updated, bar_pixels_changed)`.
-    pub fn refresh_latest(&mut self) -> (bool, bool) {
+    /// Pull a newer WGC frame without waiting. Returns `(bar_updated, plate_updated, bar_pixels_changed)`.
+    pub fn refresh_latest(&mut self) -> (bool, bool, bool) {
         if !self.use_wgc {
-            return (false, false);
+            return (false, false, false);
         }
         self.take_wgc_frame()
-            .map(|o| (o.updated, o.bar_pixels_changed))
-            .unwrap_or((false, false))
+            .map(|o| (o.bar_updated, o.plate_updated, o.bar_pixels_changed))
+            .unwrap_or((false, false, false))
     }
 
     fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
@@ -503,10 +540,11 @@ impl DesktopCapture {
             return self.fallback_to_dda("WGC session missing");
         }
         match self.take_wgc_frame() {
-            Ok(outcome) if outcome.updated => {
+            Ok(outcome) if outcome.any_updated() => {
                 return CaptureUpdate {
                     has_frame: self.has_frame,
-                    updated: true,
+                    bar_updated: outcome.bar_updated,
+                    plate_updated: outcome.plate_updated,
                     available: true,
                     bar_pixels_changed: outcome.bar_pixels_changed,
                 };
@@ -517,7 +555,8 @@ impl DesktopCapture {
         if timeout_ms == 0 {
             return CaptureUpdate {
                 has_frame: self.has_frame,
-                updated: false,
+                bar_updated: false,
+                plate_updated: false,
                 available: true,
                 bar_pixels_changed: false,
             };
@@ -532,7 +571,8 @@ impl DesktopCapture {
         match self.take_wgc_frame() {
             Ok(outcome) => CaptureUpdate {
                 has_frame: self.has_frame,
-                updated: outcome.updated,
+                bar_updated: outcome.bar_updated,
+                plate_updated: outcome.plate_updated,
                 available: true,
                 bar_pixels_changed: outcome.bar_pixels_changed,
             },
@@ -629,17 +669,34 @@ impl DesktopCapture {
         let dirty = latest.dirty_regions();
         let force_copy = !self.has_frame || format_changed || self.force_next_copy;
         let suppress_echo = self.self_present_echo > 0;
-        let (bar_ext_dirty, saw_glass_echo) =
-            dirty_intersects_excluding_echo(dirty, bar_local, self.glass_local, suppress_echo);
+        let suppress_plate_echo = self.plate_present_echo > 0;
+        let plate_echo = plate_local.map(|r| (r, suppress_plate_echo));
+        let (bar_ext_dirty, saw_glass_bar, saw_plate_bar) = dirty_intersects_excluding_echo(
+            dirty,
+            bar_local,
+            (self.glass_local, suppress_echo),
+            plate_echo,
+        );
+        let (plate_ext_dirty, saw_glass_plate, saw_plate_plate) = match plate_local {
+            Some(rect) => dirty_intersects_excluding_echo(
+                dirty,
+                rect,
+                (self.glass_local, suppress_echo),
+                plate_echo,
+            ),
+            None => (false, false, false),
+        };
+        let saw_glass_echo = saw_glass_bar || saw_glass_plate;
+        let saw_plate_echo = saw_plate_bar || saw_plate_plate;
         if saw_glass_echo && self.self_present_echo > 0 {
             self.self_present_echo -= 1;
         }
+        if saw_plate_echo && self.plate_present_echo > 0 {
+            self.plate_present_echo -= 1;
+        }
         let bar_dirty = force_copy || bar_ext_dirty;
-        let plate_dirty = plate_local.is_some_and(|rect| {
-            force_copy
-                || self.plate_tex.is_none()
-                || dirty_intersects_excluding_echo(dirty, rect, self.glass_local, suppress_echo).0
-        });
+        let plate_dirty =
+            plate_local.is_some() && (force_copy || self.plate_tex.is_none() || plate_ext_dirty);
         let strip_needs_full = force_copy
             || self.strip_cache_tex.is_none()
             || self.strip_cache_stale
@@ -649,7 +706,12 @@ impl DesktopCapture {
         let strip_dirty_rect = if strip_needs_full {
             None
         } else {
-            dirty_bounds_excluding_echo(dirty, strip_local, self.glass_local, suppress_echo)
+            dirty_bounds_excluding_echo(
+                dirty,
+                strip_local,
+                (self.glass_local, suppress_echo),
+                plate_echo,
+            )
         };
 
         let mut bar_pixels_changed = false;
@@ -732,7 +794,8 @@ impl DesktopCapture {
         // so both pool buffers stay free for DWM and never stall another app's GPU startup.
         drop(latest);
         Ok(WgcFrameOutcome {
-            updated: bar_dirty || plate_dirty,
+            bar_updated: bar_dirty,
+            plate_updated: plate_dirty,
             bar_pixels_changed,
         })
     }
@@ -747,7 +810,8 @@ impl DesktopCapture {
         self.last_reinit_attempt = Some(Instant::now());
         CaptureUpdate {
             has_frame: self.has_frame,
-            updated: false,
+            bar_updated: false,
+            plate_updated: false,
             available: self.duplication.is_some(),
             bar_pixels_changed: false,
         }
@@ -775,7 +839,8 @@ impl DesktopCapture {
             if self.duplication.is_none() {
                 return CaptureUpdate {
                     has_frame: self.has_frame,
-                    updated: false,
+                    bar_updated: false,
+                    plate_updated: false,
                     available: false,
                     bar_pixels_changed: false,
                 };
@@ -785,7 +850,8 @@ impl DesktopCapture {
         let Some(dupl) = self.duplication.as_ref() else {
             return CaptureUpdate {
                 has_frame: self.has_frame,
-                updated: false,
+                bar_updated: false,
+                plate_updated: false,
                 available: false,
                 bar_pixels_changed: false,
             };
@@ -828,7 +894,8 @@ impl DesktopCapture {
                                             );
                                             return CaptureUpdate {
                                                 has_frame: self.has_frame,
-                                                updated: false,
+                                                bar_updated: false,
+                                                plate_updated: false,
                                                 available: true,
                                                 bar_pixels_changed: false,
                                             };
@@ -902,7 +969,8 @@ impl DesktopCapture {
 
         CaptureUpdate {
             has_frame: self.has_frame,
-            updated,
+            bar_updated: updated,
+            plate_updated: updated && self.plate_region.is_some(),
             available: self.duplication.is_some(),
             bar_pixels_changed: updated,
         }
@@ -971,26 +1039,36 @@ fn copy_plate_from(
     }
 }
 
-/// Returns `(intersects_target, saw_echo_rect)` for a frame's WGC dirty regions.
-/// When `suppress_echo` is true, dirty rects equal to `echo_rect` (the exact clipped
-/// bounds of `glass_hwnd`, which DWM reports even when excluded from WGC capture) are
-/// ignored so our own `Present()` cannot trigger an infinite 60fps feedback loop.
+/// Returns `(intersects_target, saw_glass_echo, saw_plate_echo)` for a frame's WGC dirty
+/// regions. When an echo tuple's flag is true, dirty rects equal to that exact clipped
+/// window rect (`glass_hwnd` or `plate_hwnd`, which DWM still reports even when excluded
+/// from WGC capture) are ignored so our own `Present()` calls cannot trigger a self-feeding
+/// 60fps re-blur/re-present loop.
 fn dirty_intersects_excluding_echo(
     dirty: Option<&[PhysRect]>,
     target: PhysRect,
-    echo_rect: PhysRect,
-    suppress_echo: bool,
-) -> (bool, bool) {
+    glass_echo: (PhysRect, bool),
+    plate_echo: Option<(PhysRect, bool)>,
+) -> (bool, bool, bool) {
     let Some(rects) = dirty else {
-        return (true, false);
+        return (true, false, false);
     };
     let mut intersects = false;
-    let mut saw_echo = false;
+    let mut saw_glass = false;
+    let mut saw_plate = false;
     for &r in rects {
-        if r == echo_rect {
-            saw_echo = true;
-            if suppress_echo {
+        if r == glass_echo.0 {
+            saw_glass = true;
+            if glass_echo.1 {
                 continue;
+            }
+        }
+        if let Some((plate_rect, suppress_plate)) = plate_echo {
+            if r == plate_rect {
+                saw_plate = true;
+                if suppress_plate {
+                    continue;
+                }
             }
         }
         if r.left < target.right
@@ -1001,17 +1079,17 @@ fn dirty_intersects_excluding_echo(
             intersects = true;
         }
     }
-    (intersects, saw_echo)
+    (intersects, saw_glass, saw_plate)
 }
 
 /// Returns the clamped bounding rectangle of all WGC dirty regions intersecting `target`
-/// (excluding `echo_rect` when `suppress_echo` is true), or `None` when nothing in `target`
+/// (excluding armed `glass_echo` / `plate_echo` rects), or `None` when nothing in `target`
 /// changed. Used to keep `strip_cache_tex` pixel-exact with a single minimal GPU sub-copy.
 fn dirty_bounds_excluding_echo(
     dirty: Option<&[PhysRect]>,
     target: PhysRect,
-    echo_rect: PhysRect,
-    suppress_echo: bool,
+    glass_echo: (PhysRect, bool),
+    plate_echo: Option<(PhysRect, bool)>,
 ) -> Option<PhysRect> {
     if target.width() <= 0 || target.height() <= 0 {
         return None;
@@ -1021,8 +1099,13 @@ fn dirty_bounds_excluding_echo(
     };
     let mut bounds: Option<PhysRect> = None;
     for &r in rects {
-        if suppress_echo && r == echo_rect {
+        if glass_echo.1 && r == glass_echo.0 {
             continue;
+        }
+        if let Some((plate_rect, true)) = plate_echo {
+            if r == plate_rect {
+                continue;
+            }
         }
         let left = r.left.max(target.left);
         let top = r.top.max(target.top);
@@ -1268,42 +1351,84 @@ mod tests {
             bottom: 2160,
         }];
 
+        let plate_echo = PhysRect {
+            left: 1200,
+            top: 1500,
+            right: 1620,
+            bottom: 2040,
+        };
+
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&top_window), bar, glass_echo, true),
-            (false, false)
+            dirty_intersects_excluding_echo(Some(&top_window), bar, (glass_echo, true), None),
+            (false, false, false)
         );
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&touching_bar), bar, glass_echo, true),
-            (true, false)
+            dirty_intersects_excluding_echo(Some(&touching_bar), bar, (glass_echo, true), None),
+            (true, false, false)
         );
         assert_eq!(
-            dirty_intersects_excluding_echo(None, bar, glass_echo, true),
-            (true, false)
+            dirty_intersects_excluding_echo(None, bar, (glass_echo, true), None),
+            (true, false, false)
         );
         // Pure self-echo from `glass_hwnd.Present()` is suppressed while echo budget > 0.
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, glass_echo, true),
-            (false, true)
+            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, (glass_echo, true), None),
+            (false, true, false)
         );
         // Once echo budget is exhausted, even an identical rect passes through.
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, glass_echo, false),
-            (true, true)
+            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, (glass_echo, false), None),
+            (true, true, false)
+        );
+        // Pure self-echo from `plate_hwnd.Present()` (overlapping bar shadow) is suppressed
+        // for both `bar` and `plate` while `plate_present_echo > 0`.
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[plate_echo]),
+                bar,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
+            (false, false, true)
+        );
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[plate_echo]),
+                plate_echo,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
+            (false, false, true)
+        );
+        // Once plate echo budget is exhausted, an identical rect passes through.
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[plate_echo]),
+                plate_echo,
+                (glass_echo, true),
+                Some((plate_echo, false))
+            ),
+            (true, false, true)
         );
         // Mixed frame (self-echo + external window) still renders.
         assert_eq!(
             dirty_intersects_excluding_echo(
-                Some(&[glass_echo, touching_bar[0]]),
+                Some(&[glass_echo, plate_echo, touching_bar[0]]),
                 bar,
-                glass_echo,
-                true
+                (glass_echo, true),
+                Some((plate_echo, true))
             ),
-            (true, true)
+            (true, true, true)
         );
         // Fullscreen live wallpaper never matches `glass_echo` and always renders.
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&fullscreen_wallpaper), bar, glass_echo, true),
-            (true, false)
+            dirty_intersects_excluding_echo(
+                Some(&fullscreen_wallpaper),
+                bar,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
+            (true, false, false)
         );
     }
 
@@ -1321,9 +1446,15 @@ mod tests {
             right: 3840,
             bottom: 2160,
         };
+        let plate_echo = PhysRect {
+            left: 1200,
+            top: 1500,
+            right: 1620,
+            bottom: 2040,
+        };
         // Full-frame dirty (None) yields the entire strip.
         assert_eq!(
-            dirty_bounds_excluding_echo(None, strip, glass_echo, true),
+            dirty_bounds_excluding_echo(None, strip, (glass_echo, true), Some((plate_echo, true))),
             Some(strip)
         );
         // Updates entirely above the strip yield None.
@@ -1334,12 +1465,22 @@ mod tests {
             bottom: 600,
         }];
         assert_eq!(
-            dirty_bounds_excluding_echo(Some(&top_only), strip, glass_echo, true),
+            dirty_bounds_excluding_echo(
+                Some(&top_only),
+                strip,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
             None
         );
-        // Pure glass self-echo is ignored while suppress_echo is armed.
+        // Pure glass + plate self-echoes are ignored while armed.
         assert_eq!(
-            dirty_bounds_excluding_echo(Some(&[glass_echo]), strip, glass_echo, true),
+            dirty_bounds_excluding_echo(
+                Some(&[glass_echo, plate_echo]),
+                strip,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
             None
         );
         // Bottom-right toast notification disappearing yields its exact clamped box.
@@ -1350,7 +1491,12 @@ mod tests {
             bottom: 1960,
         };
         assert_eq!(
-            dirty_bounds_excluding_echo(Some(&[glass_echo, toast]), strip, glass_echo, true),
+            dirty_bounds_excluding_echo(
+                Some(&[glass_echo, plate_echo, toast]),
+                strip,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
             Some(toast)
         );
         // Tall window crossing strip top clamps cleanly and unions with another dirty rect.
@@ -1361,7 +1507,12 @@ mod tests {
             bottom: 1500,
         };
         assert_eq!(
-            dirty_bounds_excluding_echo(Some(&[tall_win, toast]), strip, glass_echo, true),
+            dirty_bounds_excluding_echo(
+                Some(&[tall_win, toast]),
+                strip,
+                (glass_echo, true),
+                Some((plate_echo, true))
+            ),
             Some(PhysRect {
                 left: 200,
                 top: 720,

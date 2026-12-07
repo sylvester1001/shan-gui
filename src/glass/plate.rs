@@ -1470,22 +1470,23 @@ impl GlassPlate {
             PresentOutcome::Presented
         }
     }
-
+    /// Draws and presents the active menu/preview glass plate. Returns `true` when
+    /// a frame was actually presented to `self.swap_chain` (used for WGC echo tracking).
     pub fn draw(
         &mut self,
         renderer: &D3DGlassRenderer,
         capture: &DesktopCapture,
         base: &GlassParamsCb,
         backdrop_updated: bool,
-    ) {
+    ) -> bool {
         if !self.visible() {
-            return;
+            return false;
         }
         if self.swap_chain.is_none() || self.rtv.is_none() || self.cb.is_none() {
-            return;
+            return false;
         }
         let Some(request) = self.logic.phase.request() else {
-            return;
+            return false;
         };
         let (sharp_tex, sharp_srv) = {
             let Some((tex, srv)) = capture.plate_sources() else {
@@ -1498,7 +1499,7 @@ impl GlassPlate {
                         )
                     });
                 }
-                return;
+                return false;
             };
             (tex.clone(), srv.clone())
         };
@@ -1507,7 +1508,7 @@ impl GlassPlate {
             if !blur.matches(plate_w, plate_h) {
                 if let Err(err) = blur.resize(plate_w, plate_h, capture.tex_format()) {
                     log::warn!("menu plate blur resize failed: {err:?}");
-                    return;
+                    return false;
                 }
                 self.blur_dirty = true;
             }
@@ -1525,7 +1526,7 @@ impl GlassPlate {
                 }
                 Err(err) => {
                     log::warn!("menu plate blur failed: {err:?}");
-                    return;
+                    return false;
                 }
             }
         }
@@ -1535,7 +1536,7 @@ impl GlassPlate {
         let wait_ms = if self.is_fading() { 32 } else { 16 };
         if !self.wait_for_frame(wait_ms) {
             self.telemetry.record_busy();
-            return;
+            return false;
         }
         self.logic.step_motion();
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
@@ -1544,20 +1545,22 @@ impl GlassPlate {
         if opacity <= 0.001 && !self.needs_comp_commit {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
+            let mut presented_clear = false;
             if let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) {
                 unsafe {
                     renderer
                         .context
                         .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
-                    let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+                    let _ = swap_chain.Present(1, DXGI_PRESENT(0));
                     let _ = renderer._comp_device.Commit();
+                    presented_clear = true;
                 }
             }
             self.logic.mark_presented(0.0);
             if !self.logic.motion.is_moving() {
                 self.telemetry.finish();
             }
-            return;
+            return presented_clear;
         }
         let radius = (request.material.blur_radius * request.scale.max(1.0)).max(1.0);
         if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
@@ -1565,7 +1568,7 @@ impl GlassPlate {
         }
         let blur_srv = {
             let Some(blur) = self.blur.as_mut() else {
-                return;
+                return false;
             };
             if self.blur_dirty {
                 if let Err(err) = blur.run(
@@ -1628,10 +1631,12 @@ impl GlassPlate {
                     format!("gen={} present failed: {err:?}", self.logic.seen_generation)
                 });
                 log::warn!("menu plate present failed: {err:?}");
+                false
             }
             Ok(PresentOutcome::Busy) => {
                 // Swap chain busy (`DXGI_ERROR_WAS_STILL_DRAWING`); retry on next tick.
                 self.telemetry.record_busy();
+                false
             }
             Ok(PresentOutcome::Presented) => {
                 self.presents_in_gen = self.presents_in_gen.saturating_add(1);
@@ -1652,6 +1657,7 @@ impl GlassPlate {
                 if !self.logic.motion.is_moving() {
                     self.telemetry.finish();
                 }
+                true
             }
         }
     }
@@ -2159,17 +2165,11 @@ impl GlassPlate {
                     .PSSetShaderResources(0, Some(&[None, None]));
             }
 
-            // Use `SyncInterval = 0` on the initial bind/move commit frame so DWM attaches
-            // the new surface/geometry without double-queuing two `SyncInterval = 1` frames;
-            // every subsequent animation frame uses `SyncInterval = 1` paired 1:1 with
-            // `wait_for_frame()` for rock-solid monitor-refresh cadence (60Hz–240Hz+).
-            let sync_interval = if self.needs_comp_commit || self.pending_window_rect.is_some() {
-                0
-            } else {
-                1
-            };
+            // Always use `SyncInterval = 1` paired 1:1 with `wait_for_frame()` — including
+            // frame 0 — so `FLIP_SEQUENTIAL` never queues a `Present(0)` + `Present(1)` pair
+            // inside the same VBlank (which stalls frame 2/3 for 22–33ms waiting to drain).
             swap_chain
-                .Present(sync_interval, DXGI_PRESENT(0))
+                .Present(1, DXGI_PRESENT(0))
                 .ok()
                 .context("plate Present")?;
             if let Some((rect, content_hwnd)) = self.pending_window_rect.take() {

@@ -673,7 +673,7 @@ impl GlassYieldController {
         fs_detector: &FullscreenDetector,
         cap: CaptureUpdate,
     ) {
-        if !(cap.has_frame && cap.updated) {
+        if !(cap.has_frame && cap.bar_updated) {
             return;
         }
         if fs_detector.has_background_fullscreen_excluding(0) {
@@ -1030,7 +1030,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         } else {
             CaptureUpdate {
                 has_frame: capture.has_frame(),
-                updated: false,
+                bar_updated: false,
+                plate_updated: false,
                 available: true,
                 bar_pixels_changed: false,
             }
@@ -1045,7 +1046,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         // cleanliness scans, relying on the <1ms `fullscreen-watch` WinEventHook atomic state.
         let animating_glass = menu_fading || fx_active;
         if fullscreen::is_fullscreen_hidden()
-            || (!animating_glass && cap.updated && fullscreen::sync_with_detector(&fs_detector))
+            || (!animating_glass
+                && cap.any_updated()
+                && fullscreen::sync_with_detector(&fs_detector))
         {
             if fullscreen::is_fullscreen_hidden() {
                 if menu_plate.visible() {
@@ -1059,7 +1062,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         let (suppress_render, force_settled_render) = yield_ctrl
             .resume_settle
-            .step(Instant::now(), cap.updated && cap.has_frame);
+            .step(Instant::now(), cap.bar_updated && cap.has_frame);
 
         if suppress_render || force_settled_render {
             // Keep forcing full bar copies across the settle window and into the first
@@ -1073,7 +1076,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
 
         let run_blur = cap.has_frame
-            && (cap.updated
+            && (cap.bar_updated
                 || !rendered_backdrop
                 || force_settled_render
                 || params_changed
@@ -1083,7 +1086,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         // while `DuplicateOutput` is re-acquiring its first post-fullscreen desktop frame, and
         // hold rendering during the brief post-fullscreen settle window.
         let should_render = !suppress_render
-            && (cap.updated
+            && (cap.bar_updated
                 || force_settled_render
                 || ((params_changed
                     || glass_shader_changed
@@ -1098,7 +1101,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             && (cap.has_frame || !rendered_initial);
 
         let mut freshly_rendered = false;
-        let mut backdrop_refreshed = false;
+        let mut bar_refreshed = false;
+        let mut plate_refreshed = false;
         let mut vsync_paced = false;
         if should_render {
             diag::glass_heartbeat(diag::GLASS_PHASE_BACKDROP);
@@ -1114,17 +1118,18 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 if !menu_fading && wait_started.elapsed() >= Duration::from_millis(2) {
                     vsync_paced = true;
                 }
-                let (refreshed, refreshed_pixels_changed) = if capture_live {
+                let (refreshed_bar, refreshed_plate, refreshed_pixels_changed) = if capture_live {
                     capture.refresh_latest()
                 } else {
-                    (false, false)
+                    (false, false, false)
                 };
-                backdrop_refreshed = refreshed;
+                bar_refreshed = refreshed_bar;
+                plate_refreshed = refreshed_plate;
                 // Re-query `capture.has_frame()` after `refresh_latest()` so if WGC's very
                 // first frame arrived during `wait_for_frame`, it is blurred and presented
                 // immediately instead of being dropped behind a stale `cap.has_frame == false`.
                 let has_frame = capture.has_frame();
-                let run_blur_now = has_frame && (run_blur || refreshed || !rendered_backdrop);
+                let run_blur_now = has_frame && (run_blur || refreshed_bar || !rendered_backdrop);
                 let src = has_frame.then(|| (capture.tex(), capture.srv(), capture.tex_format()));
                 let fx_now = Instant::now();
                 let fx_pass = click_fx.as_mut().map(|engine| (engine, fx_space, fx_now));
@@ -1156,10 +1161,12 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             std::thread::sleep(Duration::from_millis(16));
         }
 
-        let plate_backdrop_updated = cap.updated || backdrop_refreshed;
+        let plate_backdrop_updated = cap.plate_updated || plate_refreshed;
         if menu_fading || plate_backdrop_updated || menu_plate.needs_redraw() {
             diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
-            menu_plate.draw(&renderer, &capture, &cb, plate_backdrop_updated);
+            if menu_plate.draw(&renderer, &capture, &cb, plate_backdrop_updated) {
+                capture.note_plate_present();
+            }
         }
 
         // Popup animations pace directly on `GlassPlate`'s own DXGI frame-latency waitable
@@ -1169,8 +1176,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let menu_still_fading = menu_plate.is_fading();
         let pace_fx = !menu_still_fading
             && fx_active
-            && !cap.updated
-            && !backdrop_refreshed
+            && !cap.bar_updated
+            && !bar_refreshed
             && !vsync_paced
             && !matches!(wgc_lifecycle.mode(), CaptureMode::Yield { .. });
         if pace_fx {

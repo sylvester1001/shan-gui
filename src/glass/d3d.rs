@@ -153,8 +153,13 @@ impl D3DGlassRenderer {
             let device = device.context("D3D11 device is null")?;
             let context = context.context("D3D11 context is null")?;
             let dxgi_device: IDXGIDevice = device.cast().context("Cast to IDXGIDevice")?;
+            // Both `renderer.swap_chain` (bar) and `GlassPlate::swap_chain` (menu/preview)
+            // share this D3D11 device and pace themselves independently via their own
+            // waitable swap chains (`IDXGISwapChain2::SetMaximumFrameLatency(1)`). Keeping
+            // the device-wide limit at 3 avoids cross-swapchain present stalls when the bar
+            // and a fading popup both present within the same VBlank.
             if let Ok(dxgi_device1) = device.cast::<IDXGIDevice1>() {
-                let _ = dxgi_device1.SetMaximumFrameLatency(1);
+                let _ = dxgi_device1.SetMaximumFrameLatency(3);
             }
 
             let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
