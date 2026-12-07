@@ -1,9 +1,11 @@
 //! Per-window & taskbar app context menus with native Windows 11 Jump List sections
 //! and a single unified footer (`<App Name>`, `Pin/Unpin`, `Close / CloseAll` always last).
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
     Foundation::HWND,
@@ -290,18 +292,31 @@ fn run_menu_action(
     }
 }
 
+/// Process-wide cache of localized Shell display names keyed by trimmed AUMID.
+/// Avoids repeating `CoInitializeEx` + `SHCreateItemFromParsingName` + `CoUninitialize`
+/// on every taskbar right-click.
+static SHELL_DISPLAY_NAME_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+const MAX_SHELL_DISPLAY_NAME_CACHE_ENTRIES: usize = 256;
+
 /// Resolves the localized Windows Shell display name for an AUMID (e.g., `文件资源管理器`
 /// for `Microsoft.Windows.Explorer` on zh-CN Windows).
 fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
-    if aumid.trim().is_empty() {
+    let key = aumid.trim();
+    if key.is_empty() {
         return None;
     }
-    let parsing_name = format!("shell:AppsFolder\\{aumid}");
+    let cache = SHELL_DISPLAY_NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(key) {
+            return cached.clone();
+        }
+    }
+    let parsing_name = format!("shell:AppsFolder\\{key}");
     let wide: Vec<u16> = OsStr::new(&parsing_name)
         .encode_wide()
         .chain(Some(0))
         .collect();
-    unsafe {
+    let resolved = unsafe {
         let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(
             PCWSTR(wide.as_ptr()),
@@ -318,7 +333,14 @@ fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
             CoUninitialize();
         }
         result
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_SHELL_DISPLAY_NAME_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key.to_owned(), resolved.clone());
     }
+    resolved
 }
 
 fn save_pins(path: &PathBuf, config: &BarConfig, message: &str) {
@@ -363,10 +385,12 @@ mod tests {
 
     #[test]
     fn shell_display_name_resolves_for_explorer_aumid() {
-        let name = resolve_shell_app_display_name("Microsoft.Windows.Explorer");
+        let first = resolve_shell_app_display_name("Microsoft.Windows.Explorer");
         assert!(
-            name.as_deref().is_some_and(|s| !s.is_empty()),
-            "Explorer localized display name should resolve, got {name:?}"
+            first.as_deref().is_some_and(|s| !s.is_empty()),
+            "Explorer localized display name should resolve, got {first:?}"
         );
+        let second = resolve_shell_app_display_name(" Microsoft.Windows.Explorer ");
+        assert_eq!(second, first, "cached shell display name should match");
     }
 }

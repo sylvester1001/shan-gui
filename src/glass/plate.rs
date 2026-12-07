@@ -1159,6 +1159,7 @@ pub struct GlassPlate {
     hover_glow: HoverGlowAnim,
     telemetry: AnimTelemetry,
     hwnd: Option<HWND>,
+    dxgi_factory: Option<IDXGIFactory2>,
     swap_chain: Option<IDXGISwapChain1>,
     waitable_obj: HANDLE,
     rtv: Option<ID3D11RenderTargetView>,
@@ -1168,7 +1169,11 @@ pub struct GlassPlate {
     needs_comp_commit: bool,
     pending_window_rect: Option<(PhysRect, isize)>,
     current_window_rect: Option<PhysRect>,
+    /// Active plate render/clip dimensions for the current popup.
     size: (u32, u32),
+    /// Grow-only DirectComposition swap chain surface dimensions (`>= size`), reused across
+    /// tabs so rapid cross-tab menu switches avoid tearing down and recreating swap chains.
+    backing_size: (u32, u32),
     overlay_pipeline: Option<OverlayPipeline>,
     overlay_tex: Option<ID3D11Texture2D>,
     overlay_srv: Option<ID3D11ShaderResourceView>,
@@ -1197,6 +1202,7 @@ impl GlassPlate {
             hover_glow: HoverGlowAnim::new(),
             telemetry: AnimTelemetry::new(),
             hwnd: None,
+            dxgi_factory: None,
             swap_chain: None,
             waitable_obj: HANDLE::default(),
             rtv: None,
@@ -1207,6 +1213,7 @@ impl GlassPlate {
             pending_window_rect: None,
             current_window_rect: None,
             size: (0, 0),
+            backing_size: (0, 0),
             overlay_pipeline: None,
             overlay_tex: None,
             overlay_srv: None,
@@ -1837,16 +1844,22 @@ impl GlassPlate {
             self.current_window_rect = Some(plate);
         }
         let hwnd = self.hwnd.context("plate hwnd missing")?;
-        // Reuse the swap chain when dimensions match; rebuild only on size change
-        // or initial creation. Defer both `SetWindowPos` and `comp.Commit()` until
-        // frame 0 presents so morph handoffs never stretch or flash an empty frame.
+        // Reuse the grow-only backing swap chain whenever the requested plate fits inside
+        // `backing_size`, eliminating DXGI/DComp swap chain churn across rapid cross-tab
+        // menu switches. Defer `SetWindowPos` and `comp.Commit()` until frame 0 presents so
+        // morph handoffs and switches never stretch or flash an empty frame.
         let size_changed = self.size != (width, height);
         let rect_changed = self.current_window_rect != Some(plate);
-        if size_changed || self.swap_chain.is_none() || self._comp_target.is_none() {
-            self.rebuild_swapchain(renderer, hwnd, width, height, false)?;
-            self.size = (width, height);
+        let needs_rebuild = width > self.backing_size.0
+            || height > self.backing_size.1
+            || self.swap_chain.is_none()
+            || self._comp_target.is_none();
+        self.size = (width, height);
+        if needs_rebuild {
+            let (bw, bh) = grow_backing_size(self.backing_size, (width, height));
+            self.rebuild_swapchain(renderer, hwnd, bw, bh, false)?;
             self.pending_window_rect = Some((plate, content));
-        } else if rect_changed {
+        } else if rect_changed || size_changed {
             self.pending_window_rect = Some((plate, content));
             self.needs_comp_commit = true;
         } else {
@@ -1879,9 +1892,16 @@ impl GlassPlate {
             self.close_waitable();
             self.rtv = None;
             self.swap_chain = None;
+            self.backing_size = (0, 0);
 
-            let factory: IDXGIFactory2 =
-                CreateDXGIFactory1().context("CreateDXGIFactory1 for menu plate")?;
+            let factory = if let Some(factory) = self.dxgi_factory.clone() {
+                factory
+            } else {
+                let factory: IDXGIFactory2 =
+                    CreateDXGIFactory1().context("CreateDXGIFactory1 for menu plate")?;
+                self.dxgi_factory = Some(factory.clone());
+                factory
+            };
             let desc = windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -1971,6 +1991,7 @@ impl GlassPlate {
             }
 
             self.swap_chain = Some(swap_chain);
+            self.backing_size = (width, height);
             self.waitable_obj = waitable_obj;
             self.rtv = rtv;
         }
@@ -2162,6 +2183,28 @@ impl GlassPlate {
             Ok(PresentOutcome::Presented)
         }
     }
+}
+
+/// Computes the grow-only DirectComposition swap chain surface dimensions aligned up
+/// to a 128px quantum, preserving the high-water mark so rapid cross-tab menu switches
+/// between smaller or slightly different sizes never tear down and recreate the swap chain.
+fn grow_backing_size(current: (u32, u32), requested: (u32, u32)) -> (u32, u32) {
+    const QUANTUM: u32 = 128;
+    let align_up = |v: u32| -> u32 {
+        let v = v.max(1);
+        v.saturating_add(QUANTUM - 1) / QUANTUM * QUANTUM
+    };
+    let bw = if requested.0 > current.0 {
+        align_up(requested.0)
+    } else {
+        current.0
+    };
+    let bh = if requested.1 > current.1 {
+        align_up(requested.1)
+    } else {
+        current.1
+    };
+    (bw, bh)
 }
 
 /// Sculpted Apple Liquid Glass: lush convex rim refraction, subtle chromatic
@@ -2466,5 +2509,27 @@ mod tests {
         }
         assert!(!anim.is_active());
         assert_eq!(anim.strength, 0.0);
+    }
+
+    #[test]
+    fn grow_backing_size_is_monotonic_and_quantum_aligned() {
+        // First real popup grows from 16x16 precreate surface to 128px multiples.
+        let b1 = grow_backing_size((16, 16), (320, 460));
+        assert_eq!(b1, (384, 512));
+
+        // Switching to a smaller or slightly different menu within the quantum reuses as-is.
+        assert_eq!(grow_backing_size(b1, (260, 310)), (384, 512));
+        assert_eq!(grow_backing_size(b1, (384, 512)), (384, 512));
+
+        // Exceeding only height grows height while preserving width.
+        let b2 = grow_backing_size(b1, (340, 680));
+        assert_eq!(b2, (384, 768));
+
+        // Exceeding only width (e.g. wide preview) grows width while preserving height.
+        let b3 = grow_backing_size(b2, (640, 260));
+        assert_eq!(b3, (640, 768));
+
+        // Returning to a tiny menu never shrinks the high-water mark.
+        assert_eq!(grow_backing_size(b3, (220, 180)), (640, 768));
     }
 }
