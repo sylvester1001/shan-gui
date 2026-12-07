@@ -9,7 +9,9 @@
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
+        Foundation::{
+            CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+        },
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D},
             Direct3D11::{
@@ -55,7 +57,7 @@ use crate::{
         blur::DualKawaseBlur,
         bridge::{self, PlateRequest},
         capture::DesktopCapture,
-        d3d::{D3DGlassRenderer, GlassParamsCb},
+        d3d::{D3DGlassRenderer, GlassParamsCb, PresentStatus},
         shaders,
     },
     layout::PhysRect,
@@ -989,6 +991,7 @@ impl PlateLogic {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentOutcome {
     Presented,
+    Occluded,
     Busy,
 }
 
@@ -1297,8 +1300,40 @@ impl GlassPlate {
         Ok(())
     }
 
+    /// True while any visual popup animation is running (`LiquidOpen`, `LiquidMorph`,
+    /// `LiquidClose`, preview fade, or flowing hover glow). Excludes `PendingClear`.
+    pub fn is_animating(&self) -> bool {
+        self.logic.motion.is_moving()
+            || self.logic.clock.running()
+            || (self.logic.visible() && self.hover_glow.is_active())
+    }
+
     pub fn is_fading(&self) -> bool {
         self.logic.is_fading() || (self.logic.visible() && self.hover_glow.is_active())
+    }
+
+    fn has_draw_surface(&self) -> bool {
+        self.visible()
+            && self.swap_chain.is_some()
+            && self.rtv.is_some()
+            && self.cb.is_some()
+            && self.logic.phase.request().is_some()
+    }
+
+    /// Single source of truth for whether `draw()` has all GPU and backdrop prerequisites
+    /// needed to present a frame. Shared by `can_pace_vsync()` and `draw()`.
+    fn ready_to_draw(&self, capture: &DesktopCapture) -> bool {
+        self.has_draw_surface() && capture.plate_sources().is_some()
+    }
+
+    /// True when the plate is actively animating and ready to present with `Present(1, 0)`
+    /// so it can serve as the glass loop's single hardware VSync clock.
+    pub fn can_pace_vsync(&self, capture: &DesktopCapture) -> bool {
+        self.is_animating() && self.ready_to_draw(capture)
+    }
+
+    pub fn has_waitable_object(&self) -> bool {
+        !self.waitable_obj.is_invalid()
     }
 
     pub fn is_closing(&self) -> bool {
@@ -1417,7 +1452,8 @@ impl GlassPlate {
         if self.logic.should_conceal() {
             self.conceal(renderer, capture);
         } else if self.logic.phase.is_pending_clear() {
-            let busy = self.clear_nonblocking(renderer, 32) == PresentOutcome::Busy;
+            let busy = self.clear_nonblocking(renderer, renderer.frame_wait_timeout_ms())
+                == PresentOutcome::Busy;
             self.logic.finish_pending_clear(busy);
         }
     }
@@ -1470,37 +1506,34 @@ impl GlassPlate {
             PresentOutcome::Presented
         }
     }
-    /// Draws and presents the active menu/preview glass plate. Returns `true` when
-    /// a frame was actually presented to `self.swap_chain` (used for WGC echo tracking).
+    /// Draws and presents the active menu/preview glass plate. Returns `Some(PresentStatus)`
+    /// when a frame was presented to `self.swap_chain` (used for WGC echo tracking and
+    /// symmetric occluded VBlank fallback), or `None` when drawing was skipped.
     pub fn draw(
         &mut self,
         renderer: &D3DGlassRenderer,
         capture: &DesktopCapture,
         base: &GlassParamsCb,
         backdrop_updated: bool,
-    ) -> bool {
-        if !self.visible() {
-            return false;
+    ) -> Option<PresentStatus> {
+        if !self.ready_to_draw(capture) {
+            if self.has_draw_surface()
+                && capture.plate_sources().is_none()
+                && self.logged_no_src_gen != self.logic.seen_generation
+            {
+                self.logged_no_src_gen = self.logic.seen_generation;
+                diag::trace("plate", || {
+                    format!(
+                        "gen={} draw skipped: plate_sources=None",
+                        self.logic.seen_generation
+                    )
+                });
+            }
+            return None;
         }
-        if self.swap_chain.is_none() || self.rtv.is_none() || self.cb.is_none() {
-            return false;
-        }
-        let Some(request) = self.logic.phase.request() else {
-            return false;
-        };
+        let request = self.logic.phase.request()?;
         let (sharp_tex, sharp_srv) = {
-            let Some((tex, srv)) = capture.plate_sources() else {
-                if self.logged_no_src_gen != self.logic.seen_generation {
-                    self.logged_no_src_gen = self.logic.seen_generation;
-                    diag::trace("plate", || {
-                        format!(
-                            "gen={} draw skipped: plate_sources=None",
-                            self.logic.seen_generation
-                        )
-                    });
-                }
-                return false;
-            };
+            let (tex, srv) = capture.plate_sources()?;
             (tex.clone(), srv.clone())
         };
         let (plate_w, plate_h) = self.size;
@@ -1508,7 +1541,7 @@ impl GlassPlate {
             if !blur.matches(plate_w, plate_h) {
                 if let Err(err) = blur.resize(plate_w, plate_h, capture.tex_format()) {
                     log::warn!("menu plate blur resize failed: {err:?}");
-                    return false;
+                    return None;
                 }
                 self.blur_dirty = true;
             }
@@ -1526,17 +1559,21 @@ impl GlassPlate {
                 }
                 Err(err) => {
                     log::warn!("menu plate blur failed: {err:?}");
-                    return false;
+                    return None;
                 }
             }
         }
         // Acquire the swap chain's DXGI VSync frame slot BEFORE stepping the spring so
         // every animated frame samples post-VBlank time and paces cleanly at hardware
         // refresh rate (60Hz–240Hz+) with zero desktop-wide `DwmFlush()` stalls.
-        let wait_ms = if self.is_fading() { 32 } else { 16 };
+        let wait_ms = if self.is_animating() {
+            renderer.frame_wait_timeout_ms()
+        } else {
+            renderer.refresh_period_ms()
+        };
         if !self.wait_for_frame(wait_ms) {
             self.telemetry.record_busy();
-            return false;
+            return None;
         }
         self.logic.step_motion();
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
@@ -1545,22 +1582,26 @@ impl GlassPlate {
         if opacity <= 0.001 && !self.needs_comp_commit {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
-            let mut presented_clear = false;
+            let mut status = None;
             if let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) {
                 unsafe {
                     renderer
                         .context
                         .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
-                    let _ = swap_chain.Present(1, DXGI_PRESENT(0));
+                    let hr = swap_chain.Present(1, DXGI_PRESENT(0));
                     let _ = renderer._comp_device.Commit();
-                    presented_clear = true;
+                    status = Some(if hr == DXGI_STATUS_OCCLUDED {
+                        PresentStatus::Occluded
+                    } else {
+                        PresentStatus::Presented
+                    });
                 }
             }
             self.logic.mark_presented(0.0);
             if !self.logic.motion.is_moving() {
                 self.telemetry.finish();
             }
-            return presented_clear;
+            return status;
         }
         let radius = (request.material.blur_radius * request.scale.max(1.0)).max(1.0);
         if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
@@ -1568,7 +1609,7 @@ impl GlassPlate {
         }
         let blur_srv = {
             let Some(blur) = self.blur.as_mut() else {
-                return false;
+                return None;
             };
             if self.blur_dirty {
                 if let Err(err) = blur.run(
@@ -1631,14 +1672,14 @@ impl GlassPlate {
                     format!("gen={} present failed: {err:?}", self.logic.seen_generation)
                 });
                 log::warn!("menu plate present failed: {err:?}");
-                false
+                None
             }
             Ok(PresentOutcome::Busy) => {
                 // Swap chain busy (`DXGI_ERROR_WAS_STILL_DRAWING`); retry on next tick.
                 self.telemetry.record_busy();
-                false
+                None
             }
-            Ok(PresentOutcome::Presented) => {
+            Ok(outcome @ (PresentOutcome::Presented | PresentOutcome::Occluded)) => {
                 self.presents_in_gen = self.presents_in_gen.saturating_add(1);
                 self.telemetry.record_present();
                 if self.logged_present_gen != self.logic.seen_generation {
@@ -1657,7 +1698,11 @@ impl GlassPlate {
                 if !self.logic.motion.is_moving() {
                     self.telemetry.finish();
                 }
-                true
+                Some(if outcome == PresentOutcome::Occluded {
+                    PresentStatus::Occluded
+                } else {
+                    PresentStatus::Presented
+                })
             }
         }
     }
@@ -2168,10 +2213,13 @@ impl GlassPlate {
             // Always use `SyncInterval = 1` paired 1:1 with `wait_for_frame()` — including
             // frame 0 — so `FLIP_SEQUENTIAL` never queues a `Present(0)` + `Present(1)` pair
             // inside the same VBlank (which stalls frame 2/3 for 22–33ms waiting to drain).
-            swap_chain
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .context("plate Present")?;
+            let hr = swap_chain.Present(1, DXGI_PRESENT(0));
+            let outcome = if hr == DXGI_STATUS_OCCLUDED {
+                PresentOutcome::Occluded
+            } else {
+                hr.ok().context("plate Present")?;
+                PresentOutcome::Presented
+            };
             if let Some((rect, content_hwnd)) = self.pending_window_rect.take() {
                 self.apply_window_rect(rect, content_hwnd);
                 self.needs_comp_commit = true;
@@ -2180,7 +2228,7 @@ impl GlassPlate {
                 let _ = renderer._comp_device.Commit();
                 self.needs_comp_commit = false;
             }
-            Ok(PresentOutcome::Presented)
+            Ok(outcome)
         }
     }
 }
