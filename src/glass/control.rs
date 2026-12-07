@@ -187,6 +187,15 @@ pub fn request_launch_yield_and_wait(duration: Duration, max_wait: Duration) {
         .wait_timeout_while(guard, max_wait, |st| st.wgc_active);
 }
 
+/// Returns true when an explicit app-launch WGC yield deadline is pending in the future,
+/// so active tab click FX does not delay pausing WGC for a launching app on low-VRAM GPUs.
+pub fn has_launch_yield_pending(now: Instant) -> bool {
+    if !LAUNCH_YIELD_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    lock_state().yield_until.is_some_and(|until| until > now)
+}
+
 /// Consumes a pending external launch-yield deadline (one-shot) if it lies in the future,
 /// so a later window appearance can shorten the active `Yield` window without the old
 /// deadline overwriting it on the next loop tick.
@@ -223,8 +232,10 @@ mod tests {
         let t0 = Instant::now();
         request_launch_yield_and_wait(Duration::from_millis(200), Duration::from_millis(80));
         assert!(t0.elapsed() < Duration::from_millis(20));
+        assert!(has_launch_yield_pending(Instant::now()));
         // One-shot consumption: first call returns the deadline, second returns None.
         assert!(take_launch_yield(Instant::now()).is_some());
+        assert!(!has_launch_yield_pending(Instant::now()));
         assert!(take_launch_yield(Instant::now()).is_none());
 
         set_wgc_active(true);

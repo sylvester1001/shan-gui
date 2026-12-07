@@ -881,14 +881,20 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         capture.set_idle_wait(if fast_poll { 8 } else { 100 });
 
         // Never run synchronous WGC session teardown/recreation (`5–320ms`) or
-        // `EnumProcesses` scans mid-animation when the menu plate already has a
-        // valid backdrop texture. Atomic control signals remain armed and run on
-        // the very next tick once the ~150–250ms popup motion settles.
-        let defer_wgc_lifecycle = menu_fading
-            && capture.plate_sources().is_some()
-            && (wgc_lifecycle.is_live()
-                || menu_plate.is_closing()
-                || capture.plate_covered_by_strip_cache());
+        // `EnumProcesses` scans mid-animation while a popup fade or tab click FX is
+        // animating over a valid backdrop. Atomic control signals remain armed and run
+        // on the very next tick once the short animation settles.
+        let defer_wgc_lifecycle = should_defer_wgc_lifecycle(
+            menu_fading,
+            menu_open,
+            menu_plate.is_closing(),
+            capture.plate_sources().is_some(),
+            capture.plate_covered_by_strip_cache(),
+            wgc_lifecycle.is_live(),
+            fx_active,
+            capture.has_frame() && rendered_backdrop,
+            control::has_launch_yield_pending(fx_tick_now),
+        );
         if capture.is_wgc() && !defer_wgc_lifecycle {
             let mut wake_signal = control::take_capture_wake();
             let fg_changed = control::take_foreground_window();
@@ -1034,11 +1040,12 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
 
         // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
-        // immediately without rendering. During active ~150-250ms popup motion, skip the
-        // synchronous `SHQueryUserNotificationState` RPC (`8-10ms`) and rely on the <1ms
-        // `fullscreen-watch` WinEventHook atomic state instead.
+        // immediately without rendering. During active popup motion or tab click FX, skip the
+        // synchronous `SHQueryUserNotificationState` RPC (`8-10ms`) and `EnumWindows` backdrop
+        // cleanliness scans, relying on the <1ms `fullscreen-watch` WinEventHook atomic state.
+        let animating_glass = menu_fading || fx_active;
         if fullscreen::is_fullscreen_hidden()
-            || (!menu_fading && cap.updated && fullscreen::sync_with_detector(&fs_detector))
+            || (!animating_glass && cap.updated && fullscreen::sync_with_detector(&fs_detector))
         {
             if fullscreen::is_fullscreen_hidden() {
                 if menu_plate.visible() {
@@ -1061,7 +1068,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             capture.invalidate_backdrop_cache();
         }
 
-        if !suppress_render && !menu_fading {
+        if !suppress_render && !animating_glass {
             yield_ctrl.track_backdrop_cleanliness(&mut capture, &fs_detector, cap);
         }
 
@@ -1199,9 +1206,55 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_defer_wgc_lifecycle(
+    menu_fading: bool,
+    menu_open: bool,
+    menu_closing: bool,
+    has_plate_sources: bool,
+    plate_covered_by_strip_cache: bool,
+    wgc_live: bool,
+    fx_active: bool,
+    has_bar_backdrop: bool,
+    launch_yield_pending: bool,
+) -> bool {
+    let defer_menu = menu_fading
+        && has_plate_sources
+        && (wgc_live || menu_closing || plate_covered_by_strip_cache);
+    let defer_fx = fx_active && !menu_open && has_bar_backdrop && !launch_yield_pending;
+    defer_menu || defer_fx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wgc_lifecycle_defers_during_click_fx_unless_menu_or_launch_yield_needs_it() {
+        // Tab click FX over a rendered bar defers WGC wake/poll whether WGC is asleep or live.
+        assert!(should_defer_wgc_lifecycle(
+            false, false, false, false, false, false, true, true, false
+        ));
+        assert!(should_defer_wgc_lifecycle(
+            false, false, false, false, false, true, true, true, false
+        ));
+        // Pending app-launch yield must not be blocked by click FX on low-VRAM GPUs.
+        assert!(!should_defer_wgc_lifecycle(
+            false, false, false, false, false, true, true, true, true
+        ));
+        // Startup (no rendered backdrop yet) never defers.
+        assert!(!should_defer_wgc_lifecycle(
+            false, false, false, false, false, false, true, false, false
+        ));
+        // Opening a menu whose strip cache is stale must not be deferred by overlapping click FX.
+        assert!(!should_defer_wgc_lifecycle(
+            true, true, false, false, false, false, true, true, false
+        ));
+        // Once click FX finishes, WGC lifecycle resumes on the very next tick.
+        assert!(!should_defer_wgc_lifecycle(
+            false, false, false, false, false, false, false, true, false
+        ));
+    }
 
     #[test]
     fn resume_settle_gate_suppresses_teardown_frames_then_flushes_once() {
