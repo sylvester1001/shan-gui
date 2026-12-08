@@ -29,9 +29,8 @@ use windows::Win32::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
         WindowsAndMessaging::{
-            DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_DESKTOPSWITCH,
-            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
+            DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_DESKTOPSWITCH,
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
             GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect,
             GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MSG, PostMessageW,
             TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
@@ -75,8 +74,6 @@ struct YieldState {
     phase: Option<YieldPhase>,
     ui_hwnd: isize,
     glass_hwnd: isize,
-    bar_phys: Option<PhysRect>,
-    capture_phys: Option<PhysRect>,
     known_fullscreen: Vec<isize>,
 }
 
@@ -164,17 +161,6 @@ pub fn ui_hwnd_raw() -> isize {
 
 pub fn register_glass_hwnd(hwnd_raw: isize) {
     lock_state().glass_hwnd = hwnd_raw;
-}
-
-pub fn register_bar_bands(bar_phys: PhysRect, capture_phys: PhysRect) {
-    let mut st = lock_state();
-    st.bar_phys = Some(bar_phys);
-    st.capture_phys = Some(capture_phys);
-}
-
-fn registered_bar_bands() -> (Option<PhysRect>, Option<PhysRect>) {
-    let st = lock_state();
-    (st.bar_phys, st.capture_phys)
 }
 
 pub fn glass_hwnd_raw() -> isize {
@@ -301,9 +287,6 @@ thread_local! {
     static HOOK_DETECTOR: FullscreenDetector = FullscreenDetector::new();
 }
 
-#[cfg(target_os = "windows")]
-static PREV_FG_TOUCHED_CAPTURE: AtomicBool = AtomicBool::new(false);
-
 /// Returns `true` when the active input desktop is the user's accessible desktop (`Default`)
 /// and `false` when Windows has switched into a secure desktop (`Winlogon`: lock screen,
 /// UAC prompt, Ctrl+Alt+Del).
@@ -355,36 +338,6 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    if matches!(
-        event,
-        EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
-    ) {
-        if is_fullscreen_hidden() {
-            return;
-        }
-        if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
-            return;
-        }
-        if matches!(event, EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED) {
-            crate::glass::control::notify_strip_stale();
-            return;
-        }
-        let allow_cloaked = event == EVENT_OBJECT_SHOW;
-        HOOK_DETECTOR.with(|detector| {
-            let (overlaps_bar, touches_capture) =
-                detector.classify_bar_intersection(hwnd, allow_cloaked);
-            if overlaps_bar {
-                crate::glass::control::notify_bar_overlap();
-                crate::glass::control::request_capture_wake();
-            } else if touches_capture {
-                crate::glass::control::request_capture_wake();
-            } else {
-                crate::glass::control::notify_strip_stale();
-            }
-        });
-        return;
-    }
-
     if event == EVENT_OBJECT_LOCATIONCHANGE {
         let fg = unsafe { GetForegroundWindow() };
         if hwnd != fg {
@@ -393,65 +346,7 @@ unsafe extern "system" fn win_event_proc(
     }
 
     HOOK_DETECTOR.with(|detector| {
-        let yielded = sync_with_detector(detector);
-        match event {
-            EVENT_SYSTEM_FOREGROUND => {
-                // Allow cloaked windows on FOREGROUND so Electron/Chromium apps whose saved
-                // position sits behind the bar start waking WGC in parallel with uncloaking.
-                let (overlaps_bar, touches_capture) =
-                    detector.classify_bar_intersection(hwnd, true);
-                let prev_touched = PREV_FG_TOUCHED_CAPTURE.swap(touches_capture, Ordering::AcqRel);
-                crate::glass::control::notify_foreground_window(overlaps_bar);
-                crate::glass::control::notify_strip_stale();
-                if !yielded {
-                    // Wake WGC when the new foreground window touches the capture band, when
-                    // the previous foreground window did (e.g. closing/minimizing a window
-                    // behind the bar while focus shifts elsewhere), or when focus returns to
-                    // the desktop shell (`Progman`/`WorkerW`).
-                    let returned_to_desktop = {
-                        let (cls, _) = crate::taskbar::flyout::window_text_and_class(hwnd);
-                        matches!(cls.as_str(), "Progman" | "WorkerW")
-                    };
-                    if returned_to_desktop || touches_capture || prev_touched {
-                        crate::glass::control::request_capture_wake();
-                    }
-                }
-            }
-            EVENT_OBJECT_LOCATIONCHANGE => {
-                if !yielded {
-                    let (overlaps_bar, touches_capture) =
-                        detector.classify_bar_intersection(hwnd, false);
-                    if overlaps_bar {
-                        PREV_FG_TOUCHED_CAPTURE.store(true, Ordering::Release);
-                        crate::glass::control::notify_bar_overlap();
-                        crate::glass::control::request_capture_wake();
-                    } else if touches_capture {
-                        PREV_FG_TOUCHED_CAPTURE.store(true, Ordering::Release);
-                        crate::glass::control::request_capture_wake();
-                    }
-                }
-            }
-            EVENT_SYSTEM_MINIMIZESTART => {
-                crate::glass::control::notify_strip_stale();
-                if !yielded {
-                    crate::glass::control::request_capture_wake();
-                }
-            }
-            EVENT_SYSTEM_MINIMIZEEND => {
-                crate::glass::control::notify_strip_stale();
-                if !yielded {
-                    let (overlaps_bar, touches_capture) =
-                        detector.classify_bar_intersection(hwnd, false);
-                    if overlaps_bar {
-                        crate::glass::control::notify_bar_overlap();
-                    }
-                    if touches_capture {
-                        crate::glass::control::request_capture_wake();
-                    }
-                }
-            }
-            _ => {}
-        }
+        let _ = sync_with_detector(detector);
     });
 }
 
@@ -488,24 +383,6 @@ fn run_win_event_watcher() {
                 flags,
             ),
             SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_HIDE,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                flags,
-            ),
-            SetWinEventHook(
-                EVENT_OBJECT_CLOAKED,
-                EVENT_OBJECT_UNCLOAKED,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                flags,
-            ),
-            SetWinEventHook(
                 EVENT_OBJECT_LOCATIONCHANGE,
                 EVENT_OBJECT_LOCATIONCHANGE,
                 None,
@@ -528,10 +405,6 @@ fn run_win_event_watcher() {
             }
         }
     }
-}
-
-pub(crate) fn rects_intersect(a: PhysRect, b: PhysRect) -> bool {
-    a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
 }
 
 pub(crate) fn is_window_covering_monitor(win_rect: PhysRect, mon_rect: PhysRect) -> bool {
@@ -622,63 +495,6 @@ impl FullscreenDetector {
         {
             let _ = (list, exclude_hwnd);
             false
-        }
-    }
-
-    /// Classifies how a visible external window intersects the taskbar on the primary monitor:
-    /// returns `(overlaps_bar_body, touches_capture_band)`.
-    /// - `overlaps_bar_body`: window extends behind the visible glass bar itself (`bar_phys`).
-    /// - `touches_capture_band`: window enters the bar's backdrop capture/blur pad (`capture_phys`).
-    #[cfg(target_os = "windows")]
-    pub(crate) fn classify_bar_intersection(&self, hwnd: HWND, allow_cloaked: bool) -> (bool, bool) {
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool()
-                || IsIconic(hwnd).as_bool()
-                || (!allow_cloaked && crate::taskbar::flyout::is_cloaked(hwnd))
-            {
-                return (false, false);
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == self.own_pid {
-                return (false, false);
-            }
-            let mut rect = RECT::default();
-            let got_dwm = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut RECT as *mut _,
-                std::mem::size_of::<RECT>() as u32,
-            )
-            .is_ok()
-                && rect.right > rect.left
-                && rect.bottom > rect.top;
-            let got_bounds = got_dwm || GetWindowRect(hwnd, &mut rect).is_ok();
-            if !got_bounds || rect.right <= rect.left || rect.bottom <= rect.top {
-                return (false, false);
-            }
-            let win_rect = PhysRect {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            };
-            let (bar_opt, cap_opt) = registered_bar_bands();
-            let bar_rect = bar_opt.unwrap_or(PhysRect {
-                left: self.primary_mon_rect.left,
-                top: self.primary_mon_rect.bottom.saturating_sub(96),
-                right: self.primary_mon_rect.right,
-                bottom: self.primary_mon_rect.bottom,
-            });
-            let cap_rect = cap_opt.unwrap_or(PhysRect {
-                left: self.primary_mon_rect.left,
-                top: self.primary_mon_rect.bottom.saturating_sub(220),
-                right: self.primary_mon_rect.right,
-                bottom: self.primary_mon_rect.bottom,
-            });
-            let overlaps_bar = rects_intersect(win_rect, bar_rect);
-            let touches_capture = overlaps_bar || rects_intersect(win_rect, cap_rect);
-            (overlaps_bar, touches_capture)
         }
     }
 

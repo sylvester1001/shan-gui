@@ -1336,10 +1336,6 @@ impl GlassPlate {
         !self.waitable_obj.is_invalid()
     }
 
-    pub fn is_closing(&self) -> bool {
-        self.logic.phase.is_closing()
-    }
-
     pub fn visible(&self) -> bool {
         self.logic.visible()
     }

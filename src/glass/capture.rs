@@ -184,20 +184,17 @@ impl DesktopCapture {
 
         let (use_wgc, wgc, duplication) = if dda_forced() {
             log::info!("capture backend=dda reason=SHAN_GUI_CAPTURE=dda");
-            super::control::set_wgc_active(false);
             crate::win32::set_bar_capture_exclusion(true);
             (false, None, try_duplicate(&output1, &device))
         } else {
             match super::wgc::WgcSession::start(&device, mon_rect) {
                 Ok(session) => {
                     crate::win32::set_bar_capture_exclusion(false);
-                    super::control::set_wgc_active(true);
                     log::info!("capture backend=wgc");
                     (true, Some(session), None)
                 }
                 Err(err) => {
                     log::warn!("capture backend=dda fallback={err:#}");
-                    super::control::set_wgc_active(false);
                     crate::win32::set_bar_capture_exclusion(true);
                     (false, None, try_duplicate(&output1, &device))
                 }
@@ -247,10 +244,6 @@ impl DesktopCapture {
         self.has_frame
     }
 
-    pub fn mark_strip_cache_stale(&mut self) {
-        self.strip_cache_stale = true;
-    }
-
     pub fn set_idle_wait(&mut self, wait_ms: u32) {
         self.idle_wait_ms = wait_ms.max(1);
     }
@@ -291,23 +284,6 @@ impl DesktopCapture {
 
     pub fn plate_sources(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView)> {
         Some((self.plate_tex.as_ref()?, self.plate_srv.as_ref()?))
-    }
-
-    /// Returns true when the active `plate_region` is already populated from and fully
-    /// covered vertically by a fresh cached bottom desktop strip, allowing a menu opening
-    /// from `Asleep` to animate immediately at full VSync before WGC restarts.
-    pub fn plate_covered_by_strip_cache(&self) -> bool {
-        if self.strip_cache_stale {
-            return false;
-        }
-        let Some(region) = self.plate_region else {
-            return false;
-        };
-        if self.plate_tex.is_none() || self.strip_cache_tex.is_none() {
-            return false;
-        }
-        let strip_top_screen = self.mon_rect.top + self.strip_cache_origin_y as i32;
-        region.top >= strip_top_screen
     }
 
     /// WGC: push the current HWND list again. DDA: set `WDA_EXCLUDEFROMCAPTURE`
@@ -392,7 +368,6 @@ impl DesktopCapture {
             if let Some(wgc) = self.wgc.as_mut() {
                 wgc.pause();
             }
-            super::control::set_wgc_active(false);
             self.self_present_echo = 0;
             self.plate_present_echo = 0;
             self.has_frame = false;
@@ -444,7 +419,6 @@ impl DesktopCapture {
         self.plate_present_echo = 0;
         self.force_next_copy = true;
         flush_and_trim();
-        super::control::set_wgc_active(false);
     }
 
     /// Resumes a paused WGC session when returning to `Live`.
@@ -456,7 +430,6 @@ impl DesktopCapture {
         self.plate_present_echo = 0;
         self.force_next_copy = true;
         let ok = self.ensure_wgc_running();
-        super::control::set_wgc_active(ok);
         ok
     }
 
@@ -476,7 +449,6 @@ impl DesktopCapture {
         self.force_next_copy = true;
         self.strip_cache_stale = true;
         let ok = self.ensure_wgc_running();
-        super::control::set_wgc_active(ok);
         ok
     }
 
@@ -570,7 +542,6 @@ impl DesktopCapture {
             .map(|wgc| wgc.is_running())
             .unwrap_or(false)
         {
-            super::control::set_wgc_active(true);
             return true;
         }
         let device = self.device.clone();
@@ -581,10 +552,8 @@ impl DesktopCapture {
         };
         if let Err(err) = restarted {
             log::warn!("WGC restart failed: {err:#}");
-            super::control::set_wgc_active(false);
             return false;
         }
-        super::control::set_wgc_active(true);
         true
     }
 
@@ -772,7 +741,6 @@ impl DesktopCapture {
         log::warn!("capture backend=dda fallback={reason}");
         self.use_wgc = false;
         self.wgc = None;
-        super::control::set_wgc_active(false);
         crate::win32::set_bar_capture_exclusion(true);
         self.duplication = try_duplicate(&self.output1, &self.device);
         self.last_reinit_attempt = Some(Instant::now());
