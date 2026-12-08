@@ -25,7 +25,6 @@ use windows::{
     core::Interface,
 };
 
-use super::probe::BackdropChangeProbe;
 use crate::layout::PhysRect;
 
 struct FrameReleaseGuard<'a> {
@@ -48,8 +47,6 @@ pub struct CaptureUpdate {
     /// True when the active menu/preview plate region updated and the plate needs a re-blur.
     pub plate_updated: bool,
     pub available: bool,
-    /// True when pixels behind the bar itself actually changed (resets WGC idle-sleep).
-    pub bar_pixels_changed: bool,
 }
 
 impl CaptureUpdate {
@@ -62,7 +59,6 @@ impl CaptureUpdate {
 struct WgcFrameOutcome {
     bar_updated: bool,
     plate_updated: bool,
-    bar_pixels_changed: bool,
 }
 
 impl WgcFrameOutcome {
@@ -127,7 +123,6 @@ pub struct DesktopCapture {
     /// ignoring per-frame `DirtyRegions()`, so resuming after `Asleep`, `Yield`, or a
     /// session unlock can never keep a stale pre-pause backdrop.
     force_next_copy: bool,
-    change_probe: BackdropChangeProbe,
     last_dirty_log: Instant,
 }
 
@@ -240,7 +235,6 @@ impl DesktopCapture {
             self_present_echo: 0,
             plate_present_echo: 0,
             force_next_copy: true,
-            change_probe: BackdropChangeProbe::new(tex_format),
             last_dirty_log: Instant::now() - Duration::from_secs(1),
         })
     }
@@ -255,10 +249,6 @@ impl DesktopCapture {
 
     pub fn mark_strip_cache_stale(&mut self) {
         self.strip_cache_stale = true;
-    }
-
-    pub fn is_strip_cache_stale(&self) -> bool {
-        self.strip_cache_stale
     }
 
     pub fn set_idle_wait(&mut self, wait_ms: u32) {
@@ -405,7 +395,6 @@ impl DesktopCapture {
             super::control::set_wgc_active(false);
             self.self_present_echo = 0;
             self.plate_present_echo = 0;
-            self.change_probe.reset();
             self.has_frame = false;
             return;
         }
@@ -454,7 +443,6 @@ impl DesktopCapture {
         self.self_present_echo = 0;
         self.plate_present_echo = 0;
         self.force_next_copy = true;
-        self.change_probe.reset();
         flush_and_trim();
         super::control::set_wgc_active(false);
     }
@@ -467,7 +455,6 @@ impl DesktopCapture {
         self.self_present_echo = 0;
         self.plate_present_echo = 0;
         self.force_next_copy = true;
-        self.change_probe.reset();
         let ok = self.ensure_wgc_running();
         super::control::set_wgc_active(ok);
         ok
@@ -488,7 +475,6 @@ impl DesktopCapture {
         self.plate_present_echo = 0;
         self.force_next_copy = true;
         self.strip_cache_stale = true;
-        self.change_probe.reset();
         let ok = self.ensure_wgc_running();
         super::control::set_wgc_active(ok);
         ok
@@ -525,14 +511,14 @@ impl DesktopCapture {
         self.update_dda(timeout_ms)
     }
 
-    /// Pull a newer WGC frame without waiting. Returns `(bar_updated, plate_updated, bar_pixels_changed)`.
-    pub fn refresh_latest(&mut self) -> (bool, bool, bool) {
+    /// Pull a newer WGC frame without waiting. Returns `(bar_updated, plate_updated)`.
+    pub fn refresh_latest(&mut self) -> (bool, bool) {
         if !self.use_wgc {
-            return (false, false, false);
+            return (false, false);
         }
         self.take_wgc_frame()
-            .map(|o| (o.bar_updated, o.plate_updated, o.bar_pixels_changed))
-            .unwrap_or((false, false, false))
+            .map(|o| (o.bar_updated, o.plate_updated))
+            .unwrap_or((false, false))
     }
 
     fn update_wgc(&mut self, timeout_ms: u32) -> CaptureUpdate {
@@ -546,7 +532,6 @@ impl DesktopCapture {
                     bar_updated: outcome.bar_updated,
                     plate_updated: outcome.plate_updated,
                     available: true,
-                    bar_pixels_changed: outcome.bar_pixels_changed,
                 };
             }
             Ok(_) => {}
@@ -558,7 +543,6 @@ impl DesktopCapture {
                 bar_updated: false,
                 plate_updated: false,
                 available: true,
-                bar_pixels_changed: false,
             };
         }
         let waited = Instant::now();
@@ -574,7 +558,6 @@ impl DesktopCapture {
                 bar_updated: outcome.bar_updated,
                 plate_updated: outcome.plate_updated,
                 available: true,
-                bar_pixels_changed: outcome.bar_pixels_changed,
             },
             Err(err) => self.fallback_to_dda(&format!("{err:#}")),
         }
@@ -714,7 +697,6 @@ impl DesktopCapture {
             )
         };
 
-        let mut bar_pixels_changed = false;
         if bar_dirty {
             let src_box = D3D11_BOX {
                 left: src_x,
@@ -738,19 +720,6 @@ impl DesktopCapture {
             }
             self.has_frame = true;
             self.force_next_copy = false;
-            bar_pixels_changed = if force_copy {
-                self.change_probe.reset();
-                true
-            } else {
-                self.change_probe.observe(
-                    &self.device,
-                    &self.context,
-                    &self.backdrop_sharp,
-                    copy_w,
-                    copy_h,
-                    self.tex_format,
-                )
-            };
             if log::log_enabled!(log::Level::Debug)
                 && self.last_dirty_log.elapsed() >= Duration::from_millis(500)
             {
@@ -773,7 +742,7 @@ impl DesktopCapture {
                     }
                 };
                 log::debug!(
-                    "[wgc-dirty] force={force_copy} bar_changed={bar_pixels_changed} echo_seen={saw_glass_echo} rects={rects_desc}"
+                    "[wgc-dirty] force={force_copy} echo_seen={saw_glass_echo} rects={rects_desc}"
                 );
             }
         }
@@ -796,7 +765,6 @@ impl DesktopCapture {
         Ok(WgcFrameOutcome {
             bar_updated: bar_dirty,
             plate_updated: plate_dirty,
-            bar_pixels_changed,
         })
     }
 
@@ -813,7 +781,6 @@ impl DesktopCapture {
             bar_updated: false,
             plate_updated: false,
             available: self.duplication.is_some(),
-            bar_pixels_changed: false,
         }
     }
 
@@ -842,7 +809,6 @@ impl DesktopCapture {
                     bar_updated: false,
                     plate_updated: false,
                     available: false,
-                    bar_pixels_changed: false,
                 };
             }
         }
@@ -853,7 +819,6 @@ impl DesktopCapture {
                 bar_updated: false,
                 plate_updated: false,
                 available: false,
-                bar_pixels_changed: false,
             };
         };
 
@@ -897,7 +862,6 @@ impl DesktopCapture {
                                                 bar_updated: false,
                                                 plate_updated: false,
                                                 available: true,
-                                                bar_pixels_changed: false,
                                             };
                                         }
                                     }
@@ -972,7 +936,6 @@ impl DesktopCapture {
             bar_updated: updated,
             plate_updated: updated && self.plate_region.is_some(),
             available: self.duplication.is_some(),
-            bar_pixels_changed: updated,
         }
     }
 }
