@@ -94,7 +94,7 @@ fn build_app_menu(request: AppContextMenu) -> (Vec<GlassRow>, Box<dyn FnOnce(usi
     let mut commands: Vec<MenuCommand> = Vec::new();
 
     if kind == ContextMenuKind::TaskbarApp {
-        let sections = jumplist::load_jump_list(aumid.as_deref(), exe_path.as_deref());
+        let sections = jumplist::load_jump_list_deferred(aumid.as_deref(), exe_path.as_deref());
         let mut added_jump_items = false;
         for section in sections {
             if section.items.is_empty() {
@@ -104,12 +104,17 @@ fn build_app_menu(request: AppContextMenu) -> (Vec<GlassRow>, Box<dyn FnOnce(usi
             for item in section.items {
                 let id = commands.len();
                 commands.push(MenuCommand::Jump(item.target));
+                let row_icon = match (item.icon, item.icon_spec) {
+                    (Some(bmp), _) => Some(MenuIcon::Bitmap(bmp)),
+                    (None, Some(spec)) => Some(MenuIcon::Pending(spec)),
+                    (None, None) => None,
+                };
                 rows.push(GlassRow::item_with_icon(
                     id,
                     item.title,
                     true,
                     false,
-                    item.icon.map(MenuIcon::Bitmap),
+                    row_icon,
                 ));
                 added_jump_items = true;
             }

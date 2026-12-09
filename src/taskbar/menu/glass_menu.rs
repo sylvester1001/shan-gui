@@ -52,7 +52,9 @@ use crate::taskbar::preview::PreviewIcon;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_OPEN_MENU: u32 = WM_APP + 0x21;
+const WM_APP_MENU_ICONS: u32 = WM_APP + 0x22;
 
+use crate::taskbar::jumplist::JumpIconSpec;
 use crate::theme::{CornerShape, Material, MenuLook, MenuSpacing};
 use crate::ui::typography::MenuFonts;
 
@@ -60,6 +62,20 @@ const TIMER_TICK: usize = 1;
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
+static PENDING_ICON_UPDATES: Mutex<Vec<IconUpdate>> = Mutex::new(Vec::new());
+static ICON_WORKER: OnceLock<std::sync::mpsc::Sender<IconJob>> = OnceLock::new();
+
+struct IconJob {
+    token: u64,
+    host_hwnd: isize,
+    items: Vec<(usize, JumpIconSpec)>,
+}
+
+struct IconUpdate {
+    token: u64,
+    row_index: usize,
+    icon: Option<PreviewIcon>,
+}
 
 type LazyMenuBuilder =
     Box<dyn FnOnce() -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) + Send + 'static>;
@@ -82,6 +98,8 @@ struct OpenRequest {
 #[derive(Clone)]
 pub(super) enum MenuIcon {
     Bitmap(PreviewIcon),
+    /// Fixed-width icon slot reserved while the Jump List icon resolves asynchronously.
+    Pending(JumpIconSpec),
     Pin,
     Unpin,
     Close,
@@ -306,8 +324,138 @@ unsafe extern "system" fn host_wndproc(
             }
             LRESULT(0)
         }
+        WM_APP_MENU_ICONS => {
+            apply_pending_icon_updates();
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn enqueue_icon_job(token: u64, items: Vec<(usize, JumpIconSpec)>) {
+    let Some(host_hwnd) = HOST_HWND.get().copied().filter(|&h| h != 0) else {
+        return;
+    };
+    let tx = ICON_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IconJob>();
+        let _ = std::thread::Builder::new()
+            .name("glass-menu-icons".to_string())
+            .spawn(move || run_icon_worker(rx));
+        tx
+    });
+    let _ = tx.send(IconJob {
+        token,
+        host_hwnd,
+        items,
+    });
+}
+
+fn run_icon_worker(rx: std::sync::mpsc::Receiver<IconJob>) {
+    let com_ok = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .is_ok()
+    };
+    while let Ok(mut job) = rx.recv() {
+        // Always jump straight to the newest open menu if a newer job is queued.
+        while let Ok(newer) = rx.try_recv() {
+            job = newer;
+        }
+        if !is_current_token(job.token) {
+            continue;
+        }
+        let host = HWND(job.host_hwnd as *mut core::ffi::c_void);
+        for (row_index, spec) in job.items {
+            if !is_current_token(job.token) {
+                break;
+            }
+            let icon = crate::taskbar::jumplist::resolve_jump_icon(&spec);
+            if !is_current_token(job.token) {
+                break;
+            }
+            let should_post = if let Ok(mut queue) = PENDING_ICON_UPDATES.lock() {
+                let was_empty = queue.is_empty();
+                queue.push(IconUpdate {
+                    token: job.token,
+                    row_index,
+                    icon,
+                });
+                was_empty
+            } else {
+                false
+            };
+            if should_post {
+                unsafe {
+                    let _ = PostMessageW(Some(host), WM_APP_MENU_ICONS, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+    if com_ok {
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+}
+
+fn apply_pending_icon_updates() {
+    let updates = PENDING_ICON_UPDATES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    if updates.is_empty() {
+        return;
+    }
+    CURRENT_MENU.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        let state = &mut active.state;
+        let icon_sz = state.icon_sz.max(1);
+        let mut changed = false;
+        for update in updates {
+            if update.token != state.token {
+                continue;
+            }
+            let Some(row) = state.rows.get_mut(update.row_index) else {
+                continue;
+            };
+            if !matches!(row.icon, Some(MenuIcon::Pending(_))) {
+                continue;
+            }
+            let enabled = row.enabled;
+            row.icon = update.icon.clone().map(MenuIcon::Bitmap);
+            if let Some(bmp) = update.icon {
+                if let Some(top) = state.tops.get(update.row_index).copied() {
+                    let icon_y = top + (state.row_h - icon_sz) / 2;
+                    let opacity = if enabled { 1.0 } else { 0.55 };
+                    blit_icon_bilinear(
+                        &mut state.pixels,
+                        state.width,
+                        state.height,
+                        &bmp,
+                        state.pad_x,
+                        icon_y,
+                        icon_sz,
+                        icon_sz,
+                        opacity,
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed && state.generation != 0 {
+            bridge::publish_overlay_for(
+                state.generation,
+                state.width,
+                state.height,
+                state.pixels.clone(),
+            );
+        }
+    });
 }
 
 pub(super) fn open_glass_menu<F>(
@@ -597,6 +745,25 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         );
         crate::taskbar::preview::handoff_to_menu();
 
+        // Publish `generation` and kick off deferred Jump List icon resolution BEFORE
+        // `SetForegroundWindow` so icons load in parallel with activation and never block frame 0.
+        let mut pending_icons: Vec<(usize, JumpIconSpec)> = Vec::new();
+        CURRENT_MENU.with(|slot| {
+            if let Some(active) = slot.borrow_mut().as_mut() {
+                if active.hwnd == hwnd {
+                    active.state.generation = generation;
+                    for (idx, row) in active.state.rows.iter().enumerate() {
+                        if let Some(MenuIcon::Pending(spec)) = row.icon.as_ref() {
+                            pending_icons.push((idx, spec.clone()));
+                        }
+                    }
+                }
+            }
+        });
+        if !pending_icons.is_empty() {
+            enqueue_icon_job(token, pending_icons);
+        }
+
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let set_fg_ret = SetForegroundWindow(hwnd).as_bool();
         let fg_after = GetForegroundWindow();
@@ -604,7 +771,6 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         CURRENT_MENU.with(|slot| {
             if let Some(active) = slot.borrow_mut().as_mut() {
                 if active.hwnd == hwnd {
-                    active.state.generation = generation;
                     active.state.seen_active = seen_active;
                 }
             }
@@ -1083,7 +1249,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             state.material.text_disabled
         };
         if let Some(icon) = row.icon.as_ref() {
-            if !matches!(icon, MenuIcon::Bitmap(_)) {
+            if !matches!(icon, MenuIcon::Bitmap(_) | MenuIcon::Pending(_)) {
                 let icon_y = top + (state.row_h - icon_sz) / 2;
                 vector_icons.push((state.pad_x, icon_y, icon.clone(), color));
             }
@@ -1349,7 +1515,7 @@ fn draw_vector_menu_icon(
                     let slash = sd_seg(p, [-0.34, -0.34], [0.34, 0.34]);
                     head.min(neck1).min(neck2).min(collar).min(needle).min(slash)
                 }
-                MenuIcon::Bitmap(_) => 10.0,
+                MenuIcon::Bitmap(_) | MenuIcon::Pending(_) => 10.0,
             };
             let d_px = d_norm * s - stroke;
             let cov = (0.5 - d_px).clamp(0.0, 1.0);
@@ -1850,5 +2016,43 @@ mod tests {
         for px in &pixels {
             assert!((px >> 24) <= center_a);
         }
+    }
+
+    #[test]
+    fn pending_and_bitmap_icons_produce_identical_menu_geometry() {
+        let fonts = crate::ui::typography::menu_fonts(crate::config::UiFontPreset::Auto, 400);
+        let spacing = crate::theme::menu_spacing();
+        let pending_rows = vec![
+            GlassRow::header("最近"),
+            GlassRow::item_with_icon(
+                0,
+                "Ubuntu.vmx",
+                true,
+                false,
+                Some(MenuIcon::Pending(JumpIconSpec::Path {
+                    path: r"E:\VMs\Ubuntu.vmx".to_string(),
+                    is_dir: Some(false),
+                })),
+            ),
+            GlassRow::separator(),
+            GlassRow::item_with_icon(1, "关闭窗口", true, false, Some(MenuIcon::Close)),
+        ];
+        let dummy_bmp = PreviewIcon {
+            width: 16,
+            height: 16,
+            bgra: std::sync::Arc::new(vec![255u8; 16 * 16 * 4]),
+        };
+        let resolved_rows = vec![
+            GlassRow::header("最近"),
+            GlassRow::item_with_icon(0, "Ubuntu.vmx", true, false, Some(MenuIcon::Bitmap(dummy_bmp))),
+            GlassRow::separator(),
+            GlassRow::item_with_icon(1, "关闭窗口", true, false, Some(MenuIcon::Close)),
+        ];
+        let m_pending = measure(&pending_rows, &fonts, 1.5, spacing).expect("measure pending");
+        let m_resolved = measure(&resolved_rows, &fonts, 1.5, spacing).expect("measure resolved");
+        assert_eq!(m_pending.width, m_resolved.width);
+        assert_eq!(m_pending.height, m_resolved.height);
+        assert_eq!(m_pending.icon_gutter, m_resolved.icon_gutter);
+        assert_eq!(m_pending.tops, m_resolved.tops);
     }
 }
