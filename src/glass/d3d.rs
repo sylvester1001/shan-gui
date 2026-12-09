@@ -555,7 +555,10 @@ impl D3DGlassRenderer {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                // Triple-buffered flip-model swap chain paired with `SetMaximumFrameLatency(2)`
+                // absorbs DWM composition phase jitter during animated minimize/restore bursts so
+                // `wait_for_frame()` does not stall 2 VBlanks (33ms) waiting on a single slot.
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -568,7 +571,7 @@ impl D3DGlassRenderer {
 
             let waitable_obj = match swap_chain.cast::<IDXGISwapChain2>() {
                 Ok(sc2) => {
-                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let _ = sc2.SetMaximumFrameLatency(2);
                     sc2.GetFrameLatencyWaitableObject()
                 }
                 Err(_) => HANDLE::default(),
