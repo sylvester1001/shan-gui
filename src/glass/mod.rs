@@ -852,21 +852,30 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             last_theme = theme_kind;
         }
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
-        // When either swap chain owns hardware VSync (`PlateVsync` or `BarVsync`), poll
-        // capture non-blockingly so animation cadence stays locked to hardware VBlank.
-        // In `EventDriven` mode (including when a menu awaits its first fresh WGC frame
-        // after a stale strip), wait up to half/one display refresh period on capture.
+        // State-driven event wait: only block on `[wgc_frame_event, menu_event, QS_ALLINPUT]`
+        // when no swap chain owns VSync AND nothing is already ready to render. Whenever any
+        // render producer has ready work (menu hover/overlay update, theme/param/shader change,
+        // click FX clear, or initial backdrop), poll capture non-blockingly (`timeout = 0`) and
+        // render immediately without sleeping behind a capture wait.
         let pre_cap_clock = select_frame_clock(menu_plate.can_pace_vsync(&capture), fx_active);
-        let cap_timeout = match pre_cap_clock {
-            FrameClock::PlateVsync | FrameClock::BarVsync => 0,
-            FrameClock::EventDriven => {
-                if fast_poll || theme_changed {
-                    half_frame_ms
-                } else {
-                    one_frame_ms
-                }
-            }
-        };
+        let bar_immediate_render = !rendered_initial
+            || (capture.has_frame()
+                && (fx_active
+                    || fx_clear
+                    || !rendered_backdrop
+                    || params_changed
+                    || theme_changed
+                    || glass_shader_changed
+                    || blur_shader_changed
+                    || fx_shader_changed));
+        let has_immediate_render = menu_plate.has_ready_render(&capture) || bar_immediate_render;
+        let cap_timeout = select_capture_wait_ms(
+            pre_cap_clock,
+            has_immediate_render,
+            fast_poll,
+            half_frame_ms,
+            one_frame_ms,
+        );
         let cap = capture.update(cap_timeout);
 
         // If the desktop entered fullscreen during `AcquireNextFrame`, drop this frame
@@ -1063,6 +1072,22 @@ fn select_frame_clock(plate_can_pace_vsync: bool, fx_active: bool) -> FrameClock
     }
 }
 
+fn select_capture_wait_ms(
+    clock: FrameClock,
+    has_immediate_render: bool,
+    fast_poll: bool,
+    half_frame_ms: u32,
+    one_frame_ms: u32,
+) -> u32 {
+    if clock != FrameClock::EventDriven || has_immediate_render {
+        0
+    } else if fast_poll {
+        half_frame_ms
+    } else {
+        one_frame_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,6 +1099,20 @@ mod tests {
         assert_eq!(select_frame_clock(true, false), FrameClock::PlateVsync);
         // Overlapping menu animation + tab click FX keeps `GlassPlate` as sole VSync clock.
         assert_eq!(select_frame_clock(true, true), FrameClock::PlateVsync);
+    }
+
+    #[test]
+    fn capture_wait_never_blocks_when_render_work_is_ready() {
+        // Any VSync-owned animation polls non-blockingly.
+        assert_eq!(select_capture_wait_ms(FrameClock::PlateVsync, false, true, 8, 16), 0);
+        assert_eq!(select_capture_wait_ms(FrameClock::BarVsync, false, true, 8, 16), 0);
+        // Any ready render work in EventDriven mode (e.g. menu hover overlay, theme/param update)
+        // must draw immediately with 0ms capture sleep instead of waiting for a new desktop frame.
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, true, true, 8, 16), 0);
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, true, false, 8, 16), 0);
+        // Only genuinely idle states block-wait on `[wgc_frame_event, menu_event, QS_ALLINPUT]`.
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, false, true, 8, 16), 8);
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, false, false, 8, 16), 16);
     }
 
     #[test]

@@ -1333,6 +1333,13 @@ impl GlassPlate {
         self.is_animating() && self.ready_to_draw(capture)
     }
 
+    /// True when the plate has pending visual updates (animation, hover overlay, or fade)
+    /// and already has all GPU + backdrop prerequisites to draw immediately without waiting
+    /// for another desktop capture frame.
+    pub fn has_ready_render(&self, capture: &DesktopCapture) -> bool {
+        (self.is_fading() || self.needs_redraw()) && self.ready_to_draw(capture)
+    }
+
     pub fn has_waitable_object(&self) -> bool {
         !self.waitable_obj.is_invalid()
     }
