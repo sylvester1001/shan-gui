@@ -21,17 +21,19 @@ use windows::{
         Graphics::Gdi::DeleteObject,
         Storage::{
             EnhancedStorage::PKEY_AppUserModel_ID,
-            FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, SearchPathW},
+            FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, SearchPathW,
+                WIN32_FIND_DATAW,
+            },
         },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream, IStream, STGM_READ,
-                STGM_SHARE_DENY_WRITE, STGM_SHARE_EXCLUSIVE, STGM_TRANSACTED, STATFLAG_NONAME,
-                STATSTG,
+                STGM_SHARE_EXCLUSIVE, STATFLAG_NONAME, STATSTG,
                 StructuredStorage::{
-                    CreateStreamOnHGlobal, IStorage, PropVariantClear, PropVariantToStringAlloc,
-                    StgOpenStorage,
+                    CreateILockBytesOnHGlobal, CreateStreamOnHGlobal, IStorage, PropVariantClear,
+                    PropVariantToStringAlloc, StgOpenStorageOnILockBytes,
                 },
             },
             Variant::VT_BOOL,
@@ -42,9 +44,9 @@ use windows::{
                 ExtractIconExW, IShellItem, IShellItemImageFactory, IShellLinkW,
                 PropertiesSystem::IPropertyStore,
                 SEE_MASK_IDLIST, SHCreateItemFromIDList, SHFILEINFOW, SHGFI_ICON,
-                SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHLoadIndirectString,
-                SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SLGP_RAWPATH, ShellExecuteExW,
-                ShellExecuteW, ShellLink,
+                SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHLoadIndirectString,
+                SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SLGP_RAWPATH,
+                ShellExecuteExW, ShellExecuteW, ShellLink,
             },
             WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL},
         },
@@ -92,11 +94,37 @@ pub struct JumpListSection {
     pub items: Vec<JumpListItem>,
 }
 
+/// Deferred recipe for resolving a Jump List row's icon asynchronously off the
+/// menu-open critical path without touching disk or third-party Shell icon handlers
+/// before the menu renders its text.
+#[derive(Clone, Debug)]
+pub enum JumpIconSpec {
+    /// Explicit icon resource (`icon_path`, `icon_index`) resolved via `ExtractIconExW`.
+    Resource {
+        icon_path: String,
+        icon_index: i32,
+    },
+    /// KnownFolder / virtual Shell item resolved via cloned PIDL (`IShellItemImageFactory`).
+    Pidl {
+        pidl_bytes: Vec<u8>,
+        cache_key: String,
+        fallback_path: String,
+        is_dir: Option<bool>,
+    },
+    /// Local/UNC path resolved via `SHGetFileInfoW` (attribute-based for ordinary files/folders).
+    Path {
+        path: String,
+        is_dir: Option<bool>,
+    },
+}
+
 /// One executable Jump List row inside a section.
 #[derive(Clone)]
 pub struct JumpListItem {
     pub title: String,
     pub icon: Option<PreviewIcon>,
+    /// Populated when the icon was not yet in `ICON_CACHE` and deferred for async fill-in.
+    pub icon_spec: Option<JumpIconSpec>,
     pub target: JumpLaunchTarget,
 }
 
@@ -343,8 +371,26 @@ fn read_shortcut_exe_and_aumid(lnk_path: &Path) -> Option<(String, String)> {
 }
 
 /// Reads and caches the Jump List sections for an application identified by optional
-/// `aumid` and/or `exe_path`. Safe to call from `glass-menu-host` (COM STA initialized automatically).
+/// `aumid` and/or `exe_path`, resolving all icons synchronously.
+#[cfg(test)]
 pub fn load_jump_list(aumid: Option<&str>, exe_path: Option<&str>) -> Vec<JumpListSection> {
+    load_jump_list_inner(aumid, exe_path, true)
+}
+
+/// Reads and caches Jump List sections without blocking on uncached icon extraction.
+///
+/// Already-cached icons are returned immediately in O(1); uncached icons are returned as
+/// `JumpListItem::icon_spec = Some(...)` so the menu renders text immediately at fixed icon
+/// gutter geometry and fills icons asynchronously via [`resolve_jump_icon`].
+pub fn load_jump_list_deferred(aumid: Option<&str>, exe_path: Option<&str>) -> Vec<JumpListSection> {
+    load_jump_list_inner(aumid, exe_path, false)
+}
+
+fn load_jump_list_inner(
+    aumid: Option<&str>,
+    exe_path: Option<&str>,
+    resolve_icons_now: bool,
+) -> Vec<JumpListSection> {
     let Some((auto_dir, custom_dir)) = recent_dirs() else {
         return Vec::new();
     };
@@ -378,15 +424,49 @@ pub fn load_jump_list(aumid: Option<&str>, exe_path: Option<&str>) -> Vec<JumpLi
     };
 
     // Fast path: O(1) cache hit when neither file's mtime changed.
-    if let Ok(cache) = jump_cache().lock() {
-        if let Some(hit) = cache.get(&hash) {
+    // Hydrate any previously-deferred icons that have since landed in `ICON_CACHE`.
+    if let Ok(mut cache) = jump_cache().lock() {
+        if let Some(hit) = cache.get_mut(&hash) {
             if hit.auto_mtime == auto_mtime && hit.custom_mtime == custom_mtime {
-                return hit.sections.clone();
+                for sec in &mut hit.sections {
+                    for item in &mut sec.items {
+                        if item.icon.is_none() {
+                            if let Some(spec) = item.icon_spec.as_ref() {
+                                if let Some(cached_icon) = try_cached_icon(spec) {
+                                    item.icon = cached_icon;
+                                    item.icon_spec = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut sections = hit.sections.clone();
+                drop(cache);
+                if resolve_icons_now {
+                    let _com = ComStaGuard::enter();
+                    for sec in &mut sections {
+                        for item in &mut sec.items {
+                            if item.icon.is_none() {
+                                if let Some(spec) = item.icon_spec.take() {
+                                    item.icon = resolve_jump_icon(&spec);
+                                }
+                            }
+                        }
+                    }
+                }
+                return sections;
             }
         }
     }
 
-    let sections = parse_app_jump_list(&hash, &auto_path, &custom_path, auto_mtime.is_some(), custom_mtime.is_some());
+    let sections = parse_app_jump_list(
+        &hash,
+        &auto_path,
+        &custom_path,
+        auto_mtime.is_some(),
+        custom_mtime.is_some(),
+        resolve_icons_now,
+    );
 
     if let Ok(mut cache) = jump_cache().lock() {
         if cache.len() >= MAX_CACHED_APPS {
@@ -474,11 +554,12 @@ fn parse_app_jump_list(
     custom_path: &Path,
     has_auto: bool,
     has_custom: bool,
+    resolve_icons_now: bool,
 ) -> Vec<JumpListSection> {
     let _com = ComStaGuard::enter();
 
     let custom = if has_custom {
-        read_custom_destinations(custom_path)
+        read_custom_destinations(custom_path, resolve_icons_now)
     } else {
         None
     };
@@ -501,7 +582,7 @@ fn parse_app_jump_list(
                 if total_items >= MAX_TOTAL_JUMP_ITEMS {
                     break;
                 }
-                if let Some(item) = resolve_auto_entry(stg, entry) {
+                if let Some(item) = resolve_auto_entry(stg, entry, resolve_icons_now) {
                     let dedup = dedup_key(&item.title, &entry.path);
                     if !seen_keys.contains(&dedup) {
                         seen_keys.push(dedup);
@@ -579,7 +660,7 @@ fn parse_app_jump_list(
                 if entry.path.ends_with("&SC") {
                     continue;
                 }
-                if let Some(item) = resolve_auto_entry(stg, entry) {
+                if let Some(item) = resolve_auto_entry(stg, entry, resolve_icons_now) {
                     let dedup = dedup_key(&item.title, &entry.path);
                     if !seen_keys.contains(&dedup) {
                         seen_keys.push(dedup);
@@ -621,36 +702,39 @@ fn dedup_key(title: &str, path: &str) -> String {
 }
 
 fn read_automatic_destinations(path: &Path) -> Option<(IStorage, ParsedDestList)> {
-    let wide = encode_wide(path.to_str()?);
+    // Read the compound file sequentially into RAM (full Win32 read/write/delete sharing)
+    // and open OLE structured storage on an in-memory `ILockBytes`, avoiding `STGM_TRANSACTED`
+    // scratch snapshots and Explorer share-violation retries.
+    let bytes = std::fs::read(path).ok()?;
     unsafe {
-        let stg: IStorage = StgOpenStorage(
-            PCWSTR(wide.as_ptr()),
+        let lock_bytes = CreateILockBytesOnHGlobal(None, true).ok()?;
+        let mut written = 0u32;
+        lock_bytes
+            .WriteAt(0, bytes.as_ptr().cast(), bytes.len() as u32, Some(&mut written))
+            .ok()?;
+        let stg: IStorage = StgOpenStorageOnILockBytes(
+            &lock_bytes,
             None,
-            STGM_READ | STGM_SHARE_DENY_WRITE | STGM_TRANSACTED,
+            STGM_READ | STGM_SHARE_EXCLUSIVE,
             None,
-            0,
+            None,
         )
-        .or_else(|_| {
-            StgOpenStorage(
-                PCWSTR(wide.as_ptr()),
-                None,
-                STGM_READ | STGM_SHARE_EXCLUSIVE,
-                None,
-                0,
-            )
-        })
         .ok()?;
         // OLE structured storage mandates `STGM_SHARE_EXCLUSIVE` when opening child streams.
         let dest_stream = stg
             .OpenStream(w!("DestList"), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0)
             .ok()?;
-        let bytes = read_entire_stream(&dest_stream)?;
-        let parsed = parse_dest_list(&bytes)?;
+        let dest_bytes = read_entire_stream(&dest_stream)?;
+        let parsed = parse_dest_list(&dest_bytes)?;
         Some((stg, parsed))
     }
 }
 
-fn resolve_auto_entry(stg: &IStorage, entry: &DestEntry) -> Option<JumpListItem> {
+fn resolve_auto_entry(
+    stg: &IStorage,
+    entry: &DestEntry,
+    resolve_icons_now: bool,
+) -> Option<JumpListItem> {
     let stream_name = format!("{:x}", entry.entry_id);
     let wide_name = encode_wide(&stream_name);
     let stream = unsafe {
@@ -664,7 +748,9 @@ fn resolve_auto_entry(stg: &IStorage, entry: &DestEntry) -> Option<JumpListItem>
     };
 
     if let Some(stream) = stream {
-        if let Some(mut item) = load_shell_link_from_stream(&stream, Some(&entry.path), false) {
+        if let Some(mut item) =
+            load_shell_link_from_stream(&stream, Some(&entry.path), false, resolve_icons_now)
+        {
             if item.title.is_empty() {
                 item.title = fallback_title_from_path(&entry.path);
             }
@@ -682,15 +768,20 @@ fn resolve_auto_entry(stg: &IStorage, entry: &DestEntry) -> Option<JumpListItem>
     if title.is_empty() {
         return None;
     }
-    let icon = icon_for_path(&entry.path, None, 0);
+    let spec = JumpIconSpec::Path {
+        path: entry.path.clone(),
+        is_dir: None,
+    };
+    let (icon, icon_spec) = resolve_or_defer_icon(spec, resolve_icons_now);
     Some(JumpListItem {
         title,
         icon,
+        icon_spec,
         target: JumpLaunchTarget::PathOrUri(entry.path.clone()),
     })
 }
 
-fn read_custom_destinations(path: &Path) -> Option<ParsedCustom> {
+fn read_custom_destinations(path: &Path, resolve_icons_now: bool) -> Option<ParsedCustom> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 12 {
         return None;
@@ -727,7 +818,7 @@ fn read_custom_destinations(path: &Path) -> Option<ParsedCustom> {
                     let Some(clsid) = stream_read_guid(&stream) else {
                         break;
                     };
-                    if let Some(item) = load_custom_object(&stream, clsid) {
+                    if let Some(item) = load_custom_object(&stream, clsid, resolve_icons_now) {
                         items.push(item);
                     }
                 }
@@ -763,7 +854,7 @@ fn read_custom_destinations(path: &Path) -> Option<ParsedCustom> {
                     let Some(clsid) = stream_read_guid(&stream) else {
                         break;
                     };
-                    if let Some(item) = load_custom_object(&stream, clsid) {
+                    if let Some(item) = load_custom_object(&stream, clsid, resolve_icons_now) {
                         tasks.push(item);
                     }
                 }
@@ -783,11 +874,15 @@ fn read_custom_destinations(path: &Path) -> Option<ParsedCustom> {
     })
 }
 
-fn load_custom_object(stream: &IStream, clsid: GUID) -> Option<JumpListItem> {
+fn load_custom_object(
+    stream: &IStream,
+    clsid: GUID,
+    resolve_icons_now: bool,
+) -> Option<JumpListItem> {
     if clsid == CLSID_SHELL_LINK {
-        load_shell_link_from_stream(stream, None, true)
+        load_shell_link_from_stream(stream, None, true, resolve_icons_now)
     } else if clsid == CLSID_SHELL_ITEM {
-        load_shell_item_from_stream(stream)
+        load_shell_item_from_stream(stream, resolve_icons_now)
     } else {
         // Attempt generic `IPersistStream` load so the stream cursor still advances cleanly.
         unsafe {
@@ -799,8 +894,11 @@ fn load_custom_object(stream: &IStream, clsid: GUID) -> Option<JumpListItem> {
     }
 }
 
-fn load_shell_item_from_stream(stream: &IStream) -> Option<JumpListItem> {
-    unsafe {
+fn load_shell_item_from_stream(
+    stream: &IStream,
+    resolve_icons_now: bool,
+) -> Option<JumpListItem> {
+    let (title, path, is_dir) = unsafe {
         let item: IShellItem =
             CoCreateInstance(&CLSID_SHELL_ITEM, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistStream = item.cast().ok()?;
@@ -815,22 +913,34 @@ fn load_shell_item_from_stream(stream: &IStream) -> Option<JumpListItem> {
             .ok()
             .map(|p| take_pwstr(p))
             .unwrap_or_default();
-        if title.is_empty() || path.is_empty() {
-            return None;
-        }
-        let icon = icon_for_path(&path, None, 0);
-        Some(JumpListItem {
-            title,
-            icon,
-            target: JumpLaunchTarget::PathOrUri(path),
-        })
+        let sfgao_folder = windows::Win32::System::SystemServices::SFGAO_FLAGS(0x2000_0000);
+        let is_dir = item
+            .GetAttributes(sfgao_folder)
+            .map(|attrs| (attrs.0 & sfgao_folder.0) != 0)
+            .unwrap_or(false);
+        (title, path, is_dir)
+    };
+    if title.is_empty() || path.is_empty() {
+        return None;
     }
+    let spec = JumpIconSpec::Path {
+        path: path.clone(),
+        is_dir: Some(is_dir),
+    };
+    let (icon, icon_spec) = resolve_or_defer_icon(spec, resolve_icons_now);
+    Some(JumpListItem {
+        title,
+        icon,
+        icon_spec,
+        target: JumpLaunchTarget::PathOrUri(path),
+    })
 }
 
 fn load_shell_link_from_stream(
     stream: &IStream,
     hint_path: Option<&str>,
     require_explicit_title: bool,
+    resolve_icons_now: bool,
 ) -> Option<JumpListItem> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -866,10 +976,16 @@ fn load_shell_link_from_stream(
             return None;
         }
 
-        // 2. Read raw target path, arguments, working dir, icon location, and IDList.
+        // 2. Read raw target path, stored file attributes, arguments, working dir, icon location, and IDList.
         let mut path_buf = [0u16; MAX_PATH as usize];
-        let _ = link.GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
+        let mut find_data = WIN32_FIND_DATAW::default();
+        let _ = link.GetPath(&mut path_buf, &mut find_data, SLGP_RAWPATH.0 as u32);
         let raw_target_path = expand_env_vars(&utf16_z_to_string(&path_buf));
+        let link_is_dir = if find_data.dwFileAttributes != 0 {
+            Some((find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0)
+        } else {
+            None
+        };
 
         let mut args_buf = [0u16; 1024];
         let _ = link.GetArguments(&mut args_buf);
@@ -891,13 +1007,28 @@ fn load_shell_link_from_stream(
         let is_unc = is_network_path(&raw_target_path) || is_network_path(hint);
         let is_known_folder = hint.starts_with("knownfolder:");
 
-        // 3. Localized display title & icon from PIDL for safe local/KnownFolder entries
-        //    (gives "桌面", "下载", "文档", "图片", "音乐", "视频" + exact Win11 Fluent icons!).
+        // 3. Resolve localized display title from PIDL ONLY for KnownFolders
+        //    (Desktop/Downloads/Documents/Pictures/Music/Videos) and virtual Shell items.
+        //    Icon extraction is deferred via `JumpIconSpec` when `resolve_icons_now` is false.
         let mut pidl_title = None;
         let mut pidl_icon = None;
+        let is_special_pidl = !is_unc && (is_known_folder || raw_target_path.is_empty());
+        let pidl_cache_key = if is_special_pidl {
+            if !hint.is_empty() {
+                format!("pidl:{}", hint.to_ascii_lowercase())
+            } else if !raw_target_path.is_empty() {
+                format!("pidl:{}", raw_target_path.to_ascii_lowercase())
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         if let Some(p) = pidl_ptr {
-            if !is_unc && (is_known_folder || raw_target_path.is_empty() || Path::new(&raw_target_path).exists()) {
-                if let Ok(item) = SHCreateItemFromIDList::<IShellItem>(p) {
+            if is_special_pidl && (prop_title.is_none() || (resolve_icons_now && icon_path.is_empty()))
+            {
+                let item = SHCreateItemFromIDList::<IShellItem>(p).ok();
+                if let Some(ref item) = item {
                     if prop_title.is_none() {
                         pidl_title = item
                             .GetDisplayName(SIGDN_NORMALDISPLAY)
@@ -905,15 +1036,12 @@ fn load_shell_link_from_stream(
                             .map(|pw| take_pwstr(pw))
                             .filter(|s| !s.is_empty());
                     }
-                    if icon_path.is_empty() {
-                        let key = if !hint.is_empty() {
-                            format!("pidl:{}", hint.to_ascii_lowercase())
-                        } else if !raw_target_path.is_empty() {
-                            format!("pidl:{}", raw_target_path.to_ascii_lowercase())
-                        } else {
-                            String::new()
-                        };
-                        pidl_icon = extract_shell_item_icon(&item, &key);
+                }
+                if resolve_icons_now {
+                    if let Some(item) = item {
+                        if icon_path.is_empty() {
+                            pidl_icon = extract_shell_item_icon(&item, &pidl_cache_key);
+                        }
                     }
                 }
             }
@@ -940,26 +1068,45 @@ fn load_shell_link_from_stream(
             })?;
 
         // 5. Final icon priority: explicit icon_location > PIDL ShellItem icon > safe path/ext icon.
-        let icon = if !icon_path.is_empty() {
-            icon_for_path(
-                if !raw_target_path.is_empty() {
-                    &raw_target_path
-                } else {
-                    hint
-                },
-                Some(&icon_path),
-                icon_index,
-            )
-            .or(pidl_icon)
+        let src_path = if !raw_target_path.is_empty() {
+            raw_target_path.as_str()
         } else {
-            pidl_icon.or_else(|| {
-                let src = if !raw_target_path.is_empty() {
-                    raw_target_path.as_str()
-                } else {
-                    hint
+            hint
+        };
+        let (icon, icon_spec) = if !icon_path.is_empty() {
+            let spec = JumpIconSpec::Resource {
+                icon_path,
+                icon_index,
+            };
+            resolve_or_defer_icon(spec, resolve_icons_now)
+        } else if pidl_icon.is_some() {
+            (pidl_icon, None)
+        } else if is_special_pidl {
+            if let Some(bytes) = pidl_bytes.clone() {
+                let spec = JumpIconSpec::Pidl {
+                    pidl_bytes: bytes,
+                    cache_key: pidl_cache_key,
+                    fallback_path: src_path.to_string(),
+                    is_dir: link_is_dir,
                 };
-                icon_for_path(src, None, 0)
-            })
+                resolve_or_defer_icon(spec, resolve_icons_now)
+            } else if !src_path.is_empty() {
+                let spec = JumpIconSpec::Path {
+                    path: src_path.to_string(),
+                    is_dir: link_is_dir,
+                };
+                resolve_or_defer_icon(spec, resolve_icons_now)
+            } else {
+                (None, None)
+            }
+        } else if !src_path.is_empty() {
+            let spec = JumpIconSpec::Path {
+                path: src_path.to_string(),
+                is_dir: link_is_dir,
+            };
+            resolve_or_defer_icon(spec, resolve_icons_now)
+        } else {
+            (None, None)
         };
 
         let target_path = if !raw_target_path.is_empty() {
@@ -977,6 +1124,7 @@ fn load_shell_link_from_stream(
         Some(JumpListItem {
             title,
             icon,
+            icon_spec,
             target: JumpLaunchTarget::ShellLink {
                 target_path,
                 args,
@@ -984,6 +1132,102 @@ fn load_shell_link_from_stream(
                 pidl_bytes,
             },
         })
+    }
+}
+
+/// Pure in-memory O(1) lookup in `ICON_CACHE` for a `JumpIconSpec` (never touches disk or Shell).
+/// Returns `Some(cached_result)` on hit (including cached `None`), or `None` on cache miss.
+fn try_cached_icon(spec: &JumpIconSpec) -> Option<Option<PreviewIcon>> {
+    let key = match spec {
+        JumpIconSpec::Resource {
+            icon_path,
+            icon_index,
+        } => format!("res:{}#{}", icon_path.to_ascii_lowercase(), icon_index),
+        JumpIconSpec::Pidl { cache_key, .. } => {
+            if cache_key.is_empty() {
+                return None;
+            }
+            cache_key.clone()
+        }
+        JumpIconSpec::Path { path, is_dir } => {
+            if path.is_empty() {
+                return Some(None);
+            }
+            let dir = infer_is_dir(path, *is_dir);
+            if (!dir && needs_per_file_icon(path)) || is_drive_root(path) {
+                format!("path:{}", path.to_ascii_lowercase())
+            } else {
+                attr_icon_spec(path, dir).0
+            }
+        }
+    };
+    icon_cache().lock().ok()?.get(&key).cloned()
+}
+
+fn resolve_or_defer_icon(
+    spec: JumpIconSpec,
+    resolve_icons_now: bool,
+) -> (Option<PreviewIcon>, Option<JumpIconSpec>) {
+    if let Some(cached) = try_cached_icon(&spec) {
+        return (cached, None);
+    }
+    if resolve_icons_now {
+        (resolve_jump_icon(&spec), None)
+    } else {
+        (None, Some(spec))
+    }
+}
+
+/// Resolves a deferred [`JumpIconSpec`] on a background COM STA thread, populating `ICON_CACHE`
+/// so subsequent menu opens receive the icon synchronously on frame 0.
+pub fn resolve_jump_icon(spec: &JumpIconSpec) -> Option<PreviewIcon> {
+    if let Some(cached) = try_cached_icon(spec) {
+        return cached;
+    }
+    match spec {
+        JumpIconSpec::Resource {
+            icon_path,
+            icon_index,
+        } => icon_for_path_with_hint("", Some(icon_path), *icon_index, None),
+        JumpIconSpec::Pidl {
+            pidl_bytes,
+            cache_key,
+            fallback_path,
+            is_dir,
+        } => {
+            let pidl_icon = if pidl_bytes.len() >= 4 {
+                unsafe {
+                    SHCreateItemFromIDList::<IShellItem>(pidl_bytes.as_ptr().cast::<ITEMIDLIST>())
+                        .ok()
+                        .and_then(|item| extract_shell_item_icon(&item, cache_key))
+                }
+            } else {
+                None
+            };
+            pidl_icon.or_else(|| {
+                (!fallback_path.is_empty())
+                    .then(|| icon_for_path_with_hint(fallback_path, None, 0, *is_dir))
+                    .flatten()
+            })
+        }
+        JumpIconSpec::Path { path, is_dir } => {
+            let icon = icon_for_path_with_hint(path, None, 0, *is_dir);
+            // Also record fallback results under the per-file path key so missing/removable
+            // `.exe`/`.lnk` entries hit `try_cached_icon` in O(1) on subsequent opens.
+            let dir = infer_is_dir(path, *is_dir);
+            if (!dir && needs_per_file_icon(path)) || is_drive_root(path) {
+                let path_key = format!("path:{}", path.to_ascii_lowercase());
+                if let Ok(mut cache) = icon_cache().lock() {
+                    if !cache.contains_key(&path_key) {
+                        if cache.len() >= MAX_CACHED_ICONS {
+                            cache.clear();
+                        }
+                        cache.insert(path_key, icon.clone());
+                    }
+                }
+            }
+            icon
+        }
     }
 }
 
@@ -1022,19 +1266,136 @@ fn extract_shell_item_icon(item: &IShellItem, cache_key: &str) -> Option<Preview
     extracted
 }
 
-fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Option<PreviewIcon> {
-    let cache_key = if let Some(icon_p) = explicit_icon {
-        format!("res:{}#{}", icon_p.to_ascii_lowercase(), icon_index)
-    } else if is_network_path(path) || (!path.is_empty() && !Path::new(path).exists()) {
-        // Group all offline/UNC paths by extension or folder sentinel so we never hit disk/SMB.
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_ascii_lowercase()))
-            .unwrap_or_else(|| "<dir>".to_string());
-        format!("attr:{ext}")
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_RAMDISK: u32 = 6;
+
+/// Extracts a normalized Win32 drive root (`"C:\\"`) from a local filesystem path,
+/// stripping any `\\?\` verbatim prefix. Returns `None` for UNC paths, URIs, and relative paths.
+fn drive_root_from_path(path: &str) -> Option<[u16; 4]> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || is_network_path(trimmed) {
+        return None;
+    }
+    let clean = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some([bytes[0].to_ascii_uppercase() as u16, b':' as u16, b'\\' as u16, 0])
     } else {
-        format!("path:{}", path.to_ascii_lowercase())
+        None
+    }
+}
+
+/// Returns `true` only when `path` resides on a mounted fixed or RAM disk (`GetDriveTypeW`),
+/// ensuring removable, optical, and network/mapped drives are never probed or woken from sleep.
+fn is_safe_local_drive(path: &str) -> bool {
+    let Some(root) = drive_root_from_path(path) else {
+        return false;
+    };
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    kind == DRIVE_FIXED || kind == DRIVE_RAMDISK
+}
+
+fn is_drive_root(path: &str) -> bool {
+    let clean = path.trim().strip_prefix(r"\\?\").unwrap_or(path.trim());
+    let b = clean.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || (b.len() == 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// Extensions whose icon can differ per file and therefore warrant a real-path lookup on
+/// safe local fixed drives. Ordinary files & folders reuse icons by extension/attribute.
+fn needs_per_file_icon(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe" | "lnk" | "ico" | "cur" | "ani" | "scr" | "cpl" | "url" | "appref-ms"
+    )
+}
+
+fn infer_is_dir(path: &str, is_dir_hint: Option<bool>) -> bool {
+    if let Some(dir) = is_dir_hint {
+        return dir;
+    }
+    path.ends_with(['\\', '/'])
+        || Path::new(path).extension().is_none()
+}
+
+fn attr_icon_spec(path: &str, is_dir: bool) -> (String, String, windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES) {
+    if is_dir {
+        (
+            "attr:<dir>".to_string(),
+            "folder".to_string(),
+            FILE_ATTRIBUTE_DIRECTORY,
+        )
+    } else if let Some(ext) = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        let lower = ext.to_ascii_lowercase();
+        (
+            format!("attr:.{lower}"),
+            format!("dummy.{lower}"),
+            FILE_ATTRIBUTE_NORMAL,
+        )
+    } else {
+        (
+            "attr:<file>".to_string(),
+            "file".to_string(),
+            FILE_ATTRIBUTE_NORMAL,
+        )
+    }
+}
+
+#[cfg(test)]
+fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Option<PreviewIcon> {
+    icon_for_path_with_hint(path, explicit_icon, icon_index, None)
+}
+
+fn icon_for_path_with_hint(
+    path: &str,
+    explicit_icon: Option<&str>,
+    icon_index: i32,
+    is_dir_hint: Option<bool>,
+) -> Option<PreviewIcon> {
+    enum Lookup {
+        Resource(String, i32),
+        RealPath(String),
+        Attributes(String, windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES),
+    }
+
+    let (cache_key, lookup) = if let Some(icon_p) = explicit_icon {
+        (
+            format!("res:{}#{}", icon_p.to_ascii_lowercase(), icon_index),
+            Lookup::Resource(icon_p.to_string(), icon_index),
+        )
+    } else if path.is_empty() {
+        return None;
+    } else {
+        let is_dir = infer_is_dir(path, is_dir_hint);
+        let want_real_path = !is_dir && needs_per_file_icon(path) || is_drive_root(path);
+        if want_real_path && is_safe_local_drive(path) {
+            let key = format!("path:{}", path.to_ascii_lowercase());
+            if let Ok(cache) = icon_cache().lock() {
+                if let Some(hit) = cache.get(&key) {
+                    return hit.clone();
+                }
+            }
+            if Path::new(path).exists() {
+                (key, Lookup::RealPath(path.to_string()))
+            } else {
+                let (attr_key, dummy, attrs) = attr_icon_spec(path, is_dir);
+                (attr_key, Lookup::Attributes(dummy, attrs))
+            }
+        } else {
+            let (attr_key, dummy, attrs) = attr_icon_spec(path, is_dir);
+            (attr_key, Lookup::Attributes(dummy, attrs))
+        }
     };
 
     if let Ok(cache) = icon_cache().lock() {
@@ -1043,13 +1404,18 @@ fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Op
         }
     }
 
-    let extracted = if let Some(icon_p) = explicit_icon {
-        resolve_icon_resource_path(icon_p)
-            .and_then(|resolved| extract_resource_icon(&resolved, icon_index))
-    } else if !path.is_empty() {
-        extract_shell_file_icon(path)
-    } else {
-        None
+    let extracted = match lookup {
+        Lookup::Resource(icon_p, idx) => {
+            resolve_icon_resource_path(&icon_p).and_then(|r| extract_resource_icon(&r, idx))
+        }
+        Lookup::RealPath(real) => {
+            extract_shell_file_icon_with(&real, FILE_ATTRIBUTE_NORMAL, SHGFI_ICON | SHGFI_LARGEICON)
+        }
+        Lookup::Attributes(dummy, attrs) => extract_shell_file_icon_with(
+            &dummy,
+            attrs,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        ),
     };
 
     if let Ok(mut cache) = icon_cache().lock() {
@@ -1069,6 +1435,9 @@ fn resolve_icon_resource_path(raw: &str) -> Option<String> {
         return None;
     }
     if trimmed.contains('\\') || trimmed.contains('/') {
+        if !is_safe_local_drive(trimmed) {
+            return None;
+        }
         return Path::new(trimmed).is_file().then(|| trimmed.to_string());
     }
     let wide = encode_wide(trimmed);
@@ -1113,31 +1482,12 @@ fn extract_resource_icon(file_path: &str, index: i32) -> Option<PreviewIcon> {
     }
 }
 
-fn extract_shell_file_icon(path: &str) -> Option<PreviewIcon> {
-    let unc_or_missing = is_network_path(path) || !Path::new(path).exists();
-    let (lookup_str, attrs, flags) = if unc_or_missing {
-        let ext = Path::new(path).extension().and_then(|e| e.to_str());
-        match ext {
-            Some(e) if !e.is_empty() => (
-                format!("dummy.{e}"),
-                FILE_ATTRIBUTE_NORMAL,
-                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-            ),
-            _ => (
-                "folder".to_string(),
-                FILE_ATTRIBUTE_DIRECTORY,
-                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-            ),
-        }
-    } else {
-        (
-            path.to_string(),
-            FILE_ATTRIBUTE_NORMAL,
-            SHGFI_ICON | SHGFI_SMALLICON,
-        )
-    };
-
-    let wide = encode_wide(&lookup_str);
+fn extract_shell_file_icon_with(
+    lookup_str: &str,
+    attrs: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+    flags: windows::Win32::UI::Shell::SHGFI_FLAGS,
+) -> Option<PreviewIcon> {
+    let wide = encode_wide(lookup_str);
     unsafe {
         let mut shfi = SHFILEINFOW::default();
         let ok = SHGetFileInfoW(
@@ -1148,15 +1498,16 @@ fn extract_shell_file_icon(path: &str) -> Option<PreviewIcon> {
             flags,
         );
         if ok == 0 || shfi.hIcon.is_invalid() {
-            return None;
+            None
+        } else {
+            let res = hicon_to_bgra(shfi.hIcon).map(|(w, h, bgra)| PreviewIcon {
+                width: w,
+                height: h,
+                bgra: Arc::new(bgra),
+            });
+            let _ = DestroyIcon(shfi.hIcon);
+            res
         }
-        let res = hicon_to_bgra(shfi.hIcon).map(|(w, h, bgra)| PreviewIcon {
-            width: w,
-            height: h,
-            bgra: Arc::new(bgra),
-        });
-        let _ = DestroyIcon(shfi.hIcon);
-        res
     }
 }
 
@@ -1402,6 +1753,28 @@ mod tests {
     }
 
     #[test]
+    fn drive_type_and_per_file_icon_classification() {
+        assert!(drive_root_from_path(r"C:\Windows\notepad.exe").is_some());
+        assert!(drive_root_from_path(r"\\?\D:\Projects\foo").is_some());
+        assert!(drive_root_from_path(r"\\server\share\doc.txt").is_none());
+        assert!(drive_root_from_path("knownfolder:{374DE290-123F-4565-9164-39C4925E467B}").is_none());
+        assert!(is_safe_local_drive(r"C:\Windows"));
+        assert!(!is_safe_local_drive(r"\\server\share\file.vmx"));
+        assert!(!is_safe_local_drive("ms-settings:display"));
+
+        assert!(is_drive_root(r"C:\"));
+        assert!(is_drive_root(r"\\?\F:\"));
+        assert!(!is_drive_root(r"F:\projects"));
+
+        assert!(needs_per_file_icon(r"C:\App\tool.exe"));
+        assert!(needs_per_file_icon(r"C:\App\shortcut.LNK"));
+        assert!(needs_per_file_icon(r"C:\App\custom.ico"));
+        assert!(!needs_per_file_icon(r"E:\VMs\Ubuntu.vmx"));
+        assert!(!needs_per_file_icon(r"F:\projects\shan-gui\src\main.rs"));
+        assert!(!needs_per_file_icon(r"F:\projects\shan-gui"));
+    }
+
+    #[test]
     fn explorer_jump_list_reads_pinned_and_frequent_on_this_machine() {
         let Some((auto_dir, _)) = recent_dirs() else {
             return;
@@ -1436,7 +1809,7 @@ mod tests {
             if path.extension().and_then(|e| e.to_str()) != Some("customDestinations-ms") {
                 continue;
             }
-            if let Some(custom) = read_custom_destinations(&path) {
+            if let Some(custom) = read_custom_destinations(&path, true) {
                 if !custom.categories.is_empty() || !custom.tasks.is_empty() {
                     parsed_any += 1;
                 }

@@ -6,27 +6,25 @@ pub(crate) mod control;
 mod d3d;
 pub mod fx;
 mod latency;
-mod launch_watch;
-pub(crate) mod lifecycle;
 pub mod params;
 mod plate;
-mod probe;
+pub(crate) mod shaders;
 mod wgc;
 mod window;
 
 use std::time::{Duration, Instant};
 
 use windows::Win32::{
-    Foundation::{HANDLE, HWND, POINT},
+    Foundation::{HANDLE, HWND},
     Graphics::{
         Direct3D11::{ID3D11ShaderResourceView, ID3D11Texture2D},
         Dwm::DwmFlush,
         Dxgi::Common::DXGI_FORMAT,
     },
     UI::WindowsAndMessaging::{
-        DispatchMessageW, GW_HWNDNEXT, GetCursorPos, GetWindow, HWND_BOTTOM, HWND_NOTOPMOST,
-        HWND_TOPMOST, IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-        PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+        DispatchMessageW, GW_HWNDNEXT, GetWindow, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+        IsWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+        QS_ALLINPUT, TranslateMessage, WM_QUIT,
     },
 };
 
@@ -34,8 +32,7 @@ use crate::{
     glass::{
         blur::DualKawaseBlur,
         capture::{CaptureUpdate, DesktopCapture},
-        d3d::{D3DGlassRenderer, GlassParamsCb},
-        lifecycle::{CaptureMode, LifecycleAction, LifecycleInputs, WgcLifecycle},
+        d3d::{D3DGlassRenderer, GlassParamsCb, PresentStatus},
         params::{GlassParams, GlassStyle, ParamsWatcher},
         plate::GlassPlate,
         window::create_glass_window,
@@ -206,8 +203,9 @@ fn render_backdrop_pass(
     run_blur: bool,
     src: Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView, DXGI_FORMAT)>,
     present_slot_ready: bool,
+    sync_interval: u32,
     fx: Option<(&mut fx::ClickFxEngine, fx::FxSpace, Instant)>,
-) -> bool {
+) -> Option<PresentStatus> {
     let ov = crate::theme::bar_glass_override(theme_kind);
     if run_blur {
         if let Some((tex, srv, fmt)) = src {
@@ -229,14 +227,14 @@ fn render_backdrop_pass(
         true
     } else {
         let wait_started = Instant::now();
-        let ready = renderer.wait_for_frame(32);
+        let ready = renderer.wait_for_frame(renderer.frame_wait_timeout_ms());
         if latency::enabled() {
             latency::record_present_wait(wait_started.elapsed(), ready);
         }
         ready
     };
     if !present_ready {
-        return false;
+        return None;
     }
 
     apply_params_to_cb(cb, params, scale, src.is_some(), theme_kind);
@@ -263,18 +261,18 @@ fn render_backdrop_pass(
                     is_dark: theme_kind == crate::theme::GlassThemeKind::DarkSmoked,
                 },
             };
-            renderer.render_frame_with_overlay(cb, sharp_srv, blur_srv, || {
+            renderer.render_frame_with_overlay(cb, sharp_srv, blur_srv, sync_interval, || {
                 engine.render(&fx_ctx, now);
             })
         }
-        None => renderer.render_frame(cb, sharp_srv, blur_srv),
+        None => renderer.render_frame(cb, sharp_srv, blur_srv, sync_interval),
     };
     match res {
-        Ok(()) => true,
+        Ok(status) => Some(status),
         Err(err) => {
             log::warn!("render_frame failed: {err:?}");
-            std::thread::sleep(Duration::from_millis(16));
-            false
+            std::thread::sleep(Duration::from_millis(renderer.refresh_period_ms() as u64));
+            None
         }
     }
 }
@@ -307,8 +305,10 @@ fn present_clean_backdrop(
             true,
             Some(clean),
             true,
+            0,
             None,
         )
+        .is_some()
         && flush_dwm
     {
         let _ = unsafe { DwmFlush() };
@@ -336,8 +336,6 @@ impl SessionDesktopSync {
         cb: &mut GlassParamsCb,
         params: &GlassParams,
         scale: f32,
-        wgc_lifecycle: &mut WgcLifecycle,
-        mut launch_watch: Option<&mut launch_watch::LaunchWatcher>,
         resume_settle: &mut ResumeSettleGate,
     ) -> bool {
         if control::is_desktop_paused() {
@@ -381,10 +379,6 @@ impl SessionDesktopSync {
             let t0 = Instant::now();
             capture.force_restart_wgc();
             let post_restart = Instant::now();
-            wgc_lifecycle.force_live(post_restart);
-            if let Some(lw) = launch_watch.as_deref_mut() {
-                lw.sync_baseline();
-            }
             // Arm settle *after* `force_restart_wgc()` completes (~300ms) so transitional
             // black / `LogonUI` frames are absorbed instead of expiring mid-restart.
             resume_settle.arm(post_restart, settle);
@@ -419,14 +413,6 @@ const DESKTOP_SWITCH_SETTLE: Duration = Duration::from_millis(140);
 /// Cooldown after a session-unlock WGC restart so the paired `EVENT_SYSTEM_DESKTOPSWITCH`
 /// Windows emits alongside `WTS_SESSION_UNLOCK` does not trigger a duplicate 300ms restart.
 const DESKTOP_SWITCH_DEDUP_WINDOW: Duration = Duration::from_millis(1_500);
-
-fn pointer_in_bar_hotzone(bar_rect: PhysRect) -> bool {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return false;
-    }
-    pt.y >= bar_rect.top - 24 && pt.x >= bar_rect.left && pt.x <= bar_rect.right
-}
 
 fn wait_idle_with_menu_event(wait_ms: u32) {
     let raw = bridge::menu_event_raw();
@@ -672,7 +658,7 @@ impl GlassYieldController {
         fs_detector: &FullscreenDetector,
         cap: CaptureUpdate,
     ) {
-        if !(cap.has_frame && cap.updated) {
+        if !(cap.has_frame && cap.bar_updated) {
             return;
         }
         if fs_detector.has_background_fullscreen_excluding(0) {
@@ -757,7 +743,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         capture_pad_phys,
     )?;
     let cap_rect = capture.capture_phys();
-    fullscreen::register_bar_bands(bar_rect, cap_rect);
 
     let mut blur = DualKawaseBlur::new(
         renderer.device.clone(),
@@ -781,28 +766,17 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
-    let launch_yield_env = std::env::var("SHAN_GUI_LAUNCH_YIELD").ok();
-    let launch_yield_enabled = lifecycle::resolve_launch_yield_enabled(
-        renderer.dedicated_vram_bytes,
-        launch_yield_env.as_deref(),
-    );
-    control::set_launch_yield_enabled(launch_yield_enabled);
     if capture.is_wgc() {
         log::info!(
-            "[wgc] adapter_vram={} MiB, launch_yield={}",
+            "[wgc] adapter_vram={} MiB",
             renderer.dedicated_vram_bytes / (1024 * 1024),
-            if launch_yield_enabled { "on" } else { "off" }
         );
     }
-    let mut wgc_lifecycle = WgcLifecycle::with_launch_yield(Instant::now(), launch_yield_enabled);
-    let mut launch_watch = launch_yield_enabled.then(|| {
-        let mut lw = launch_watch::LaunchWatcher::new();
-        lw.sync_baseline();
-        lw
-    });
     let mut rendered_initial = false;
     let mut rendered_backdrop = false;
     let mut session_sync = SessionDesktopSync::default();
+    let mut last_fallback_log = Instant::now() - Duration::from_secs(2);
+    const IDLE_WGC_WAIT_MS: u32 = 100;
     use crate::taskbar::menu::diag;
 
     loop {
@@ -819,8 +793,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             &mut cb,
             params_watcher.params(),
             geom.scale_factor,
-            &mut wgc_lifecycle,
-            launch_watch.as_mut(),
             &mut yield_ctrl.resume_settle,
         ) {
             continue;
@@ -841,14 +813,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             continue;
         }
         if was_fs_paused && capture.is_wgc() {
-            let now = Instant::now();
-            if wgc_lifecycle.force_live(now) {
-                log::debug!("[wgc] mode -> Live (post-fullscreen)");
-            }
             capture.resume_wgc();
-            if let Some(lw) = launch_watch.as_mut() {
-                lw.sync_baseline();
-            }
         }
 
         yield_ctrl.maintain_zorder(glass_hwnd, ui_hwnd);
@@ -857,123 +822,23 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         menu_plate.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading();
         let menu_active = menu_fading || menu_plate.needs_redraw();
-        let menu_open = menu_plate.visible() || menu_active;
         let fx_tick_now = Instant::now();
         let (fx_active, fx_clear) = click_fx
             .as_mut()
             .map(|engine| engine.update(fx_space, fx_tick_now))
             .unwrap_or((false, false));
-        let pointer_hot = pointer_in_bar_hotzone(bar_rect);
-        capture.set_menu_strip_enabled(menu_open || pointer_hot);
 
+        let one_frame_ms = renderer.refresh_period_ms();
+        let half_frame_ms = renderer.half_frame_ms();
         let fast_poll = menu_active
             || fx_active
             || yield_ctrl.resume_settle.is_active(fx_tick_now)
             || yield_ctrl.is_awaiting_uncloak();
-        capture.set_idle_wait(if fast_poll { 8 } else { 100 });
-
-        // Never run synchronous WGC session teardown/recreation (`5–320ms`) or
-        // `EnumProcesses` scans mid-animation when the menu plate already has a
-        // valid backdrop texture. Atomic control signals remain armed and run on
-        // the very next tick once the ~150–250ms popup motion settles.
-        let defer_wgc_lifecycle = menu_fading
-            && capture.plate_sources().is_some()
-            && (wgc_lifecycle.is_live()
-                || menu_plate.is_closing()
-                || capture.plate_covered_by_strip_cache());
-        if capture.is_wgc() && !defer_wgc_lifecycle {
-            let wake_signal = control::take_capture_wake();
-            let fg_changed = control::take_foreground_window();
-            let bar_overlap = control::take_bar_overlap();
-            let external_yield_until = control::take_launch_yield(fx_tick_now);
-            let detected_proc = launch_watch.as_mut().and_then(|lw| match wgc_lifecycle.mode() {
-                CaptureMode::Asleep => {
-                    if (wake_signal || bar_overlap) && external_yield_until.is_none() {
-                        lw.check_now(fx_tick_now, false)
-                    } else {
-                        None
-                    }
-                }
-                CaptureMode::Live => lw.poll_new_gui_process(fx_tick_now, false),
-                CaptureMode::Yield { .. } => lw.poll_new_gui_process(fx_tick_now, true),
-            });
-            let prev_mode = wgc_lifecycle.mode();
-            let action = wgc_lifecycle.step(
-                fx_tick_now,
-                LifecycleInputs {
-                    external_yield_until,
-                    new_gui_process: detected_proc.is_some(),
-                    foreground_window_changed: fg_changed,
-                    bar_overlap,
-                    menu_active: menu_open,
-                    wake_signal,
-                    fx_active,
-                    // Never allow WGC to transition into `Asleep` before a real captured
-                    // backdrop frame has actually been blurred and presented to the swapchain.
-                    has_frame: capture.has_frame() && rendered_backdrop,
-                },
-            );
-            match action {
-                LifecycleAction::PauseToAsleep => {
-                    let t0 = Instant::now();
-                    // Use lightweight `flush()` (never `IDXGIDevice3::Trim()`): closing the
-                    // WGC session + pool already frees its 131 MB DWM surfaces immediately in
-                    // ~4-8ms, whereas `Trim()` can lock WDDM VidMm for 500-700ms and hitch
-                    // DWM cursor composition.
-                    capture.pause_keep_backdrop(|| renderer.flush());
-                    if let Some(lw) = launch_watch.as_mut() {
-                        lw.sync_baseline();
-                    }
-                    log::debug!(
-                        "[wgc] mode -> Asleep (pause_ms={})",
-                        t0.elapsed().as_millis()
-                    );
-                }
-                LifecycleAction::PauseToYield => {
-                    // Use lightweight `flush()` (not `trim()`) during launch-yield so WGC's
-                    // 131 MB shared surfaces return to WDDM immediately without evicting the
-                    // glass renderer's own active shader/blur textures.
-                    let t0 = Instant::now();
-                    capture.pause_keep_backdrop(|| renderer.flush());
-                    let pause_ms = t0.elapsed().as_millis();
-                    if let Some(proc_name) = detected_proc.as_deref() {
-                        log::debug!(
-                            "[wgc] mode -> Yield (process={proc_name}, pause_ms={pause_ms})"
-                        );
-                    } else {
-                        log::debug!("[wgc] mode -> Yield (bar-launch, pause_ms={pause_ms})");
-                    }
-                }
-                LifecycleAction::ResumeToLive => {
-                    let t0 = Instant::now();
-                    capture.resume_wgc();
-                    let start_ms = t0.elapsed().as_millis();
-                    if let Some(lw) = launch_watch.as_mut() {
-                        lw.sync_baseline();
-                    }
-                    log::debug!(
-                        "[wgc] mode -> Live (from={}, bar_overlap={bar_overlap}, start_ms={start_ms})",
-                        prev_mode.name()
-                    );
-                }
-                LifecycleAction::None => {
-                    let cur_mode = wgc_lifecycle.mode();
-                    if std::mem::discriminant(&prev_mode) != std::mem::discriminant(&cur_mode) {
-                        if let Some(proc_name) = detected_proc.as_deref() {
-                            log::debug!(
-                                "[wgc] mode {} -> {} (process={proc_name})",
-                                prev_mode.name(),
-                                cur_mode.name()
-                            );
-                        } else {
-                            log::debug!("[wgc] mode {} -> {}", prev_mode.name(), cur_mode.name());
-                        }
-                    } else if let Some(proc_name) = detected_proc.as_deref() {
-                        log::debug!("[wgc] yield extended (process={proc_name})");
-                    }
-                }
-            }
-        }
+        capture.set_idle_wait(if fast_poll {
+            half_frame_ms
+        } else {
+            IDLE_WGC_WAIT_MS
+        });
 
         let params_changed = params_watcher.poll();
         let glass_shader_changed = renderer.poll_hot_reload();
@@ -987,36 +852,62 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             last_theme = theme_kind;
         }
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
-        // When click FX or liquid popup motion is running, poll capture non-blockingly so
-        // animation frames lock smoothly to the display refresh rate via DWM pacing.
-        let cap_timeout = if (fx_active && !renderer.waitable_obj.is_invalid()) || menu_fading {
-            0
-        } else if fast_poll || theme_changed {
-            8
-        } else {
-            16
-        };
-        let capture_live = !capture.is_wgc() || wgc_lifecycle.is_live();
-        let cap = if capture_live {
-            capture.update(cap_timeout)
-        } else {
-            CaptureUpdate {
-                has_frame: capture.has_frame(),
-                updated: false,
+        // State-driven event wait: only block on `[wgc_frame_event, menu_event, QS_ALLINPUT]`
+        // when no swap chain owns VSync AND nothing is already ready to render. Whenever any
+        // render producer has ready work (menu hover/overlay update, theme/param/shader change,
+        // click FX clear, or initial backdrop), poll capture non-blockingly (`timeout = 0`) and
+        // render immediately without sleeping behind a capture wait.
+        let pre_cap_clock = select_frame_clock(menu_plate.can_pace_vsync(&capture), fx_active);
+        let bar_immediate_render = !rendered_initial
+            || (capture.has_frame()
+                && (fx_active
+                    || fx_clear
+                    || !rendered_backdrop
+                    || params_changed
+                    || theme_changed
+                    || glass_shader_changed
+                    || blur_shader_changed
+                    || fx_shader_changed));
+        let has_immediate_render = menu_plate.has_ready_render(&capture) || bar_immediate_render;
+        let cap_timeout = select_capture_wait_ms(
+            pre_cap_clock,
+            has_immediate_render,
+            fast_poll,
+            half_frame_ms,
+            one_frame_ms,
+        );
+        // In `BarVsync` with an active WGC frame, no visible menu plate, and no post-fullscreen
+        // settle active, `should_render` is already guaranteed `true` by `fx_active && has_frame`.
+        // Skip the pre-wait `capture.update(0)` poll so WGC is drained exactly once per frame
+        // inside `capture.refresh_latest()` right after `wait_for_frame` (freshest backdrop and
+        // zero duplicate `Direct3D11CaptureFrame::Close()` sync stalls).
+        let defer_wgc_capture = should_defer_pre_wait_capture(
+            pre_cap_clock,
+            capture.is_wgc(),
+            capture.has_frame(),
+            menu_plate.visible(),
+            yield_ctrl.resume_settle.is_active(fx_tick_now),
+        );
+        let cap = if defer_wgc_capture {
+            capture::CaptureUpdate {
+                has_frame: true,
+                bar_updated: false,
+                plate_updated: false,
                 available: true,
-                bar_pixels_changed: false,
             }
+        } else {
+            capture.update(cap_timeout)
         };
-        if capture.is_wgc() && wgc_lifecycle.is_live() && cap.bar_pixels_changed {
-            wgc_lifecycle.observe_bar_change(Instant::now());
-        }
 
-        // If the desktop entered fullscreen during `AcquireNextFrame(16)`, drop this frame
-        // immediately without rendering. During active ~150-250ms popup motion, skip the
-        // synchronous `SHQueryUserNotificationState` RPC (`8-10ms`) and rely on the <1ms
-        // `fullscreen-watch` WinEventHook atomic state instead.
+        // If the desktop entered fullscreen during `AcquireNextFrame`, drop this frame
+        // immediately without rendering. During active popup motion or tab click FX, skip the
+        // synchronous `SHQueryUserNotificationState` RPC (`8-10ms`) and `EnumWindows` backdrop
+        // cleanliness scans, relying on the <1ms `fullscreen-watch` WinEventHook atomic state.
+        let animating_glass = menu_plate.is_animating() || fx_active;
         if fullscreen::is_fullscreen_hidden()
-            || (!menu_fading && cap.updated && fullscreen::sync_with_detector(&fs_detector))
+            || (!animating_glass
+                && cap.any_updated()
+                && fullscreen::sync_with_detector(&fs_detector))
         {
             if fullscreen::is_fullscreen_hidden() {
                 if menu_plate.visible() {
@@ -1030,7 +921,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         let (suppress_render, force_settled_render) = yield_ctrl
             .resume_settle
-            .step(Instant::now(), cap.updated && cap.has_frame);
+            .step(Instant::now(), cap.bar_updated && cap.has_frame);
 
         if suppress_render || force_settled_render {
             // Keep forcing full bar copies across the settle window and into the first
@@ -1039,12 +930,16 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             capture.invalidate_backdrop_cache();
         }
 
-        if !suppress_render && !menu_fading {
+        if !suppress_render && !animating_glass {
             yield_ctrl.track_backdrop_cleanliness(&mut capture, &fs_detector, cap);
         }
 
+        // Re-evaluate after `capture.update()` so if a fresh WGC frame just populated
+        // `plate_sources`, the menu plate takes over VSync on this very frame.
+        let frame_clock = select_frame_clock(menu_plate.can_pace_vsync(&capture), fx_active);
+
         let run_blur = cap.has_frame
-            && (cap.updated
+            && (cap.bar_updated
                 || !rendered_backdrop
                 || force_settled_render
                 || params_changed
@@ -1054,7 +949,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         // while `DuplicateOutput` is re-acquiring its first post-fullscreen desktop frame, and
         // hold rendering during the brief post-fullscreen settle window.
         let should_render = !suppress_render
-            && (cap.updated
+            && (cap.bar_updated
                 || force_settled_render
                 || ((params_changed
                     || glass_shader_changed
@@ -1069,37 +964,39 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             && (cap.has_frame || !rendered_initial);
 
         let mut freshly_rendered = false;
-        let mut backdrop_refreshed = false;
-        let mut vsync_paced = false;
+        let mut plate_refreshed = false;
+        let mut bar_present_status: Option<PresentStatus> = None;
         if should_render {
             diag::glass_heartbeat(diag::GLASS_PHASE_BACKDROP);
             let wait_started = Instant::now();
-            // During active popup spring motion, keep the bar swapchain check non-blocking
-            // so the entire loop locks cleanly to a single `DwmFlush()` VSync clock without
-            // alternating phase drift or double-VSync stalls when `click_fx` overlaps.
-            let present_ready = renderer.wait_for_frame(if menu_fading { 0 } else { 32 });
+            // When `GlassPlate` owns VSync (`PlateVsync`), keep the bar swap chain check
+            // non-blocking with `Present(0, 0)` so the loop locks to one VSync clock.
+            // When the bar owns VSync (`BarVsync`), pair `wait_for_frame` with `Present(1, 0)`
+            // so click FX locks cleanly to hardware VBlank in every WGC mode (`Live`/`Yield`).
+            let bar_wait_timeout = match frame_clock {
+                FrameClock::PlateVsync => 0,
+                FrameClock::BarVsync | FrameClock::EventDriven => renderer.frame_wait_timeout_ms(),
+            };
+            let bar_sync_interval = match frame_clock {
+                FrameClock::BarVsync => 1,
+                FrameClock::PlateVsync | FrameClock::EventDriven => 0,
+            };
+            let present_ready = renderer.wait_for_frame(bar_wait_timeout);
             if latency::enabled() {
                 latency::record_present_wait(wait_started.elapsed(), present_ready);
             }
             if present_ready {
-                if !menu_fading && wait_started.elapsed() >= Duration::from_millis(2) {
-                    vsync_paced = true;
-                }
-                let (refreshed, refreshed_pixels_changed) = if capture_live {
-                    capture.refresh_latest()
-                } else {
-                    (false, false)
-                };
-                backdrop_refreshed = refreshed;
+                let (refreshed_bar, refreshed_plate) = capture.refresh_latest();
+                plate_refreshed = refreshed_plate;
                 // Re-query `capture.has_frame()` after `refresh_latest()` so if WGC's very
                 // first frame arrived during `wait_for_frame`, it is blurred and presented
                 // immediately instead of being dropped behind a stale `cap.has_frame == false`.
                 let has_frame = capture.has_frame();
-                let run_blur_now = has_frame && (run_blur || refreshed || !rendered_backdrop);
+                let run_blur_now = has_frame && (run_blur || refreshed_bar || !rendered_backdrop);
                 let src = has_frame.then(|| (capture.tex(), capture.srv(), capture.tex_format()));
                 let fx_now = Instant::now();
                 let fx_pass = click_fx.as_mut().map(|engine| (engine, fx_space, fx_now));
-                if render_backdrop_pass(
+                if let Some(status) = render_backdrop_pass(
                     &renderer,
                     &mut blur,
                     &mut cb,
@@ -1109,77 +1006,204 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     run_blur_now,
                     src,
                     true,
+                    bar_sync_interval,
                     fx_pass,
                 ) {
+                    bar_present_status = Some(status);
                     capture.note_glass_present();
                     rendered_initial = true;
                     if has_frame {
                         rendered_backdrop = true;
-                        if refreshed_pixels_changed && capture.is_wgc() && wgc_lifecycle.is_live() {
-                            wgc_lifecycle.observe_bar_change(Instant::now());
-                        }
                     }
                     freshly_rendered = has_frame;
                 }
             }
         } else if !cap.available && !menu_fading && !fx_active {
             latency::record_unavailable_sleep();
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(one_frame_ms as u64));
         }
 
-        let plate_backdrop_updated = cap.updated || backdrop_refreshed;
+        let plate_backdrop_updated = cap.plate_updated || plate_refreshed;
+        let mut plate_present_status: Option<PresentStatus> = None;
         if menu_fading || plate_backdrop_updated || menu_plate.needs_redraw() {
             diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
-            menu_plate.draw(&renderer, &capture, &cb, plate_backdrop_updated);
+            plate_present_status =
+                menu_plate.draw(&renderer, &capture, &cb, plate_backdrop_updated);
+            if plate_present_status.is_some() {
+                capture.note_plate_present();
+            }
         }
 
-        // Popup animations pace directly on `GlassPlate`'s own DXGI frame-latency waitable
-        // + `Present(1, 0)` inside `draw()` (hardware VBlank cadence without desktop-wide
-        // `DwmFlush()` composition stalls). Standalone bar click FX falls back to `DwmFlush()`
-        // only when `wait_for_frame` returned immediately on a static backdrop.
-        let menu_still_fading = menu_plate.is_fading();
-        let pace_fx = !menu_still_fading
-            && fx_active
-            && !cap.updated
-            && !backdrop_refreshed
-            && !vsync_paced
-            && !matches!(wgc_lifecycle.mode(), CaptureMode::Yield { .. });
-        if pace_fx {
-            let _ = unsafe { DwmFlush() };
+        // State-driven VBlank fallback (symmetric across `BarVsync` and `PlateVsync`):
+        // triggers only when DXGI explicitly reports `DXGI_STATUS_OCCLUDED`, the pacing
+        // swap chain lacks a valid waitable handle, or `BarVsync` could not render this tick
+        // (e.g. during post-fullscreen settle). Never uses `DwmFlush()` or guessed thresholds.
+        let needs_vblank_fallback = match frame_clock {
+            FrameClock::BarVsync => {
+                !should_render
+                    || bar_present_status == Some(PresentStatus::Occluded)
+                    || renderer.waitable_obj.is_invalid()
+            }
+            FrameClock::PlateVsync => {
+                plate_present_status == Some(PresentStatus::Occluded)
+                    || !menu_plate.has_waitable_object()
+            }
+            FrameClock::EventDriven => false,
+        };
+        if needs_vblank_fallback {
+            renderer.wait_vblank_fallback();
+            if last_fallback_log.elapsed() >= Duration::from_secs(1) {
+                last_fallback_log = Instant::now();
+                log::debug!(
+                    "[glass] vblank fallback clock={frame_clock:?} bar_status={bar_present_status:?} plate_status={plate_present_status:?}"
+                );
+            }
         }
 
         latency::maybe_log();
 
         yield_ctrl.finish_uncloak_if_ready(glass_hwnd, ui_hwnd, freshly_rendered);
-
-        if capture.is_wgc() && !wgc_lifecycle.is_live() && !should_render && !menu_still_fading {
-            let wait_ms = match wgc_lifecycle.mode() {
-                CaptureMode::Yield { until, .. } => {
-                    let rem = until.saturating_duration_since(Instant::now()).as_millis();
-                    rem.min(50).max(1) as u32
-                }
-                CaptureMode::Asleep => {
-                    if fx_active {
-                        8
-                    } else {
-                        200
-                    }
-                }
-                CaptureMode::Live => 0,
-            };
-            if wait_ms > 0 {
-                wait_idle_with_menu_event(wait_ms);
-            }
-        }
     }
 
     window::unregister_session_notification(glass_hwnd);
     Ok(())
 }
 
+/// Explicit single VSync owner for each iteration of `run_glass_loop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameClock {
+    /// Menu/preview plate is actively animating with ready GPU/backdrop resources:
+    /// `GlassPlate` paces VSync via `Present(1, 0)`; bar stays non-blocking `Present(0, 0)`.
+    PlateVsync,
+    /// Bar click FX is animating without the plate owning VSync:
+    /// `D3DGlassRenderer` paces VSync directly via `Present(1, 0)` across all WGC modes.
+    BarVsync,
+    /// Passive backdrop tracking: capture frame events / idle waits drive cadence, and
+    /// the bar presents with `Present(0, 0)` for minimal backdrop lag.
+    EventDriven,
+}
+
+fn select_frame_clock(plate_can_pace_vsync: bool, fx_active: bool) -> FrameClock {
+    if plate_can_pace_vsync {
+        FrameClock::PlateVsync
+    } else if fx_active {
+        FrameClock::BarVsync
+    } else {
+        FrameClock::EventDriven
+    }
+}
+
+fn select_capture_wait_ms(
+    clock: FrameClock,
+    has_immediate_render: bool,
+    fast_poll: bool,
+    half_frame_ms: u32,
+    one_frame_ms: u32,
+) -> u32 {
+    if clock != FrameClock::EventDriven || has_immediate_render {
+        0
+    } else if fast_poll {
+        half_frame_ms
+    } else {
+        one_frame_ms
+    }
+}
+
+/// Returns `true` when `capture.update(0)` before `wait_for_frame` is redundant because
+/// `BarVsync` already guarantees a bar render and `capture.refresh_latest()` will perform
+/// the single per-frame WGC drain right after `wait_for_frame`.
+fn should_defer_pre_wait_capture(
+    clock: FrameClock,
+    is_wgc: bool,
+    has_frame: bool,
+    plate_visible: bool,
+    resume_settle_active: bool,
+) -> bool {
+    clock == FrameClock::BarVsync && is_wgc && has_frame && !plate_visible && !resume_settle_active
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_clock_selects_single_vsync_owner_across_all_states() {
+        assert_eq!(select_frame_clock(false, false), FrameClock::EventDriven);
+        assert_eq!(select_frame_clock(false, true), FrameClock::BarVsync);
+        assert_eq!(select_frame_clock(true, false), FrameClock::PlateVsync);
+        // Overlapping menu animation + tab click FX keeps `GlassPlate` as sole VSync clock.
+        assert_eq!(select_frame_clock(true, true), FrameClock::PlateVsync);
+    }
+
+    #[test]
+    fn capture_wait_never_blocks_when_render_work_is_ready() {
+        // Any VSync-owned animation polls non-blockingly.
+        assert_eq!(select_capture_wait_ms(FrameClock::PlateVsync, false, true, 8, 16), 0);
+        assert_eq!(select_capture_wait_ms(FrameClock::BarVsync, false, true, 8, 16), 0);
+        // Any ready render work in EventDriven mode (e.g. menu hover overlay, theme/param update)
+        // must draw immediately with 0ms capture sleep instead of waiting for a new desktop frame.
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, true, true, 8, 16), 0);
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, true, false, 8, 16), 0);
+        // Only genuinely idle states block-wait on `[wgc_frame_event, menu_event, QS_ALLINPUT]`.
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, false, true, 8, 16), 8);
+        assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, false, false, 8, 16), 16);
+    }
+
+    #[test]
+    fn bar_vsync_defers_pre_wait_wgc_poll_only_when_safe() {
+        // Standalone WGC click FX with a ready backdrop defers to the single post-wait refresh.
+        assert!(should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            true,
+            false,
+            false
+        ));
+        // Any non-BarVsync clock, DDA backend, missing initial frame, visible plate, or active
+        // post-fullscreen settle must still run `capture.update()` before `wait_for_frame`.
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::EventDriven,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::PlateVsync,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            true,
+            false,
+            true
+        ));
+    }
 
     #[test]
     fn resume_settle_gate_suppresses_teardown_frames_then_flushes_once() {

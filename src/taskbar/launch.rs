@@ -123,12 +123,6 @@ fn launch_blocking(app: &PinnedAppConfig) {
         log::warn!("[pins] {} has no launch target", app.name);
         return;
     };
-    // Pause WGC and flush its DWM pool before spawning so newly starting GUI apps
-    // initialize their GPU context without contending with 4K desktop capture.
-    crate::glass::control::request_launch_yield_and_wait(
-        crate::glass::lifecycle::INITIAL_LAUNCH_YIELD,
-        std::time::Duration::from_millis(120),
-    );
     match plan {
         LaunchPlan::DirectExe { exe, args, cwd } => {
             // When the taskbar itself is attached to a console (e.g. `cargo run` or `RUST_LOG`),

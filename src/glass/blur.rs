@@ -1,22 +1,19 @@
 use crate::glass::params::FileMtimeWatcher;
-use anyhow::{Context, Result, anyhow};
-use windows::{
-    Win32::Graphics::{
-        Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
-        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob},
-        Direct3D11::{
-            D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
-            D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D,
-            D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-            ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-            ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-            ID3D11VertexShader,
-        },
-        Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
+use crate::glass::shaders;
+use anyhow::{Context, Result};
+use windows::Win32::Graphics::{
+    Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D},
+    Direct3D11::{
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+        ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+        ID3D11VertexShader,
     },
-    core::{PCSTR, s},
+    Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
 };
 
 const BLUR_HLSL: &str = include_str!("../../shaders/blur.hlsl");
@@ -159,9 +156,16 @@ impl DualKawaseBlur {
         height: u32,
         format: DXGI_FORMAT,
     ) -> Result<Self> {
-        let src =
-            std::fs::read_to_string("shaders/blur.hlsl").unwrap_or_else(|_| BLUR_HLSL.to_string());
-        let (vs, ps_gauss) = compile_blur_shaders(&device, &src)?;
+        let (vs, ps_gauss) = shaders::load_or_compile_vs_ps(
+            &device,
+            "shaders/blur.hlsl",
+            BLUR_HLSL,
+            shaders::BLUR_VS_DXBC,
+            shaders::BLUR_PS_DXBC,
+            "vs_main",
+            "ps_gaussian",
+            "blur",
+        )?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<BlurCb>() as u32,
@@ -374,77 +378,18 @@ fn create_targets(
     Ok((half_a, half_b, output))
 }
 
-fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errs: Option<ID3DBlob> = None;
-        let res = D3DCompile(
-            src.as_ptr() as *const _,
-            src.len(),
-            s!("shaders/blur.hlsl"),
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errs),
-        );
-        if let Err(e) = res {
-            let msg = errs
-                .map(|b| {
-                    let slice = std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize(),
-                    );
-                    String::from_utf8_lossy(slice).into_owned()
-                })
-                .unwrap_or_else(|| format!("{e:?}"));
-            return Err(anyhow!(
-                "Blur HLSL compile error ({}): {}",
-                entry.display(),
-                msg
-            ));
-        }
-        code.ok_or_else(|| anyhow!("D3DCompile returned null blob"))
-    }
-}
-
 fn compile_blur_shaders(
     device: &ID3D11Device,
     src: &str,
 ) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
-    unsafe {
-        let vs_blob = compile_blob(src, s!("vs_main"), s!("vs_5_0"))?;
-        let ps_blob = compile_blob(src, s!("ps_gaussian"), s!("ps_5_0"))?;
-
-        let mut vs = None;
-        device
-            .CreateVertexShader(
-                std::slice::from_raw_parts(
-                    vs_blob.GetBufferPointer() as *const u8,
-                    vs_blob.GetBufferSize(),
-                ),
-                None,
-                Some(&mut vs),
-            )
-            .context("Create blur VS")?;
-
-        let mut ps = None;
-        device
-            .CreatePixelShader(
-                std::slice::from_raw_parts(
-                    ps_blob.GetBufferPointer() as *const u8,
-                    ps_blob.GetBufferSize(),
-                ),
-                None,
-                Some(&mut ps),
-            )
-            .context("Create blur Gaussian PS")?;
-
-        Ok((vs.unwrap(), ps.unwrap()))
-    }
+    shaders::compile_vs_ps_dynamic(
+        device,
+        "shaders/blur.hlsl",
+        src,
+        "vs_main",
+        "ps_gaussian",
+        "blur",
+    )
 }
 
 #[cfg(test)]
@@ -453,9 +398,9 @@ mod tests {
 
     #[test]
     fn blur_hlsl_compiles_cleanly() {
-        compile_blob(BLUR_HLSL, s!("vs_main"), s!("vs_5_0"))
+        shaders::compile_hlsl_dynamic("shaders/blur.hlsl", BLUR_HLSL, "vs_main", "vs_5_0")
             .expect("blur.hlsl vs_main should compile");
-        compile_blob(BLUR_HLSL, s!("ps_gaussian"), s!("ps_5_0"))
+        shaders::compile_hlsl_dynamic("shaders/blur.hlsl", BLUR_HLSL, "ps_gaussian", "ps_5_0")
             .expect("blur.hlsl ps_gaussian should compile");
     }
 }

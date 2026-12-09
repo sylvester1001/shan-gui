@@ -5,7 +5,7 @@
 //! idle timeout.
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
     Foundation::HANDLE,
@@ -53,12 +53,68 @@ pub struct PlateRequest {
     pub anchor: Option<PhysRect>,
 }
 
-#[derive(Clone)]
-pub struct OverlayBitmap {
-    pub revision: u64,
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Arc<Vec<u32>>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayBand {
+    pub y0: u32,
+    pub y1: u32,
+    pub pixels: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayUpload {
+    Full {
+        revision: u64,
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    },
+    Bands {
+        revision: u64,
+        width: u32,
+        height: u32,
+        bands: Vec<OverlayBand>,
+    },
+}
+
+impl OverlayUpload {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Full { revision, .. } | Self::Bands { revision, .. } => *revision,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OverlayDirty {
+    Full,
+    Bands(Vec<(u32, u32)>),
+}
+
+struct OverlayState {
+    revision: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+    dirty: OverlayDirty,
+}
+
+fn merge_dirty_band(ranges: &mut Vec<(u32, u32)>, y0: u32, y1: u32) {
+    if y0 >= y1 {
+        return;
+    }
+    ranges.push((y0, y1));
+    ranges.sort_unstable_by_key(|&(a, _)| a);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    *ranges = merged;
 }
 
 /// Borderless flowing hover-light target in content-local physical pixels.
@@ -75,7 +131,7 @@ struct Bridge {
     closing: bool,
     opacity: f32,
     overlay_revision: u64,
-    overlay: Option<OverlayBitmap>,
+    overlay: Option<OverlayState>,
     hover_glow: Option<HoverGlowTarget>,
 }
 
@@ -124,11 +180,12 @@ pub fn publish_open_with_overlay(
     if width > 0 && height > 0 {
         bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
         let revision = bridge.overlay_revision;
-        bridge.overlay = Some(OverlayBitmap {
+        bridge.overlay = Some(OverlayState {
             revision,
             width: width as u32,
             height: height as u32,
-            pixels: Arc::new(pixels),
+            pixels,
+            dirty: OverlayDirty::Full,
         });
     }
     drop(bridge);
@@ -153,8 +210,8 @@ pub fn publish_hover_glow(generation: u64, glow: Option<HoverGlowTarget>) {
     signal_menu();
 }
 
-/// Publishes a hover/keyboard overlay update only if `generation` is still the
-/// active menu, preventing a closing old menu from overwriting a newer menu's UI.
+/// Publishes a full overlay bitmap only if `generation` is still the active menu.
+#[allow(dead_code)]
 pub fn publish_overlay_for(generation: u64, width: i32, height: i32, pixels: Vec<u32>) {
     if generation == 0 || width <= 0 || height <= 0 {
         return;
@@ -165,18 +222,122 @@ pub fn publish_overlay_for(generation: u64, width: i32, height: i32, pixels: Vec
     }
     bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
     let revision = bridge.overlay_revision;
-    bridge.overlay = Some(OverlayBitmap {
+    bridge.overlay = Some(OverlayState {
         revision,
         width: width as u32,
         height: height as u32,
-        pixels: Arc::new(pixels),
+        pixels,
+        dirty: OverlayDirty::Full,
     });
     drop(bridge);
     signal_menu();
 }
 
-pub fn overlay() -> Option<OverlayBitmap> {
-    lock().overlay.clone()
+/// Patches one or more full-width horizontal bands (`[y0..y1]`) into the active overlay in place,
+/// avoiding full-bitmap clones and allowing `GlassPlate` to sub-upload only the dirty bands.
+pub fn publish_overlay_bands(
+    generation: u64,
+    width: i32,
+    height: i32,
+    bands: &[(u32, u32, &[u32])],
+) -> bool {
+    if generation == 0 || width <= 0 || height <= 0 || bands.is_empty() {
+        return false;
+    }
+    let w = width as u32;
+    let h = height as u32;
+    let mut bridge = lock();
+    if bridge.generation != generation || bridge.closing {
+        return false;
+    }
+    let next_rev = bridge.overlay_revision.wrapping_add(1);
+    let Some(overlay) = bridge.overlay.as_mut() else {
+        return false;
+    };
+    if overlay.width != w || overlay.height != h {
+        return false;
+    }
+    let expected_full = (w as usize).saturating_mul(h as usize);
+    if overlay.pixels.len() < expected_full {
+        return false;
+    }
+    let mut patched_any = false;
+    for &(raw_y0, raw_y1, src) in bands {
+        let y0 = raw_y0.min(h);
+        let y1 = raw_y1.min(h);
+        if y0 >= y1 {
+            continue;
+        }
+        let start = (y0 as usize).saturating_mul(w as usize);
+        let end = (y1 as usize).saturating_mul(w as usize);
+        let need = end - start;
+        if src.len() < need {
+            continue;
+        }
+        overlay.pixels[start..end].copy_from_slice(&src[..need]);
+        if let OverlayDirty::Bands(ref mut ranges) = overlay.dirty {
+            merge_dirty_band(ranges, y0, y1);
+        }
+        patched_any = true;
+    }
+    if !patched_any {
+        return false;
+    }
+    overlay.revision = next_rev;
+    bridge.overlay_revision = next_rev;
+    drop(bridge);
+    signal_menu();
+    true
+}
+
+/// Takes pending overlay pixel updates for GPU upload.
+///
+/// Returns `OverlayUpload::Full` when the texture must be initialized/resized or the full
+/// bitmap was replaced, and `OverlayUpload::Bands` when only incremental horizontal bands
+/// changed since the previous upload.
+pub fn take_overlay_upload(force_full: bool, current_tex_size: (u32, u32)) -> Option<OverlayUpload> {
+    let mut bridge = lock();
+    let overlay = bridge.overlay.as_mut()?;
+    let need_full = force_full
+        || current_tex_size != (overlay.width, overlay.height)
+        || matches!(overlay.dirty, OverlayDirty::Full);
+    if need_full {
+        overlay.dirty = OverlayDirty::Bands(Vec::new());
+        return Some(OverlayUpload::Full {
+            revision: overlay.revision,
+            width: overlay.width,
+            height: overlay.height,
+            pixels: overlay.pixels.clone(),
+        });
+    }
+    let ranges = match &mut overlay.dirty {
+        OverlayDirty::Bands(r) => std::mem::take(r),
+        OverlayDirty::Full => Vec::new(),
+    };
+    let w = overlay.width as usize;
+    let mut bands = Vec::with_capacity(ranges.len());
+    for (y0, y1) in ranges {
+        let y0 = y0.min(overlay.height);
+        let y1 = y1.min(overlay.height);
+        if y0 >= y1 {
+            continue;
+        }
+        let start = (y0 as usize).saturating_mul(w);
+        let end = (y1 as usize).saturating_mul(w);
+        if end <= overlay.pixels.len() {
+            bands.push(OverlayBand {
+                y0,
+                y1,
+                pixels: overlay.pixels[start..end].to_vec(),
+            });
+        }
+    }
+    Some(OverlayUpload::Bands {
+        revision: overlay.revision,
+        width: overlay.width,
+        height: overlay.height,
+        bands,
+    })
 }
 
 pub fn publish_close() {
@@ -309,11 +470,62 @@ mod tests {
         // Stale g1 overlay must be ignored.
         publish_overlay_for(g1, 2, 2, vec![9, 9, 9, 9]);
         assert_eq!(snapshot().overlay_revision, rev_after_g2);
-        assert_eq!(overlay().unwrap().pixels.as_slice(), &[5, 6, 7, 8]);
+        match take_overlay_upload(true, (0, 0)).unwrap() {
+            OverlayUpload::Full { pixels, .. } => assert_eq!(pixels, vec![5, 6, 7, 8]),
+            other => panic!("expected full upload, got {other:?}"),
+        }
 
         // Active g2 overlay updates cleanly.
         publish_overlay_for(g2, 2, 2, vec![10, 11, 12, 13]);
         assert_ne!(snapshot().overlay_revision, rev_after_g2);
-        assert_eq!(overlay().unwrap().pixels.as_slice(), &[10, 11, 12, 13]);
+        match take_overlay_upload(true, (0, 0)).unwrap() {
+            OverlayUpload::Full { pixels, .. } => assert_eq!(pixels, vec![10, 11, 12, 13]),
+            other => panic!("expected full upload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_overlay_bands_accumulate_and_force_full_returns_complete_frame() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        // 2x4 overlay initialized to zeros.
+        let g = publish_open_with_overlay(dummy_request(), 2, 4, vec![0; 8]);
+        // Consume initial full upload.
+        assert!(matches!(
+            take_overlay_upload(false, (2, 4)),
+            Some(OverlayUpload::Full { .. })
+        ));
+
+        // Patch row 0 and row 2 separately before GPU reads -> both bands accumulate.
+        assert!(publish_overlay_bands(g, 2, 4, &[(0, 1, &[11, 12])]));
+        assert!(publish_overlay_bands(g, 2, 4, &[(2, 3, &[21, 22])]));
+
+        match take_overlay_upload(false, (2, 4)).unwrap() {
+            OverlayUpload::Bands { bands, .. } => {
+                assert_eq!(
+                    bands,
+                    vec![
+                        OverlayBand {
+                            y0: 0,
+                            y1: 1,
+                            pixels: vec![11, 12]
+                        },
+                        OverlayBand {
+                            y0: 2,
+                            y1: 3,
+                            pixels: vec![21, 22]
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected incremental band upload, got {other:?}"),
+        }
+
+        // Force full (e.g. texture recreated) still sees the coherent patched frame.
+        match take_overlay_upload(true, (0, 0)).unwrap() {
+            OverlayUpload::Full { pixels, .. } => {
+                assert_eq!(pixels, vec![11, 12, 0, 0, 21, 22, 0, 0]);
+            }
+            other => panic!("expected full upload on force_full, got {other:?}"),
+        }
     }
 }

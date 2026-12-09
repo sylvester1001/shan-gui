@@ -8,31 +8,25 @@
 
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow};
-use windows::{
-    Win32::Graphics::{
-        Direct3D::{
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_BUFFER,
-            Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
-            ID3DBlob,
-        },
-        Direct3D11::{
-            D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
-            D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
-            D3D11_BUFFER_DESC, D3D11_BUFFER_SRV, D3D11_BUFFER_SRV_0, D3D11_BUFFER_SRV_1,
-            D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
-            D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
-            D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-            D3D11_USAGE_DYNAMIC, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-            ID3D11PixelShader, ID3D11ShaderResourceView, ID3D11VertexShader,
-        },
-        Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+use anyhow::{Context, Result};
+use windows::Win32::Graphics::{
+    Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_BUFFER},
+    Direct3D11::{
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
+        D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
+        D3D11_BUFFER_DESC, D3D11_BUFFER_SRV, D3D11_BUFFER_SRV_0, D3D11_BUFFER_SRV_1,
+        D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D11_USAGE_DYNAMIC, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+        ID3D11PixelShader, ID3D11ShaderResourceView, ID3D11VertexShader,
     },
-    core::{PCSTR, s},
+    Dxgi::Common::DXGI_FORMAT_UNKNOWN,
 };
 
 use super::{FxRenderCtx, FxTriggerPhys, TabClickEffect};
 use crate::glass::params::FileMtimeWatcher;
+use crate::glass::shaders;
 
 const FALLBACK_HLSL: &str = include_str!("../../../shaders/fx_flock.hlsl");
 
@@ -154,9 +148,16 @@ pub(crate) struct FlockEffect {
 
 impl FlockEffect {
     pub fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-        let src = std::fs::read_to_string("shaders/fx_flock.hlsl")
-            .unwrap_or_else(|_| FALLBACK_HLSL.to_string());
-        let (vs, ps) = compile_shaders(&device, &src)?;
+        let (vs, ps) = shaders::load_or_compile_vs_ps(
+            &device,
+            "shaders/fx_flock.hlsl",
+            FALLBACK_HLSL,
+            shaders::FX_FLOCK_VS_DXBC,
+            shaders::FX_FLOCK_PS_DXBC,
+            "vs_main",
+            "ps_main",
+            "fx_flock",
+        )?;
 
         unsafe {
             let cb_desc = D3D11_BUFFER_DESC {
@@ -374,67 +375,18 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn compile_blob(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errs: Option<ID3DBlob> = None;
-        let res = D3DCompile(
-            src.as_ptr() as *const _,
-            src.len(),
-            s!("shaders/fx_flock.hlsl"),
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errs),
-        );
-        if let Err(e) = res {
-            let msg = errs
-                .map(|b| {
-                    let slice = std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize(),
-                    );
-                    String::from_utf8_lossy(slice).into_owned()
-                })
-                .unwrap_or_else(|| format!("{e:?}"));
-            return Err(anyhow!("HLSL compile error ({entry:?}): {msg}"));
-        }
-        code.context("D3DCompile returned null blob")
-    }
-}
-
 fn compile_shaders(
     device: &ID3D11Device,
     src: &str,
 ) -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
-    let vs_blob = compile_blob(src, s!("vs_main"), s!("vs_5_0"))?;
-    let ps_blob = compile_blob(src, s!("ps_main"), s!("ps_5_0"))?;
-    unsafe {
-        let vs_bytes = std::slice::from_raw_parts(
-            vs_blob.GetBufferPointer() as *const u8,
-            vs_blob.GetBufferSize(),
-        );
-        let ps_bytes = std::slice::from_raw_parts(
-            ps_blob.GetBufferPointer() as *const u8,
-            ps_blob.GetBufferSize(),
-        );
-        let mut vs = None;
-        device
-            .CreateVertexShader(vs_bytes, None, Some(&mut vs))
-            .context("CreateVertexShader fx_flock")?;
-        let mut ps = None;
-        device
-            .CreatePixelShader(ps_bytes, None, Some(&mut ps))
-            .context("CreatePixelShader fx_flock")?;
-        Ok((
-            vs.context("fx_flock VS is null")?,
-            ps.context("fx_flock PS is null")?,
-        ))
-    }
+    shaders::compile_vs_ps_dynamic(
+        device,
+        "shaders/fx_flock.hlsl",
+        src,
+        "vs_main",
+        "ps_main",
+        "fx_flock",
+    )
 }
 
 #[cfg(test)]
@@ -482,9 +434,9 @@ mod tests {
 
     #[test]
     fn flock_hlsl_compiles_cleanly() {
-        compile_blob(FALLBACK_HLSL, s!("vs_main"), s!("vs_5_0"))
+        shaders::compile_hlsl_dynamic("shaders/fx_flock.hlsl", FALLBACK_HLSL, "vs_main", "vs_5_0")
             .expect("fx_flock vs_main should compile");
-        compile_blob(FALLBACK_HLSL, s!("ps_main"), s!("ps_5_0"))
+        shaders::compile_hlsl_dynamic("shaders/fx_flock.hlsl", FALLBACK_HLSL, "ps_main", "ps_5_0")
             .expect("fx_flock ps_main should compile");
     }
 }

@@ -29,7 +29,8 @@ use windows::{
             ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
             DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, HTCLIENT,
             HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG,
-            PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+            PM_NOREMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA,
+            SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
             SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
             WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
@@ -52,7 +53,9 @@ use crate::taskbar::preview::PreviewIcon;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_OPEN_MENU: u32 = WM_APP + 0x21;
+const WM_APP_MENU_ICONS: u32 = WM_APP + 0x22;
 
+use crate::taskbar::jumplist::JumpIconSpec;
 use crate::theme::{CornerShape, Material, MenuLook, MenuSpacing};
 use crate::ui::typography::MenuFonts;
 
@@ -60,6 +63,20 @@ const TIMER_TICK: usize = 1;
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
+static PENDING_ICON_UPDATES: Mutex<Vec<IconUpdate>> = Mutex::new(Vec::new());
+static ICON_WORKER: OnceLock<std::sync::mpsc::Sender<IconJob>> = OnceLock::new();
+
+struct IconJob {
+    token: u64,
+    host_hwnd: isize,
+    items: Vec<(usize, JumpIconSpec)>,
+}
+
+struct IconUpdate {
+    token: u64,
+    row_index: usize,
+    icon: Option<PreviewIcon>,
+}
 
 type LazyMenuBuilder =
     Box<dyn FnOnce() -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) + Send + 'static>;
@@ -82,6 +99,8 @@ struct OpenRequest {
 #[derive(Clone)]
 pub(super) enum MenuIcon {
     Bitmap(PreviewIcon),
+    /// Fixed-width icon slot reserved while the Jump List icon resolves asynchronously.
+    Pending(JumpIconSpec),
     Pin,
     Unpin,
     Close,
@@ -172,6 +191,7 @@ struct MenuState {
     origin_y: i32,
     scale: f32,
     hot: Option<usize>,
+    rendered_hot: Option<usize>,
     last_cursor: (i32, i32),
     pointer_inside: bool,
     callback: Option<Box<dyn FnOnce(usize) + Send>>,
@@ -182,6 +202,9 @@ struct MenuState {
     opened_at: Instant,
     armed: bool,
     dirty: bool,
+    /// Static foreground layer (separators + icons + text + Clear text shadow), without hover pill.
+    content_pixels: Vec<u32>,
+    /// Composited display buffer (hover pill under `content_pixels`).
     pixels: Vec<u32>,
     material: Material,
     fonts: MenuFonts,
@@ -306,8 +329,137 @@ unsafe extern "system" fn host_wndproc(
             }
             LRESULT(0)
         }
+        WM_APP_MENU_ICONS => {
+            apply_pending_icon_updates();
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn enqueue_icon_job(token: u64, items: Vec<(usize, JumpIconSpec)>) {
+    let Some(host_hwnd) = HOST_HWND.get().copied().filter(|&h| h != 0) else {
+        return;
+    };
+    let tx = ICON_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IconJob>();
+        let _ = std::thread::Builder::new()
+            .name("glass-menu-icons".to_string())
+            .spawn(move || run_icon_worker(rx));
+        tx
+    });
+    let _ = tx.send(IconJob {
+        token,
+        host_hwnd,
+        items,
+    });
+}
+
+fn run_icon_worker(rx: std::sync::mpsc::Receiver<IconJob>) {
+    let com_ok = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .is_ok()
+    };
+    while let Ok(mut job) = rx.recv() {
+        // Always jump straight to the newest open menu if a newer job is queued.
+        while let Ok(newer) = rx.try_recv() {
+            job = newer;
+        }
+        if !is_current_token(job.token) {
+            continue;
+        }
+        let host = HWND(job.host_hwnd as *mut core::ffi::c_void);
+        for (row_index, spec) in job.items {
+            if !is_current_token(job.token) {
+                break;
+            }
+            let icon = crate::taskbar::jumplist::resolve_jump_icon(&spec);
+            if !is_current_token(job.token) {
+                break;
+            }
+            let should_post = if let Ok(mut queue) = PENDING_ICON_UPDATES.lock() {
+                let was_empty = queue.is_empty();
+                queue.push(IconUpdate {
+                    token: job.token,
+                    row_index,
+                    icon,
+                });
+                was_empty
+            } else {
+                false
+            };
+            if should_post {
+                unsafe {
+                    let _ = PostMessageW(Some(host), WM_APP_MENU_ICONS, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+    if com_ok {
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+}
+
+fn apply_pending_icon_updates() {
+    let updates = PENDING_ICON_UPDATES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    if updates.is_empty() {
+        return;
+    }
+    CURRENT_MENU.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        let state = &mut active.state;
+        let icon_sz = state.icon_sz.max(1);
+        let mut dirty_bands: Vec<(u32, u32)> = Vec::new();
+        for update in updates {
+            if update.token != state.token {
+                continue;
+            }
+            let Some(row) = state.rows.get_mut(update.row_index) else {
+                continue;
+            };
+            if !matches!(row.icon, Some(MenuIcon::Pending(_))) {
+                continue;
+            }
+            let enabled = row.enabled;
+            row.icon = update.icon.clone().map(MenuIcon::Bitmap);
+            if let Some(bmp) = update.icon {
+                if let Some(top) = state.tops.get(update.row_index).copied() {
+                    let icon_y = top + (state.row_h - icon_sz) / 2;
+                    let opacity = if enabled { 1.0 } else { 0.55 };
+                    blit_icon_bilinear(
+                        &mut state.content_pixels,
+                        state.width,
+                        state.height,
+                        &bmp,
+                        state.pad_x,
+                        icon_y,
+                        icon_sz,
+                        icon_sz,
+                        opacity,
+                    );
+                    if let Some(band) =
+                        composite_row_band(state, update.row_index, state.rendered_hot == Some(update.row_index))
+                    {
+                        dirty_bands.push(band);
+                    }
+                }
+            }
+        }
+        if !dirty_bands.is_empty() && state.generation != 0 {
+            publish_dirty_bands(state, &dirty_bands);
+        }
+    });
 }
 
 pub(super) fn open_glass_menu<F>(
@@ -477,6 +629,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         origin_y: content.top,
         scale,
         hot: None,
+        rendered_hot: None,
         last_cursor,
         pointer_inside,
         callback: Some(on_select),
@@ -487,6 +640,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         opened_at: Instant::now(),
         armed: false,
         dirty: true,
+        content_pixels: Vec::new(),
         pixels: Vec::new(),
         material: look.material,
         fonts: look.fonts,
@@ -553,8 +707,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         let height = state.height;
         let corner_power = state.corners.power;
         let material = state.material;
-        state.pixels = rasterize(&state);
-        state.dirty = false;
+        init_layered_pixels(&mut state);
         let initial_pixels = state.pixels.clone();
 
         // Publish into thread-local storage BEFORE `ShowWindow`/`SetForegroundWindow`
@@ -597,6 +750,25 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         );
         crate::taskbar::preview::handoff_to_menu();
 
+        // Publish `generation` and kick off deferred Jump List icon resolution BEFORE
+        // `SetForegroundWindow` so icons load in parallel with activation and never block frame 0.
+        let mut pending_icons: Vec<(usize, JumpIconSpec)> = Vec::new();
+        CURRENT_MENU.with(|slot| {
+            if let Some(active) = slot.borrow_mut().as_mut() {
+                if active.hwnd == hwnd {
+                    active.state.generation = generation;
+                    for (idx, row) in active.state.rows.iter().enumerate() {
+                        if let Some(MenuIcon::Pending(spec)) = row.icon.as_ref() {
+                            pending_icons.push((idx, spec.clone()));
+                        }
+                    }
+                }
+            }
+        });
+        if !pending_icons.is_empty() {
+            enqueue_icon_job(token, pending_icons);
+        }
+
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let set_fg_ret = SetForegroundWindow(hwnd).as_bool();
         let fg_after = GetForegroundWindow();
@@ -604,7 +776,6 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         CURRENT_MENU.with(|slot| {
             if let Some(active) = slot.borrow_mut().as_mut() {
                 if active.hwnd == hwnd {
-                    active.state.generation = generation;
                     active.state.seen_active = seen_active;
                 }
             }
@@ -899,17 +1070,161 @@ fn outside_pressed(state: &MenuState) -> bool {
 }
 
 fn sync_overlay(state: &mut MenuState) {
-    if !state.dirty && state.pixels.len() == (state.width * state.height) as usize {
+    let expected = (state.width.max(1) as usize).saturating_mul(state.height.max(1) as usize);
+    if state.content_pixels.len() != expected || state.pixels.len() != expected {
+        init_layered_pixels(state);
+        bridge::publish_overlay_for(
+            state.generation,
+            state.width,
+            state.height,
+            state.pixels.clone(),
+        );
         return;
     }
-    state.pixels = rasterize(state);
+    if !state.dirty && state.rendered_hot == state.hot {
+        return;
+    }
+    let old_hot = state.rendered_hot;
+    let new_hot = state.hot;
+    let mut dirty_bands: Vec<(u32, u32)> = Vec::with_capacity(2);
+    if old_hot != new_hot {
+        if let Some(old) = old_hot {
+            if let Some(band) = composite_row_band(state, old, false) {
+                dirty_bands.push(band);
+            }
+        }
+        if let Some(new) = new_hot {
+            if let Some(band) = composite_row_band(state, new, true) {
+                dirty_bands.push(band);
+            }
+        }
+        state.rendered_hot = new_hot;
+    }
     state.dirty = false;
-    bridge::publish_overlay_for(
-        state.generation,
-        state.width,
-        state.height,
-        state.pixels.clone(),
+    if !dirty_bands.is_empty() {
+        publish_dirty_bands(state, &dirty_bands);
+    }
+}
+
+fn publish_dirty_bands(state: &MenuState, bands: &[(u32, u32)]) {
+    let w = state.width.max(1) as usize;
+    let mut slices: Vec<(u32, u32, &[u32])> = Vec::with_capacity(bands.len());
+    for &(y0, y1) in bands {
+        if y0 >= y1 {
+            continue;
+        }
+        let start = (y0 as usize).saturating_mul(w);
+        let end = (y1 as usize).saturating_mul(w);
+        if end <= state.pixels.len() {
+            slices.push((y0, y1, &state.pixels[start..end]));
+        }
+    }
+    if !slices.is_empty() {
+        if !bridge::publish_overlay_bands(state.generation, state.width, state.height, &slices) {
+            bridge::publish_overlay_for(
+                state.generation,
+                state.width,
+                state.height,
+                state.pixels.clone(),
+            );
+        }
+    }
+}
+
+fn init_layered_pixels(state: &mut MenuState) {
+    state.content_pixels = rasterize_static_content(state);
+    state.pixels = state.content_pixels.clone();
+    state.rendered_hot = state.hot;
+    if let Some(hot) = state.hot {
+        let _ = composite_row_band(state, hot, true);
+    }
+    state.dirty = false;
+}
+
+/// Computes the exact pixel bounds of a row's hover pill `(left, top, right, bottom)`.
+fn hover_pill_bounds(state: &MenuState, row_idx: usize) -> Option<(i32, i32, i32, i32)> {
+    let top = state.tops.get(row_idx).copied()?;
+    let inset_x = (state.spacing.hover_inset_x * state.scale).round() as i32;
+    let inset_y = (state.spacing.hover_inset_y * state.scale).round() as i32;
+    Some((inset_x, top + inset_y, state.width - inset_x, top + state.row_h - inset_y))
+}
+
+/// Conservative vertical pixel band `[y0, y1)` enclosing both the row and its hover pill
+/// (plus 2px AA safety margin) so restoring/compositing a row can never leave edge residue.
+fn row_dirty_band(state: &MenuState, row_idx: usize) -> Option<(u32, u32)> {
+    let top = state.tops.get(row_idx).copied()?;
+    let (_, pill_top, _, pill_bottom) = hover_pill_bounds(state, row_idx)?;
+    let pad = 2i32;
+    let y0 = (top.min(pill_top) - pad).clamp(0, state.height.max(1)) as u32;
+    let y1 = ((top + state.row_h).max(pill_bottom) + pad).clamp(0, state.height.max(1)) as u32;
+    (y0 < y1).then_some((y0, y1))
+}
+
+#[cfg(test)]
+fn draw_hover_pill_for_row(pixels: &mut [u32], state: &MenuState, row_idx: usize) {
+    let Some((left, top, right, bottom)) = hover_pill_bounds(state, row_idx) else {
+        return;
+    };
+    let corner_radius =
+        hover_corner_radius(state.corners, state.spacing) * state.scale.max(1.0);
+    fill_glass_pill(
+        pixels,
+        state.width.max(1),
+        state.height.max(1),
+        left,
+        top,
+        right,
+        bottom,
+        corner_radius,
+        state.corners.power,
+        state.material.hover_fill,
     );
+}
+
+/// Updates only `row_idx`'s horizontal band in `state.pixels` by restoring from
+/// `state.content_pixels` (`with_pill = false`) or drawing the hover pill underneath
+/// `state.content_pixels` (`with_pill = true`). Zero DirectWrite or Gaussian blur work.
+fn composite_row_band(state: &mut MenuState, row_idx: usize, with_pill: bool) -> Option<(u32, u32)> {
+    let (y0, y1) = row_dirty_band(state, row_idx)?;
+    let w = state.width.max(1) as usize;
+    let start = (y0 as usize).saturating_mul(w);
+    let end = (y1 as usize).saturating_mul(w);
+    if end > state.pixels.len() || end > state.content_pixels.len() {
+        return None;
+    }
+    if !with_pill {
+        state.pixels[start..end].copy_from_slice(&state.content_pixels[start..end]);
+    } else {
+        let pill = hover_pill_bounds(state, row_idx);
+        let width = state.width.max(1);
+        let height = state.height.max(1);
+        let corner_radius =
+            hover_corner_radius(state.corners, state.spacing) * state.scale.max(1.0);
+        let corner_power = state.corners.power;
+        let hover_fill = state.material.hover_fill;
+        state.pixels[start..end].fill(0);
+        if let Some((left, top, right, bottom)) = pill {
+            fill_glass_pill(
+                &mut state.pixels,
+                width,
+                height,
+                left,
+                top,
+                right,
+                bottom,
+                corner_radius,
+                corner_power,
+                hover_fill,
+            );
+        }
+        for i in start..end {
+            let fg = state.content_pixels[i];
+            if fg != 0 {
+                state.pixels[i] = over_rounded(fg, state.pixels[i]);
+            }
+        }
+    }
+    Some((y0, y1))
 }
 
 /// Gives the input-only menu HWND a 1/255 premultiplied black layered surface so
@@ -981,30 +1296,19 @@ fn dib_info(width: i32, height: i32) -> BITMAPINFO {
     }
 }
 
-fn rasterize(state: &MenuState) -> Vec<u32> {
+/// Renders the static menu foreground layer (separators + icons + text + Clear text shadow)
+/// without the dynamic hover pill so pointer hover updates never rerun DirectWrite or blur.
+fn rasterize_static_content(state: &MenuState) -> Vec<u32> {
     let width = state.width.max(1);
     let height = state.height.max(1);
     let mut pixels = vec![0u32; (width * height) as usize];
-    if let Some(hot) = state.hot {
-        if let Some(top) = state.tops.get(hot).copied() {
-            let inset_x = (state.spacing.hover_inset_x * state.scale).round() as i32;
-            let inset_y = (state.spacing.hover_inset_y * state.scale).round() as i32;
-            let corner_radius =
-                hover_corner_radius(state.corners, state.spacing) * state.scale.max(1.0);
-            fill_glass_pill(
-                &mut pixels,
-                width,
-                height,
-                inset_x,
-                top + inset_y,
-                width - inset_x,
-                top + state.row_h - inset_y,
-                corner_radius,
-                state.corners.power,
-                state.material.hover_fill,
-            );
-        }
-    }
+    rasterize_content_onto(&mut pixels, state);
+    pixels
+}
+
+fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
+    let width = state.width.max(1);
+    let height = state.height.max(1);
     let sep = premultiply(state.material.separator);
     for (index, row) in state.rows.iter().enumerate() {
         if !row.separator {
@@ -1015,7 +1319,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
         };
         let y = top + state.sep_h / 2;
         fill_rect(
-            &mut pixels,
+            pixels,
             width,
             height,
             state.pad_x,
@@ -1039,7 +1343,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             let icon_y = top + (state.row_h - icon_sz) / 2;
             let opacity = if row.enabled { 1.0 } else { 0.55 };
             blit_icon_bilinear(
-                &mut pixels,
+                pixels,
                 width,
                 height,
                 bmp,
@@ -1083,7 +1387,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             state.material.text_disabled
         };
         if let Some(icon) = row.icon.as_ref() {
-            if !matches!(icon, MenuIcon::Bitmap(_)) {
+            if !matches!(icon, MenuIcon::Bitmap(_) | MenuIcon::Pending(_)) {
                 let icon_y = top + (state.row_h - icon_sz) / 2;
                 vector_icons.push((state.pad_x, icon_y, icon.clone(), color));
             }
@@ -1126,7 +1430,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             log::warn!("menu text failed: {err:#}");
         } else {
             crate::ui::text_shadow::composite_clear_text_layer_bgra(
-                &mut pixels,
+                pixels,
                 &text_layer,
                 width as usize,
                 height as usize,
@@ -1136,7 +1440,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
     } else {
         for (ix, iy, icon, color) in &vector_icons {
             draw_vector_menu_icon(
-                &mut pixels,
+                pixels,
                 width,
                 height,
                 *ix,
@@ -1148,7 +1452,7 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             );
         }
         if let Err(err) = text::paint_labels(
-            &mut pixels,
+            pixels,
             width,
             height,
             &labels,
@@ -1158,7 +1462,6 @@ fn rasterize(state: &MenuState) -> Vec<u32> {
             log::warn!("menu text failed: {err:#}");
         }
     }
-    pixels
 }
 
 fn fit_menu_label(label: &str, max_px: i32, fonts: &MenuFonts, scale: f32) -> String {
@@ -1349,7 +1652,7 @@ fn draw_vector_menu_icon(
                     let slash = sd_seg(p, [-0.34, -0.34], [0.34, 0.34]);
                     head.min(neck1).min(neck2).min(collar).min(needle).min(slash)
                 }
-                MenuIcon::Bitmap(_) => 10.0,
+                MenuIcon::Bitmap(_) | MenuIcon::Pending(_) => 10.0,
             };
             let d_px = d_norm * s - stroke;
             let cov = (0.5 - d_px).clamp(0.0, 1.0);
@@ -1390,6 +1693,17 @@ fn over(src: u32, dst: u32) -> u32 {
     let g = channel((src >> 8) & 0xff, (dst >> 8) & 0xff);
     let r = channel((src >> 16) & 0xff, (dst >> 16) & 0xff);
     let a = sa + ((dst >> 24) * inv / 255);
+    b | (g << 8) | (r << 16) | (a << 24)
+}
+
+#[inline]
+fn over_rounded(src: u32, dst: u32) -> u32 {
+    let sa = src >> 24;
+    let inv = 255 - sa;
+    let b = ((src & 0xff) + ((dst & 0xff) * inv + 127) / 255).min(255);
+    let g = (((src >> 8) & 0xff) + (((dst >> 8) & 0xff) * inv + 127) / 255).min(255);
+    let r = (((src >> 16) & 0xff) + (((dst >> 16) & 0xff) * inv + 127) / 255).min(255);
+    let a = (sa + ((dst >> 24) * inv + 127) / 255).min(255);
     b | (g << 8) | (r << 16) | (a << 24)
 }
 
@@ -1634,7 +1948,15 @@ unsafe extern "system" fn menu_wndproc(
         match msg {
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
-                refresh_hover_from_cursor(hwnd, state);
+                // Coalesce bursts of queued pointer moves so rapid sweeps only paint the latest row.
+                let mut queued = MSG::default();
+                let has_newer_move = unsafe {
+                    PeekMessageW(&mut queued, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE)
+                        .as_bool()
+                };
+                if !has_newer_move {
+                    refresh_hover_from_cursor(hwnd, state);
+                }
                 WndAction::None
             }
             WM_MOUSELEAVE => {
@@ -1850,5 +2172,145 @@ mod tests {
         for px in &pixels {
             assert!((px >> 24) <= center_a);
         }
+    }
+
+    #[test]
+    fn pending_and_bitmap_icons_produce_identical_menu_geometry() {
+        let fonts = crate::ui::typography::menu_fonts(crate::config::UiFontPreset::Auto, 400);
+        let spacing = crate::theme::menu_spacing();
+        let pending_rows = vec![
+            GlassRow::header("最近"),
+            GlassRow::item_with_icon(
+                0,
+                "Ubuntu.vmx",
+                true,
+                false,
+                Some(MenuIcon::Pending(JumpIconSpec::Path {
+                    path: r"E:\VMs\Ubuntu.vmx".to_string(),
+                    is_dir: Some(false),
+                })),
+            ),
+            GlassRow::separator(),
+            GlassRow::item_with_icon(1, "关闭窗口", true, false, Some(MenuIcon::Close)),
+        ];
+        let dummy_bmp = PreviewIcon {
+            width: 16,
+            height: 16,
+            bgra: std::sync::Arc::new(vec![255u8; 16 * 16 * 4]),
+        };
+        let resolved_rows = vec![
+            GlassRow::header("最近"),
+            GlassRow::item_with_icon(0, "Ubuntu.vmx", true, false, Some(MenuIcon::Bitmap(dummy_bmp))),
+            GlassRow::separator(),
+            GlassRow::item_with_icon(1, "关闭窗口", true, false, Some(MenuIcon::Close)),
+        ];
+        let m_pending = measure(&pending_rows, &fonts, 1.5, spacing).expect("measure pending");
+        let m_resolved = measure(&resolved_rows, &fonts, 1.5, spacing).expect("measure resolved");
+        assert_eq!(m_pending.width, m_resolved.width);
+        assert_eq!(m_pending.height, m_resolved.height);
+        assert_eq!(m_pending.icon_gutter, m_resolved.icon_gutter);
+        assert_eq!(m_pending.tops, m_resolved.tops);
+    }
+
+    #[test]
+    fn layered_hover_composite_matches_single_pass_within_1_lsb_and_leaves_no_residue() {
+        let fonts = crate::ui::typography::menu_fonts(crate::config::UiFontPreset::Auto, 400);
+        let spacing = crate::theme::menu_spacing();
+        let corners = crate::theme::menu_corners();
+        let material = crate::theme::menu_material(crate::theme::GlassThemeKind::Clear);
+        assert!(material.text_shadow, "LightClear must exercise Clear Gaussian text shadow");
+
+        let bmp = PreviewIcon {
+            width: 16,
+            height: 16,
+            bgra: std::sync::Arc::new(
+                (0..16 * 16)
+                    .flat_map(|i| [(i % 255) as u8, 180, 90, 220])
+                    .collect(),
+            ),
+        };
+        let rows = vec![
+            GlassRow::header("常用"),
+            GlassRow::item_with_icon(0, "下载 Downloads", true, false, Some(MenuIcon::Bitmap(bmp))),
+            GlassRow::item_with_icon(1, "文件资源管理器", true, false, Some(MenuIcon::Pin)),
+            GlassRow::separator(),
+            GlassRow::item_with_icon(2, "关闭窗口", true, false, Some(MenuIcon::Close)),
+        ];
+        let scale = 1.5f32;
+        let measured = measure(&rows, &fonts, scale, spacing).expect("measure menu");
+        let mut state = MenuState {
+            rows,
+            tops: measured.tops,
+            row_h: measured.row_h,
+            header_h: measured.header_h,
+            sep_h: measured.sep_h,
+            pad_x: measured.pad_x,
+            icon_sz: measured.icon_sz,
+            icon_gutter: measured.icon_gutter,
+            width: measured.width,
+            height: measured.height,
+            origin_x: 0,
+            origin_y: 0,
+            scale,
+            hot: Some(1),
+            rendered_hot: None,
+            last_cursor: (0, 0),
+            pointer_inside: true,
+            callback: None,
+            seen_active: true,
+            baseline_fg: 0,
+            token: 0,
+            generation: 0,
+            opened_at: Instant::now(),
+            armed: true,
+            dirty: true,
+            content_pixels: Vec::new(),
+            pixels: Vec::new(),
+            material,
+            fonts,
+            corners,
+            spacing,
+        };
+
+        // Reference: single-pass full rasterize (hover pill first, then icons + text + shadow).
+        let mut reference = vec![0u32; (state.width * state.height) as usize];
+        draw_hover_pill_for_row(&mut reference, &state, 1);
+        rasterize_content_onto(&mut reference, &state);
+
+        // Layered: static content layer + per-row hover pill composite.
+        init_layered_pixels(&mut state);
+        assert_eq!(state.pixels.len(), reference.len());
+
+        let mut max_channel_diff = 0i32;
+        for (&a, &b) in state.pixels.iter().zip(reference.iter()) {
+            for shift in [0, 8, 16, 24] {
+                let da = ((a >> shift) & 0xff) as i32;
+                let db = ((b >> shift) & 0xff) as i32;
+                max_channel_diff = max_channel_diff.max((da - db).abs());
+            }
+        }
+        assert!(
+            max_channel_diff <= 1,
+            "layered hover composite diverged from single-pass by {max_channel_diff} LSB (expected <= 1)"
+        );
+
+        // Sweep hover Row 1 -> Row 2 -> None and verify zero residual pixels anywhere.
+        let _ = composite_row_band(&mut state, 1, false);
+        let _ = composite_row_band(&mut state, 2, true);
+        let mut ref_row2 = vec![0u32; (state.width * state.height) as usize];
+        draw_hover_pill_for_row(&mut ref_row2, &state, 2);
+        rasterize_content_onto(&mut ref_row2, &state);
+        for (&a, &b) in state.pixels.iter().zip(ref_row2.iter()) {
+            for shift in [0, 8, 16, 24] {
+                let diff = (((a >> shift) & 0xff) as i32 - ((b >> shift) & 0xff) as i32).abs();
+                assert!(diff <= 1, "row 1 -> row 2 transition left diff={diff} > 1");
+            }
+        }
+
+        let _ = composite_row_band(&mut state, 2, false);
+        assert_eq!(
+            state.pixels, state.content_pixels,
+            "unhovering must restore exact static content_pixels with zero residue"
+        );
     }
 }

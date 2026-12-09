@@ -7,4 +7,7 @@ mod dest_list;
 pub mod hash;
 mod reader;
 
-pub use reader::{JumpLaunchTarget, launch_jump_target, load_jump_list, warm_aumid_index_async};
+pub use reader::{
+    JumpIconSpec, JumpLaunchTarget, launch_jump_target, load_jump_list_deferred,
+    resolve_jump_icon, warm_aumid_index_async,
+};
