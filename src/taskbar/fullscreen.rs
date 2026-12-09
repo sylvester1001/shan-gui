@@ -9,6 +9,8 @@
 //! pop-in. Only `Alt+Tab` over a still-fullscreen background window stays cloaked
 //! (`PendingUncloak`) until `glass` renders + `DwmFlush`-latches a live frame.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -282,9 +284,52 @@ pub fn spawn_fullscreen_watcher() {
     }
 }
 
+/// Tracks windows currently between `EVENT_SYSTEM_MINIMIZESTART` and `EVENT_SYSTEM_MINIMIZEEND`
+/// so minimize/restore animations do not trigger redundant synchronous fullscreen checks on every
+/// `EVENT_OBJECT_LOCATIONCHANGE` tick. A unified check runs on `EVENT_SYSTEM_MINIMIZEEND`.
+#[derive(Default)]
+struct MinimizeWatchFilter {
+    minimizing: HashSet<isize>,
+}
+
+impl MinimizeWatchFilter {
+    fn on_minimize_start(&mut self, hwnd_raw: isize, fullscreen_hidden: bool, prune: impl Fn(isize) -> bool) -> bool {
+        if self.minimizing.len() >= 16 {
+            self.minimizing.retain(|&h| prune(h));
+        }
+        self.minimizing.insert(hwnd_raw);
+        // Only sync immediately on minimize-start when the bar is currently hidden for fullscreen
+        // (so minimizing a fullscreen app reveals the taskbar with zero delay). When the bar is
+        // already visible, minimizing a window cannot enter fullscreen, and the newly focused
+        // window will trigger `EVENT_SYSTEM_FOREGROUND`.
+        fullscreen_hidden
+    }
+
+    fn on_minimize_end(&mut self, hwnd_raw: isize) -> bool {
+        self.minimizing.remove(&hwnd_raw);
+        true
+    }
+
+    fn should_check_location_change(
+        &self,
+        hwnd_raw: isize,
+        is_iconic: bool,
+        fullscreen_hidden: bool,
+    ) -> bool {
+        if self.minimizing.contains(&hwnd_raw) {
+            return false;
+        }
+        if is_iconic && !fullscreen_hidden {
+            return false;
+        }
+        true
+    }
+}
+
 #[cfg(target_os = "windows")]
 thread_local! {
     static HOOK_DETECTOR: FullscreenDetector = FullscreenDetector::new();
+    static MINIMIZE_FILTER: RefCell<MinimizeWatchFilter> = RefCell::new(MinimizeWatchFilter::default());
 }
 
 /// Returns `true` when the active input desktop is the user's accessible desktop (`Default`)
@@ -338,11 +383,42 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    if event == EVENT_OBJECT_LOCATIONCHANGE {
-        let fg = unsafe { GetForegroundWindow() };
-        if hwnd != fg {
-            return;
+    let hwnd_raw = hwnd.0 as isize;
+    let fs_hidden = is_fullscreen_hidden();
+    match event {
+        EVENT_SYSTEM_MINIMIZESTART => {
+            let should_sync = MINIMIZE_FILTER.with(|filter| {
+                filter.borrow_mut().on_minimize_start(hwnd_raw, fs_hidden, |h| unsafe {
+                    IsWindow(Some(HWND(h as *mut core::ffi::c_void))).as_bool()
+                })
+            });
+            if !should_sync {
+                return;
+            }
         }
+        EVENT_SYSTEM_MINIMIZEEND => {
+            let should_sync =
+                MINIMIZE_FILTER.with(|filter| filter.borrow_mut().on_minimize_end(hwnd_raw));
+            if !should_sync {
+                return;
+            }
+        }
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            let fg = unsafe { GetForegroundWindow() };
+            if hwnd != fg {
+                return;
+            }
+            let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+            let should_sync = MINIMIZE_FILTER.with(|filter| {
+                filter
+                    .borrow()
+                    .should_check_location_change(hwnd_raw, iconic, fs_hidden)
+            });
+            if !should_sync {
+                return;
+            }
+        }
+        _ => {}
     }
 
     HOOK_DETECTOR.with(|detector| {
@@ -767,5 +843,29 @@ mod tests {
         let t3 = st.apply_eval(FullscreenEval::DesktopVisible, |_| true);
         assert_eq!(t3, Some(true));
         assert_eq!(st.phase(), YieldPhase::PendingUncloak);
+    }
+
+    #[test]
+    fn minimize_watch_filter_pauses_location_checks_until_minimize_end() {
+        let mut filter = MinimizeWatchFilter::default();
+        let hwnd = 0x23919ca;
+
+        // Normal window minimize while taskbar is visible: skip redundant MIN_START check,
+        // suppress intervening LOCATIONCHANGE ticks, and run a unified check on MIN_END.
+        assert!(!filter.on_minimize_start(hwnd, false, |_| true));
+        assert!(!filter.should_check_location_change(hwnd, false, false));
+        assert!(!filter.should_check_location_change(hwnd, true, false));
+        // Unrelated non-iconic foreground window is unaffected.
+        assert!(filter.should_check_location_change(0x9999, false, false));
+        // Minimize-start LOCATIONCHANGE firing after the window is already iconic is skipped too.
+        assert!(!filter.should_check_location_change(0x9999, true, false));
+        // MIN_END removes the hwnd and triggers the single post-animation check.
+        assert!(filter.on_minimize_end(hwnd));
+        assert!(filter.should_check_location_change(hwnd, false, false));
+
+        // Fullscreen window minimize while taskbar is hidden: MIN_START must sync immediately
+        // so the taskbar reappears without waiting for restore.
+        assert!(filter.on_minimize_start(hwnd, true, |_| true));
+        assert!(filter.on_minimize_end(hwnd));
     }
 }
