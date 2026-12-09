@@ -876,7 +876,28 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             half_frame_ms,
             one_frame_ms,
         );
-        let cap = capture.update(cap_timeout);
+        // In `BarVsync` with an active WGC frame, no visible menu plate, and no post-fullscreen
+        // settle active, `should_render` is already guaranteed `true` by `fx_active && has_frame`.
+        // Skip the pre-wait `capture.update(0)` poll so WGC is drained exactly once per frame
+        // inside `capture.refresh_latest()` right after `wait_for_frame` (freshest backdrop and
+        // zero duplicate `Direct3D11CaptureFrame::Close()` sync stalls).
+        let defer_wgc_capture = should_defer_pre_wait_capture(
+            pre_cap_clock,
+            capture.is_wgc(),
+            capture.has_frame(),
+            menu_plate.visible(),
+            yield_ctrl.resume_settle.is_active(fx_tick_now),
+        );
+        let cap = if defer_wgc_capture {
+            capture::CaptureUpdate {
+                has_frame: true,
+                bar_updated: false,
+                plate_updated: false,
+                available: true,
+            }
+        } else {
+            capture.update(cap_timeout)
+        };
 
         // If the desktop entered fullscreen during `AcquireNextFrame`, drop this frame
         // immediately without rendering. During active popup motion or tab click FX, skip the
@@ -1088,6 +1109,19 @@ fn select_capture_wait_ms(
     }
 }
 
+/// Returns `true` when `capture.update(0)` before `wait_for_frame` is redundant because
+/// `BarVsync` already guarantees a bar render and `capture.refresh_latest()` will perform
+/// the single per-frame WGC drain right after `wait_for_frame`.
+fn should_defer_pre_wait_capture(
+    clock: FrameClock,
+    is_wgc: bool,
+    has_frame: bool,
+    plate_visible: bool,
+    resume_settle_active: bool,
+) -> bool {
+    clock == FrameClock::BarVsync && is_wgc && has_frame && !plate_visible && !resume_settle_active
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,6 +1147,62 @@ mod tests {
         // Only genuinely idle states block-wait on `[wgc_frame_event, menu_event, QS_ALLINPUT]`.
         assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, false, true, 8, 16), 8);
         assert_eq!(select_capture_wait_ms(FrameClock::EventDriven, false, false, 8, 16), 16);
+    }
+
+    #[test]
+    fn bar_vsync_defers_pre_wait_wgc_poll_only_when_safe() {
+        // Standalone WGC click FX with a ready backdrop defers to the single post-wait refresh.
+        assert!(should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            true,
+            false,
+            false
+        ));
+        // Any non-BarVsync clock, DDA backend, missing initial frame, visible plate, or active
+        // post-fullscreen settle must still run `capture.update()` before `wait_for_frame`.
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::EventDriven,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::PlateVsync,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_defer_pre_wait_capture(
+            FrameClock::BarVsync,
+            true,
+            true,
+            false,
+            true
+        ));
     }
 
     #[test]
