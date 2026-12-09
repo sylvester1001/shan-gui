@@ -384,6 +384,12 @@ unsafe extern "system" fn win_event_proc(
     }
 
     let hwnd_raw = hwnd.0 as isize;
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+    ) {
+        crate::taskbar::tasks::notify_window_state_event();
+    }
     let fs_hidden = is_fullscreen_hidden();
     match event {
         EVENT_SYSTEM_MINIMIZESTART => {
