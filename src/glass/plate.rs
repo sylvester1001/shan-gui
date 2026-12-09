@@ -16,7 +16,8 @@ use windows::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
-                D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
+                D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
+                D3D11_BUFFER_DESC,
                 D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
                 D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
                 D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
@@ -1433,9 +1434,11 @@ impl GlassPlate {
         if snap.overlay_revision != self.logic.seen_overlay_rev
             || (self.logic.phase.request().is_some() && self.overlay_tex.is_none())
         {
-            if let Some(bmp) = bridge::overlay() {
-                self.logic.seen_overlay_rev = bmp.revision;
-                if let Err(err) = self.upload_overlay(renderer, &bmp) {
+            if let Some(upload) =
+                bridge::take_overlay_upload(self.overlay_tex.is_none(), self.overlay_size)
+            {
+                self.logic.seen_overlay_rev = upload.revision();
+                if let Err(err) = self.upload_overlay(renderer, &upload) {
                     diag::trace("plate", || format!("overlay upload failed: {err:#}"));
                     log::warn!("menu overlay upload failed: {err:#}");
                 } else {
@@ -1722,18 +1725,22 @@ impl GlassPlate {
     fn upload_overlay(
         &mut self,
         renderer: &D3DGlassRenderer,
-        bmp: &bridge::OverlayBitmap,
+        upload: &bridge::OverlayUpload,
     ) -> Result<()> {
-        if bmp.width == 0 || bmp.height == 0 {
+        let (width, height) = match upload {
+            bridge::OverlayUpload::Full { width, height, .. }
+            | bridge::OverlayUpload::Bands { width, height, .. } => (*width, *height),
+        };
+        if width == 0 || height == 0 {
             return Ok(());
         }
         if self.overlay_pipeline.is_none() {
             self.overlay_pipeline = Some(OverlayPipeline::new(&renderer.device)?);
         }
-        if self.overlay_size != (bmp.width, bmp.height) || self.overlay_tex.is_none() {
+        if self.overlay_size != (width, height) || self.overlay_tex.is_none() {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: bmp.width,
-                Height: bmp.height,
+                Width: width,
+                Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1773,20 +1780,56 @@ impl GlassPlate {
             }
             self.overlay_tex = Some(tex);
             self.overlay_srv = srv;
-            self.overlay_size = (bmp.width, bmp.height);
+            self.overlay_size = (width, height);
         }
-        if let Some(tex) = self.overlay_tex.as_ref() {
-            let expected = (bmp.width as usize).saturating_mul(bmp.height as usize);
-            if bmp.pixels.len() >= expected {
-                unsafe {
-                    renderer.context.UpdateSubresource(
-                        tex,
-                        0,
-                        None,
-                        bmp.pixels.as_ptr().cast(),
-                        bmp.width * 4,
-                        0,
-                    );
+        let Some(tex) = self.overlay_tex.as_ref() else {
+            return Ok(());
+        };
+        match upload {
+            bridge::OverlayUpload::Full { pixels, .. } => {
+                let expected = (width as usize).saturating_mul(height as usize);
+                if pixels.len() >= expected {
+                    unsafe {
+                        renderer.context.UpdateSubresource(
+                            tex,
+                            0,
+                            None,
+                            pixels.as_ptr().cast(),
+                            width * 4,
+                            0,
+                        );
+                    }
+                }
+            }
+            bridge::OverlayUpload::Bands { bands, .. } => {
+                for band in bands {
+                    let y0 = band.y0.min(height);
+                    let y1 = band.y1.min(height);
+                    if y0 >= y1 {
+                        continue;
+                    }
+                    let expected = (width as usize).saturating_mul((y1 - y0) as usize);
+                    if band.pixels.len() < expected {
+                        continue;
+                    }
+                    let region = D3D11_BOX {
+                        left: 0,
+                        top: y0,
+                        front: 0,
+                        right: width,
+                        bottom: y1,
+                        back: 1,
+                    };
+                    unsafe {
+                        renderer.context.UpdateSubresource(
+                            tex,
+                            0,
+                            Some(&region),
+                            band.pixels.as_ptr().cast(),
+                            width * 4,
+                            0,
+                        );
+                    }
                 }
             }
         }
