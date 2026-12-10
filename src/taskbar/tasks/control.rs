@@ -243,7 +243,7 @@ fn spawn_uipi_fallback(hwnd_raw: isize, action: WindowAction, epoch: u64) {
                 }
                 FallbackRoute::Uac => {
                     log::debug!("[uipi-fallback] delegating to native taskbar: {target:?}");
-                    crate::taskbar::tray_probe::invoke_native_taskbar_window(target);
+                    crate::taskbar::shell::tray_probe::invoke_native_taskbar_window(target);
                 }
                 FallbackRoute::None => {
                     log::debug!("[uipi-fallback] giving up hwnd={hwnd_raw:#x} action={action:?}");

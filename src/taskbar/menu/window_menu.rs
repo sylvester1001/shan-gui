@@ -2,14 +2,11 @@
 //! and a single unified footer (`<App Name>`, `Pin/Unpin`, `Close / CloseAll` always last).
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
     Foundation::HWND,
-    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
     UI::{
         Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY},
         WindowsAndMessaging::{IsIconic, IsWindow, IsZoomed},
@@ -18,15 +15,15 @@ use windows::Win32::{
 use windows::core::PCWSTR;
 
 use super::bar_menu::mark_bar_config_dirty;
-use super::glass_menu::{self, GlassRow, MenuIcon};
-use super::place::MenuAnchor;
+use super::host;
+use super::model::{GlassRow, MenuIcon};
+use crate::taskbar::popup::{IconBitmap, MenuAnchor};
 use crate::config::{BarConfig, PinnedAppConfig};
 use crate::taskbar::jumplist::{self, JumpLaunchTarget};
 use crate::taskbar::pins::{
     TrackMenuAction, apply_pin, apply_unpin, can_launch, preview_window_menu_actions,
     track_menu_actions,
 };
-use crate::taskbar::preview::PreviewIcon;
 use crate::taskbar::tasks::{
     WindowAction, clear_last_external_fg, perform_action, set_last_external_fg,
 };
@@ -48,7 +45,7 @@ pub struct AppContextMenu {
     pub launch: Option<PinnedAppConfig>,
     pub windows: Vec<(isize, String, bool)>,
     pub app_name: String,
-    pub app_icon: Option<PreviewIcon>,
+    pub app_icon: Option<IconBitmap>,
     pub aumid: Option<String>,
     pub exe_path: Option<String>,
     pub kind: ContextMenuKind,
@@ -64,7 +61,7 @@ enum MenuCommand {
 /// Jump List loading and localized Shell display names run lazily on `glass-menu-host`
 /// so the GPUI UI thread never blocks on COM/filesystem reads.
 pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
-    glass_menu::open_glass_menu_lazy(anchor, look, move || build_app_menu(request))
+    host::open_glass_menu_lazy(anchor, look, move || build_app_menu(request))
 }
 
 fn build_app_menu(request: AppContextMenu) -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) {
@@ -168,7 +165,7 @@ fn append_track_actions(
     plan: &[TrackMenuAction],
     windows: &[(isize, String, bool)],
     app_name: &str,
-    app_icon: Option<&PreviewIcon>,
+    app_icon: Option<&IconBitmap>,
 ) {
     for &action in plan {
         if action == TrackMenuAction::Separator {
@@ -186,7 +183,7 @@ fn planned_row(
     action: TrackMenuAction,
     windows: &[(isize, String, bool)],
     app_name: &str,
-    app_icon: Option<&PreviewIcon>,
+    app_icon: Option<&IconBitmap>,
 ) -> GlassRow {
     match action {
         TrackMenuAction::RestoreOrMaximize => {
@@ -317,27 +314,14 @@ fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
         }
     }
     let parsing_name = format!("shell:AppsFolder\\{key}");
-    let wide: Vec<u16> = OsStr::new(&parsing_name)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let wide = crate::win32::wstr::encode_wide(&parsing_name);
     let resolved = unsafe {
-        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let result = SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(
-            PCWSTR(wide.as_ptr()),
-            None,
-        )
-        .ok()
-        .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
-        .and_then(|pw| {
-            let text = pw.to_string().ok();
-            CoTaskMemFree(Some(pw.0 as *const _));
-            text.filter(|s| !s.trim().is_empty())
-        });
-        if com_init {
-            CoUninitialize();
-        }
-        result
+        let _com = crate::win32::com::ComGuard::sta();
+        SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+            .ok()
+            .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
+            .map(crate::win32::wstr::take_pwstr)
+            .filter(|s| !s.trim().is_empty())
     };
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= MAX_SHELL_DISPLAY_NAME_CACHE_ENTRIES {

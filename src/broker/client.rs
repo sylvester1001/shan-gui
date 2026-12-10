@@ -1,7 +1,7 @@
 //! UI-side pipe client. Calls here block; the taskbar must invoke them off the UI thread.
 
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -131,27 +131,10 @@ fn map_open_error(err: io::Error) -> BrokerError {
 }
 
 fn read_line(file: &mut std::fs::File) -> Result<String, BrokerError> {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if buf.len() >= protocol::MAX_LINE {
-            return Err(BrokerError::Rejected(ErrCode::BadRequest));
-        }
-        match file.read(&mut byte) {
-            Ok(0) => return Err(BrokerError::Rejected(ErrCode::BadRequest)),
-            Ok(_) => {
-                buf.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-            }
-            Err(err) => return Err(BrokerError::Io(err)),
-        }
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-    }
-    String::from_utf8(buf).map_err(|_| BrokerError::Rejected(ErrCode::BadRequest))
+    protocol::read_line(file, false).map_err(|err| match err {
+        protocol::ReadLineError::BadRequest => BrokerError::Rejected(ErrCode::BadRequest),
+        protocol::ReadLineError::Io(io_err) => BrokerError::Io(io_err),
+    })
 }
 
 /// Fire-and-forget controller for a later swap with [`crate::taskbar::tasks::DirectController`].

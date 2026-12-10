@@ -2,10 +2,6 @@ use anyhow::{Context, Result};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-        },
         System::{
             LibraryLoader::GetModuleHandleW,
             RemoteDesktop::{
@@ -107,31 +103,11 @@ pub fn create_glass_window(rect: PhysRect, ui_hwnd: HWND) -> Result<HWND> {
         )
         .context("CreateWindowExW for glass window failed")?;
 
-        let policy = DWMNCRP_DISABLED;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            &policy as *const _ as *const _,
-            std::mem::size_of_val(&policy) as u32,
-        );
-        let border_none = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_none as *const _ as *const _,
-            std::mem::size_of_val(&border_none) as u32,
-        );
-        let no_round = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &no_round as *const _ as *const _,
-            std::mem::size_of_val(&no_round) as u32,
-        );
+        crate::win32::dwm::disable_dwm_frame(hwnd);
 
         // Capture exclusion is applied by the active backend. WGC leaves this at
         // WDA_NONE; Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before it acquires.
-        crate::win32::register_bar_hwnd(hwnd.0 as isize);
+        crate::bar_windows::register_bar_hwnd(hwnd.0 as isize);
 
         // Place glass_hwnd immediately below ui_hwnd in Z-order
         let _ = SetWindowPos(

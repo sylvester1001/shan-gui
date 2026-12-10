@@ -130,7 +130,7 @@ pub(super) fn open_or_focus(cx: &mut App) {
 fn apply_titlebar_dark_mode(window: &Window, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 
-    let Some(hwnd) = crate::win32::hwnd_from_gpui_window(window) else {
+    let Some(hwnd) = crate::win32::window::hwnd_from_gpui_window(window) else {
         return;
     };
     let val: i32 = i32::from(dark);
@@ -153,7 +153,7 @@ fn bring_window_to_front(window: &Window) {
         ASFW_ANY, AllowSetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
 
-    let Some(hwnd) = crate::win32::hwnd_from_gpui_window(window) else {
+    let Some(hwnd) = crate::win32::window::hwnd_from_gpui_window(window) else {
         return;
     };
     unsafe {

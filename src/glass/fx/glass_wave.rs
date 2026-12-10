@@ -21,7 +21,7 @@ use windows::Win32::Graphics::{
 };
 
 use super::{FxRenderCtx, FxTriggerPhys, TabClickEffect};
-use crate::glass::params::FileMtimeWatcher;
+use crate::fs_watch::FileMtimeWatcher;
 use crate::glass::shaders;
 
 const FALLBACK_HLSL: &str = include_str!("../../../shaders/fx_glass_wave.hlsl");

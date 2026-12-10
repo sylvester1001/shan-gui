@@ -9,11 +9,12 @@
 //! - `frost`  -> airy light frost glass + dark charcoal ink (tailored for bright/light desktops)
 
 use crate::config::{ThemeMode, UiFontPreset};
-use crate::ui::palette::{
-    TEXT_PRIMARY_DARK_INK, TEXT_PRIMARY_LIGHT_INK, TEXT_SECONDARY_DARK_INK,
-    TEXT_SECONDARY_LIGHT_INK,
-};
-use crate::ui::typography::{MenuFonts, menu_fonts};
+use crate::fonts::{MenuFonts, menu_fonts};
+
+pub const TEXT_PRIMARY_LIGHT_INK: u32 = 0xf8fafcff;
+pub const TEXT_SECONDARY_LIGHT_INK: u32 = 0xffffffc4;
+pub const TEXT_PRIMARY_DARK_INK: u32 = 0x14161aff;
+pub const TEXT_SECONDARY_DARK_INK: u32 = 0x1e2430b8;
 
 /// Concrete resolved appearance for glass surfaces (bar, menus, click FX).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-use crate::glass::params::FileMtimeWatcher;
+use crate::fs_watch::FileMtimeWatcher;
 use crate::glass::shaders;
 use anyhow::{Context, Result};
 use windows::Win32::Graphics::{

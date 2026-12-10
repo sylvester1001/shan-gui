@@ -2,8 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::glass_menu::{self, GlassRow};
-use super::place::MenuAnchor;
+use super::host;
+use super::model::GlassRow;
+use crate::taskbar::popup::MenuAnchor;
 use crate::theme::MenuLook;
 
 static BAR_CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -64,7 +65,7 @@ fn dispatch_bar_menu_command(cmd: usize) {
 /// Shows the Liquid Glass context menu when right-clicking an empty area of the bar.
 pub fn request_bar_settings_menu(takeover_active: bool, anchor: MenuAnchor, look: MenuLook) {
     let rows = bar_menu_rows(takeover_active);
-    glass_menu::open_glass_menu(rows, anchor, look, dispatch_bar_menu_command);
+    host::open_glass_menu(rows, anchor, look, dispatch_bar_menu_command);
 }
 
 #[cfg(test)]

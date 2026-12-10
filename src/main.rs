@@ -1,8 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod bar_windows;
 mod broker;
 mod config;
+mod diag;
+#[cfg(windows)]
+mod dwrite;
+mod fonts;
+mod fs_watch;
 mod glass;
 mod layout;
 mod taskbar;
@@ -18,7 +24,7 @@ use gpui::{
 use crate::{
     config::BarConfig,
     layout::{BarLayout, resolve_geometry},
-    taskbar::shell_bar::{ShellTakeoverGuard, restore_native_taskbar},
+    taskbar::shell::shell_bar::{ShellTakeoverGuard, restore_native_taskbar},
     ui::IslandUiView,
 };
 

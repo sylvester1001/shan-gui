@@ -158,6 +158,39 @@ fn parse_hwnd(token: &str) -> Result<isize, ErrCode> {
     Ok(value as isize)
 }
 
+pub enum ReadLineError {
+    BadRequest,
+    Io(std::io::Error),
+}
+
+/// Reads a single newline-delimited UTF-8 frame up to [`MAX_LINE`] bytes.
+pub fn read_line<R: std::io::Read>(reader: &mut R, strip_cr: bool) -> Result<String, ReadLineError> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if buf.len() >= MAX_LINE {
+            return Err(ReadLineError::BadRequest);
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => return Err(ReadLineError::BadRequest),
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(err) => return Err(ReadLineError::Io(err)),
+        }
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if strip_cr && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf).map_err(|_| ReadLineError::BadRequest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

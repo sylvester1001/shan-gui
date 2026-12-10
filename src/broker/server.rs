@@ -10,7 +10,7 @@
 //! This process also cannot drive SYSTEM windows such as `consent.exe`; the UI
 //! keeps the existing UIA path for UAC and must not send those here.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,7 +40,7 @@ use windows::{
 
 use super::identity::is_trusted_peer;
 use super::pipe_security::PipeSecurity;
-use super::protocol::{self, ErrCode, MAX_LINE};
+use super::protocol::{self, ErrCode, ReadLineError};
 use crate::taskbar::tasks::{
     DirectController, WindowAction, WindowController, is_valid_task_window,
 };
@@ -306,30 +306,9 @@ fn handle_connection(
 }
 
 fn read_line(file: &mut std::fs::File) -> Result<String, ErrCode> {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if buf.len() >= MAX_LINE {
-            return Err(ErrCode::BadRequest);
-        }
-        match file.read(&mut byte) {
-            Ok(0) => return Err(ErrCode::BadRequest),
-            Ok(_) => {
-                buf.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-            }
-            Err(_) => return Err(ErrCode::BadRequest),
-        }
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    String::from_utf8(buf).map_err(|_| ErrCode::BadRequest)
+    protocol::read_line(file, true).map_err(|err| match err {
+        ReadLineError::BadRequest | ReadLineError::Io(_) => ErrCode::BadRequest,
+    })
 }
 
 fn write_response(file: &mut std::fs::File, response: &str) -> io::Result<()> {

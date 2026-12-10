@@ -450,23 +450,17 @@ fn taskbar_pin_dir() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn resolve_shortcut(path: &Path) -> Option<ShortcutRecord> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
     use windows::{
         Win32::{
             Storage::EnhancedStorage::PKEY_AppUserModel_ID,
-            System::Com::{
-                CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
-                StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
-            },
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
             UI::Shell::PropertiesSystem::IPropertyStore,
             UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink},
         },
         core::{Interface, PCWSTR},
     };
 
-    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let wide = crate::win32::wstr::encode_wide_os(path.as_os_str());
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
@@ -476,27 +470,20 @@ fn resolve_shortcut(path: &Path) -> Option<ShortcutRecord> {
         let exe_path = link
             .GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
             .ok()
-            .map(|_| utf16_buf_to_string(&path_buf))
+            .map(|_| crate::win32::wstr::utf16_z_to_string(&path_buf).trim().to_string())
             .filter(|text| !text.is_empty());
 
         let mut args_buf = vec![0u16; 1024];
         let args = link
             .GetArguments(&mut args_buf)
             .ok()
-            .map(|_| utf16_buf_to_string(&args_buf))
+            .map(|_| crate::win32::wstr::utf16_z_to_string(&args_buf).trim().to_string())
             .filter(|text| !text.is_empty());
 
-        let aumid = link.cast::<IPropertyStore>().ok().and_then(|store| {
-            prop_store_string(&store, &PKEY_AppUserModel_ID, |pv| {
-                let text = PropVariantToStringAlloc(pv).ok().map(|pw| {
-                    let value = pw.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(pw.0 as *const _));
-                    value
-                });
-                let _ = PropVariantClear(pv);
-                text
-            })
-        });
+        let aumid = link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|store| crate::win32::com::read_prop_string(&store, &PKEY_AppUserModel_ID));
 
         if exe_path.is_none() && aumid.is_none() {
             return None;
@@ -511,37 +498,8 @@ fn resolve_shortcut(path: &Path) -> Option<ShortcutRecord> {
 }
 
 #[cfg(target_os = "windows")]
-fn prop_store_string<F>(
-    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
-    key: &windows::Win32::Foundation::PROPERTYKEY,
-    finish: F,
-) -> Option<String>
-where
-    F: FnOnce(&mut windows::Win32::System::Com::StructuredStorage::PROPVARIANT) -> Option<String>,
-{
-    let mut pv = unsafe { store.GetValue(key) }.ok()?;
-    finish(&mut pv).filter(|text| !text.is_empty())
-}
-
-#[cfg(target_os = "windows")]
-fn utf16_buf_to_string(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end]).trim().to_string()
-}
-
-#[cfg(target_os = "windows")]
 fn com_guard() -> impl Drop {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-    struct Guard(bool);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    Guard(hr.is_ok())
+    crate::win32::com::ComGuard::sta()
 }
 
 #[cfg(test)]

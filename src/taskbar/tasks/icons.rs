@@ -1,8 +1,6 @@
 //! Application icon extraction (HICON / AUMID / file icons) and caching.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,21 +10,17 @@ use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, SIZE, WPARAM},
-        Graphics::Gdi::{
-            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
-            DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
-        },
+        Graphics::Gdi::{DeleteObject, HBITMAP},
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IBindCtx},
+        System::Com::IBindCtx,
         UI::{
             Shell::{
                 ExtractIconExW, IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW,
                 SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
             },
             WindowsAndMessaging::{
-                DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON,
-                ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-                WM_GETICON,
+                DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG,
+                ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
             },
         },
     },
@@ -34,6 +28,11 @@ use windows::{
 };
 
 use super::identity::{WindowIdentity, query_window_identity};
+use crate::win32::{
+    com::ComGuard,
+    icon::{hbitmap_to_bgra, hicon_to_bgra},
+    wstr::encode_wide,
+};
 
 const HICON_REPROBE_DELAY: Duration = Duration::from_millis(1_500);
 const WM_GETICON_TIMEOUT_MS: u32 = 8;
@@ -223,22 +222,10 @@ pub fn extract_aumid_icon(aumid: &str) -> Option<Arc<RenderImage>> {
         return None;
     }
     let parsing_name = format!("shell:AppsFolder\\{aumid}");
-    let wide: Vec<u16> = OsStr::new(&parsing_name)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let wide = encode_wide(&parsing_name);
 
     unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        struct ComUninit(bool);
-        impl Drop for ComUninit {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-        let _com = ComUninit(hr.is_ok());
+        let _com = ComGuard::sta();
 
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName::<
             _,
@@ -274,10 +261,7 @@ fn extract_icon_resource(spec: &str) -> Option<Arc<RenderImage>> {
         return None;
     }
 
-    let wide: Vec<u16> = OsStr::new(clean_path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let wide = encode_wide(clean_path);
     let mut large_icon = HICON::default();
     let count =
         unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), index, Some(&mut large_icon), None, 1) };
@@ -292,7 +276,7 @@ fn extract_icon_resource(spec: &str) -> Option<Arc<RenderImage>> {
 }
 
 pub fn extract_file_icon(path: &str) -> Option<Arc<RenderImage>> {
-    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let wide = encode_wide(path);
     let mut sfi = SHFILEINFOW::default();
     let ok = unsafe {
         SHGetFileInfoW(
@@ -351,34 +335,6 @@ fn bgra_to_render_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage
     ))))
 }
 
-pub(crate) fn hbitmap_to_bgra(hbm_color: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
-    if hbm_color.is_invalid() {
-        return None;
-    }
-    unsafe { extract_bitmap_bgra(hbm_color, None) }
-}
-
-pub(crate) fn hicon_to_bgra(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
-    if hicon.is_invalid() {
-        return None;
-    }
-    unsafe {
-        let mut info = ICONINFO::default();
-        if GetIconInfo(hicon, &mut info).is_err() {
-            return None;
-        }
-        let mask = (!info.hbmMask.is_invalid()).then_some(info.hbmMask);
-        let result = extract_bitmap_bgra(info.hbmColor, mask);
-        if !info.hbmColor.is_invalid() {
-            let _ = DeleteObject(info.hbmColor.into());
-        }
-        if !info.hbmMask.is_invalid() {
-            let _ = DeleteObject(info.hbmMask.into());
-        }
-        result
-    }
-}
-
 fn hbitmap_to_render_image(hbm_color: HBITMAP) -> Option<Arc<RenderImage>> {
     let (w, h, bgra) = hbitmap_to_bgra(hbm_color)?;
     bgra_to_render_image(w, h, bgra)
@@ -387,94 +343,6 @@ fn hbitmap_to_render_image(hbm_color: HBITMAP) -> Option<Arc<RenderImage>> {
 fn hicon_to_render_image(hicon: HICON) -> Option<Arc<RenderImage>> {
     let (w, h, bgra) = hicon_to_bgra(hicon)?;
     bgra_to_render_image(w, h, bgra)
-}
-
-unsafe fn extract_bitmap_bgra(
-    hbm_color: HBITMAP,
-    hbm_mask: Option<HBITMAP>,
-) -> Option<(u32, u32, Vec<u8>)> {
-    if hbm_color.is_invalid() {
-        return None;
-    }
-
-    let mut bmp = BITMAP::default();
-    let got = unsafe {
-        GetObjectW(
-            hbm_color.into(),
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bmp as *mut _ as *mut _),
-        )
-    };
-    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
-        return None;
-    }
-
-    let w = bmp.bmWidth as u32;
-    let h = bmp.bmHeight as u32;
-
-    let screen_dc = unsafe { GetDC(None) };
-    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
-
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: -(h as i32), // top-down scanlines
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-
-    let mut bgra = vec![0u8; (w * h * 4) as usize];
-    let lines = unsafe {
-        GetDIBits(
-            mem_dc,
-            hbm_color,
-            0,
-            h,
-            Some(bgra.as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        )
-    };
-
-    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
-    if !has_alpha {
-        if let Some(mask) = hbm_mask {
-            let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
-            let mask_lines = unsafe {
-                GetDIBits(
-                    mem_dc,
-                    mask,
-                    0,
-                    h,
-                    Some(mask_bgra.as_mut_ptr() as *mut _),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            };
-            if mask_lines > 0 {
-                for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
-                    px[3] = if mpx[0] == 0 { 255 } else { 0 };
-                }
-            }
-        } else if bgra
-            .chunks_exact(4)
-            .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
-        {
-            for px in bgra.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
-        }
-    }
-
-    unsafe {
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-    }
-
-    if lines > 0 { Some((w, h, bgra)) } else { None }
 }
 
 #[cfg(test)]

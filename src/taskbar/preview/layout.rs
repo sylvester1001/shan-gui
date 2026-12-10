@@ -13,7 +13,7 @@
 //!   2. `PreviewMode::CompactList`: vertical glass list matching `glass_menu` spacing.
 
 use crate::layout::PhysRect;
-use crate::taskbar::menu::place::{gap_px, place_menu};
+use crate::taskbar::popup::place::{gap_px, place_menu};
 use crate::theme::{CornerShape, MenuSpacing};
 
 /// Outer padding inside the glass capsule (logical px), concentric with `24px -> 16px`.
