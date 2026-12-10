@@ -1,5 +1,7 @@
 //! Shared infrastructure for floating Liquid Glass popups (context menus & window previews).
 
+pub(crate) mod canvas;
+pub(crate) mod hit_window;
 pub(crate) mod place;
 pub(crate) mod text;
 

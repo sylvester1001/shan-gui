@@ -7,7 +7,8 @@
 
 use crate::taskbar::popup::{
     IconBitmap,
-    text::{self, LabelPaint},
+    canvas::{self, over_rounded, pack_premul_bgra, sd_segment},
+    text::{self, LabelPaint, fit_label_ellipsis},
 };
 use crate::theme::Material;
 use crate::ui::text_shadow::composite_clear_text_layer_bgra;
@@ -178,89 +179,7 @@ fn fit_single_line_title(title: &str, max_px: i32, fonts: &MenuFonts, scale: f32
     if trimmed.is_empty() {
         return "窗口".to_string();
     }
-    if let Ok((w, _)) = text::text_size(trimmed, fonts, scale) {
-        if w <= max_px {
-            return trimmed.to_string();
-        }
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-        let fits = text::text_size(&candidate, fonts, scale)
-            .map(|(w, _)| w <= max_px)
-            .unwrap_or(false);
-        if fits {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        "…".to_string()
-    } else {
-        chars[..lo].iter().collect::<String>() + "…"
-    }
-}
-
-/// Premultiplied Porter-Duff source-over (`src` over `dst`, both packed BGRA `0xAARRGGBB`).
-#[inline]
-fn over(src: u32, dst: u32) -> u32 {
-    let sa = (src >> 24) & 0xff;
-    if sa == 0 {
-        return dst;
-    }
-    if sa == 255 || dst == 0 {
-        return src;
-    }
-    let inv = 255 - sa;
-    let out = |shift: u32| {
-        let s = (src >> shift) & 0xff;
-        let d = (dst >> shift) & 0xff;
-        (s + (d * inv + 127) / 255).min(255)
-    };
-    out(0) | (out(8) << 8) | (out(16) << 16) | (out(24) << 24)
-}
-
-#[inline]
-fn pack_premul_bgra(r: f32, g: f32, b: f32, alpha: f32) -> u32 {
-    let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-    if a == 0 {
-        return 0;
-    }
-    let pr = (r * alpha).round().clamp(0.0, 255.0) as u32;
-    let pg = (g * alpha).round().clamp(0.0, 255.0) as u32;
-    let pb = (b * alpha).round().clamp(0.0, 255.0) as u32;
-    pb | (pg << 8) | (pr << 16) | (a << 24)
-}
-
-fn sd_squircle_raw(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
-    let q = [p[0].abs() - b[0] + r, p[1].abs() - b[1] + r];
-    let qp = [q[0].max(0.0), q[1].max(0.0)];
-    let p_exp = n.clamp(2.0, 6.0);
-    let sum = qp[0].powf(p_exp) + qp[1].powf(p_exp);
-    let corner = if sum > 0.0 {
-        sum.powf(1.0 / p_exp)
-    } else {
-        0.0
-    };
-    q[0].max(q[1]).min(0.0) + corner - r
-}
-
-fn sd_squircle_box(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
-    let d = sd_squircle_raw(p, b, r, n);
-    let eps = 0.5;
-    let gx =
-        sd_squircle_raw([p[0] + eps, p[1]], b, r, n) - sd_squircle_raw([p[0] - eps, p[1]], b, r, n);
-    let gy =
-        sd_squircle_raw([p[0], p[1] + eps], b, r, n) - sd_squircle_raw([p[0], p[1] - eps], b, r, n);
-    let g_len = (gx * gx + gy * gy).sqrt();
-    if g_len > 1e-4 { d / g_len.max(0.5) } else { d }
+    fit_label_ellipsis(trimmed, max_px, fonts, scale)
 }
 
 fn fill_squircle(
@@ -272,44 +191,19 @@ fn fill_squircle(
     corner_power: f32,
     fill_rgba: u32,
 ) {
-    let l = rect.left.max(0);
-    let t = rect.top.max(0);
-    let r = rect.right.min(width);
-    let b = rect.bottom.min(height);
-    if r <= l || b <= t {
-        return;
-    }
-    let lf = rect.left as f32;
-    let tf = rect.top as f32;
-    let rf = rect.right as f32;
-    let bf = rect.bottom as f32;
-    let half_x = (rf - lf) * 0.5;
-    let half_y = (bf - tf) * 0.5;
-    let cx = (lf + rf) * 0.5;
-    let cy = (tf + bf) * 0.5;
-    let radius = corner_radius.clamp(0.0, half_x.min(half_y));
-    let cr = ((fill_rgba >> 24) & 0xff) as f32;
-    let cg = ((fill_rgba >> 16) & 0xff) as f32;
-    let cb = ((fill_rgba >> 8) & 0xff) as f32;
-    let base_alpha = (fill_rgba & 0xff) as f32 / 255.0;
-
-    for y in t..b {
-        let py = y as f32 + 0.5;
-        for x in l..r {
-            let px = x as f32 + 0.5;
-            let d = sd_squircle_box([px - cx, py - cy], [half_x, half_y], radius, corner_power);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov <= 0.001 {
-                continue;
-            }
-            let src = pack_premul_bgra(cr, cg, cb, base_alpha * cov);
-            if src == 0 {
-                continue;
-            }
-            let idx = (y * width + x) as usize;
-            pixels[idx] = over(src, pixels[idx]);
-        }
-    }
+    canvas::fill_squircle(
+        pixels,
+        width,
+        height,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        corner_radius,
+        corner_power,
+        fill_rgba,
+        over_rounded,
+    );
 }
 
 /// Draws an anti-aliased circular red close button with a crisp white `×` cross.
@@ -352,7 +246,7 @@ fn draw_close_button(
             }
             let idx = (y * width + x) as usize;
             let bg = pack_premul_bgra(cr, cg, cb, circle_alpha * circle_cov);
-            let mut dst = over(bg, pixels[idx]);
+            let mut dst = over_rounded(bg, pixels[idx]);
 
             // Signed distance to the two diagonals of the `×` cross.
             let d1 = sd_segment([px, py], [-arm, -arm], [arm, arm]) - stroke_half;
@@ -360,26 +254,11 @@ fn draw_close_button(
             let cross_cov = (0.5 - d1.min(d2)).clamp(0.0, 1.0);
             if cross_cov > 0.001 {
                 let fg = pack_premul_bgra(255.0, 255.0, 255.0, cross_cov * 0.96);
-                dst = over(fg, dst);
+                dst = over_rounded(fg, dst);
             }
             pixels[idx] = dst;
         }
     }
-}
-
-#[inline]
-fn sd_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let pa = [p[0] - a[0], p[1] - a[1]];
-    let ba = [b[0] - a[0], b[1] - a[1]];
-    let denom = ba[0] * ba[0] + ba[1] * ba[1];
-    let h = if denom > 1e-6 {
-        ((pa[0] * ba[0] + pa[1] * ba[1]) / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = pa[0] - ba[0] * h;
-    let dy = pa[1] - ba[1] * h;
-    (dx * dx + dy * dy).sqrt()
 }
 
 /// Smoothly downscales/blits a straight-alpha BGRA icon into premultiplied-BGRA `pixels`.
@@ -391,66 +270,18 @@ fn blit_icon_bilinear(
     dst: LocalRect,
     opacity: f32,
 ) {
-    let sw = icon.width as i32;
-    let sh = icon.height as i32;
-    let dw = dst.width();
-    let dh = dst.height();
-    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
-        return;
-    }
-    if icon.bgra.len() < (sw as usize) * (sh as usize) * 4 {
-        return;
-    }
-
-    let l = dst.left.max(0);
-    let t = dst.top.max(0);
-    let r = dst.right.min(width);
-    let b = dst.bottom.min(height);
-
-    let sample = |ix: i32, iy: i32| -> [f32; 4] {
-        let cx = ix.clamp(0, sw - 1) as usize;
-        let cy = iy.clamp(0, sh - 1) as usize;
-        let off = (cy * sw as usize + cx) * 4;
-        let sb = icon.bgra[off] as f32;
-        let sg = icon.bgra[off + 1] as f32;
-        let sr = icon.bgra[off + 2] as f32;
-        let sa = icon.bgra[off + 3] as f32 / 255.0;
-        // Premultiply before bilinear filtering to avoid dark fringes around edges.
-        [sr * sa, sg * sa, sb * sa, sa]
-    };
-
-    for y in t..b {
-        let v = ((y - dst.top) as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
-        let y0 = v.floor() as i32;
-        let fy = v - y0 as f32;
-        for x in l..r {
-            let u = ((x - dst.left) as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
-            let x0 = u.floor() as i32;
-            let fx = u - x0 as f32;
-
-            let p00 = sample(x0, y0);
-            let p10 = sample(x0 + 1, y0);
-            let p01 = sample(x0, y0 + 1);
-            let p11 = sample(x0 + 1, y0 + 1);
-
-            let mut out = [0.0f32; 4];
-            for c in 0..4 {
-                let top = p00[c] + (p10[c] - p00[c]) * fx;
-                let bot = p01[c] + (p11[c] - p01[c]) * fx;
-                out[c] = (top + (bot - top) * fy) * opacity;
-            }
-            let a = (out[3] * 255.0).round().clamp(0.0, 255.0) as u32;
-            if a == 0 {
-                continue;
-            }
-            let pr = out[0].round().clamp(0.0, 255.0) as u32;
-            let pg = out[1].round().clamp(0.0, 255.0) as u32;
-            let pb = out[2].round().clamp(0.0, 255.0) as u32;
-            let src = pb | (pg << 8) | (pr << 16) | (a << 24);
-            let idx = (y * width + x) as usize;
-            pixels[idx] = over(src, pixels[idx]);
-        }
-    }
+    canvas::blit_icon_bilinear(
+        pixels,
+        width,
+        height,
+        icon,
+        dst.left,
+        dst.top,
+        dst.width(),
+        dst.height(),
+        opacity,
+        over_rounded,
+    );
 }
 
 #[cfg(test)]

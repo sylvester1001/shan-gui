@@ -120,6 +120,43 @@ pub(crate) fn paint_labels(
     })
 }
 
+/// Binary-searches the longest character prefix + `"…"` that fits within `max_px`.
+pub(crate) fn fit_label_ellipsis(
+    label: &str,
+    max_px: i32,
+    fonts: &MenuFonts,
+    scale: f32,
+) -> String {
+    if let Ok((w, _)) = text_size(label, fonts, scale) {
+        if w <= max_px {
+            return label.to_string();
+        }
+    }
+    let chars: Vec<char> = label.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        let fits = text_size(&candidate, fonts, scale)
+            .map(|(w, _)| w <= max_px)
+            .unwrap_or(false);
+        if fits {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        chars[..lo].iter().collect::<String>() + "…"
+    }
+}
+
 fn premul(r: u32, g: u32, b: u32, coverage: u32) -> u32 {
     let r = r * coverage / 255;
     let g = g * coverage / 255;

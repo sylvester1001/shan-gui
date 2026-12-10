@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
@@ -31,30 +31,24 @@ use windows::{
                 DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
             },
             Gdi::{
-                AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-                BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS,
-                DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ReleaseDC,
-                SelectObject,
+                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{
-                GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-                VK_LBUTTON, VK_RBUTTON,
-            },
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, GW_HWNDPREV, GetCursorPos,
                 GetMessageW, GetWindow, HTCLIENT, HTTRANSPARENT, HWND_MESSAGE, HWND_TOPMOST,
                 IDC_ARROW, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW,
                 RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetTimer,
-                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-                UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONUP, WM_MBUTTONUP,
-                WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-                WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+                WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+                WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -66,6 +60,7 @@ use crate::glass::bridge::{self, HoverGlowTarget, PlateRequest};
 use crate::layout::PhysRect;
 use crate::taskbar::popup::{
     IconBitmap,
+    hit_window::{apply_hit_surface, point_of, track_leave},
     place::{MenuAnchor, inflate},
 };
 use crate::taskbar::menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
@@ -877,7 +872,7 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
 
     // 1. Resize and show the invisible hit-test carrier BEFORE publishing `GlassPlate`
     //    so `GlassPlate::place_under_menu` anchors cleanly beneath it.
-    apply_hit_surface(state.hit_hwnd, content.left, content.top, width, height);
+    unsafe { apply_hit_surface(state.hit_hwnd, content.left, content.top, width, height) };
     unsafe {
         let _ = ShowWindow(state.hit_hwnd, SW_SHOWNA);
         let _ = SetWindowPos(
@@ -1474,81 +1469,4 @@ fn work_area(anchor: &MenuAnchor) -> PhysRect {
         right: 1920,
         bottom: 1080,
     }
-}
-
-/// Gives `hit_hwnd` a 1/255 alpha layered surface so it receives pointer input without
-/// visually obscuring `LiquidGlassMenuPlate` underneath it.
-fn apply_hit_surface(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
-    if width <= 0 || height <= 0 {
-        return;
-    }
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        if let Ok(bitmap) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            if !bits.is_null() {
-                let count = (width as usize).saturating_mul(height as usize);
-                let slice = std::slice::from_raw_parts_mut(bits as *mut u32, count);
-                // 1/255 alpha makes the full client area hit-testable yet visually invisible.
-                slice.fill(0x0100_0000);
-            }
-            let prev = SelectObject(mem, bitmap.into());
-            let pos = POINT { x, y };
-            let size = SIZE {
-                cx: width,
-                cy: height,
-            };
-            let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                Some(screen),
-                Some(&pos),
-                Some(&size),
-                Some(mem),
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            let _ = SelectObject(mem, prev);
-            let _ = DeleteObject(bitmap.into());
-        }
-        let _ = DeleteDC(mem);
-        let _ = ReleaseDC(None, screen);
-    }
-}
-
-fn track_leave(hwnd: HWND) {
-    let mut event = TRACKMOUSEEVENT {
-        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: TME_LEAVE,
-        hwndTrack: hwnd,
-        dwHoverTime: 0,
-    };
-    unsafe {
-        let _ = TrackMouseEvent(&mut event);
-    }
-}
-
-fn point_of(lparam: LPARAM) -> (i32, i32) {
-    let raw = lparam.0 as u32;
-    ((raw & 0xffff) as i16 as i32, ((raw >> 16) & 0xffff) as i16 as i32)
 }

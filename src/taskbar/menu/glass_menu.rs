@@ -14,29 +14,23 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-            ReleaseDC, ScreenToClient, SelectObject,
-        },
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::ScreenToClient,
         System::LibraryLoader::GetModuleHandleW,
         UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE,
-            VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
+            GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
         },
         UI::WindowsAndMessaging::{
             ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
             DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, HTCLIENT,
             HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG,
             PM_NOREMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA,
-            SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-            SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-            WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
-            WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-            WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_POPUP,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
+            SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+            WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+            WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP,
         },
     },
     core::w,
@@ -49,8 +43,10 @@ use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
 use crate::taskbar::popup::{
     IconBitmap,
+    canvas::{self, fill_rect, over, over_rounded, premultiply, sd_segment},
+    hit_window::{apply_hit_surface, point_of, track_leave},
     place::{MenuAnchor, gap_px, inflate, place_menu},
-    text::{self, LabelPaint},
+    text::{self, LabelPaint, fit_label_ellipsis},
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -1034,13 +1030,6 @@ fn row_hover(state: &MenuState, y: i32) -> Option<usize> {
     hover_row(&hit_rows(state), y)
 }
 
-fn point_of(lparam: LPARAM) -> (i32, i32) {
-    let packed = lparam.0 as u32;
-    let x = packed as i16 as i32;
-    let y = (packed >> 16) as i16 as i32;
-    (x, y)
-}
-
 fn outside_pressed(state: &MenuState) -> bool {
     let left = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
     let right = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
@@ -1218,75 +1207,6 @@ fn composite_row_band(state: &mut MenuState, row_idx: usize, with_pill: bool) ->
     Some((y0, y1))
 }
 
-/// Gives the input-only menu HWND a 1/255 premultiplied black layered surface so
-/// it receives all mouse/keyboard hits across the menu rect while drawing zero
-/// visible pixels (and zero bright halo even if a capture backend sees it).
-unsafe fn apply_hit_surface(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
-    let width = width.max(1);
-    let height = height.max(1);
-    let len = (width * height) as usize;
-    let hit_pixels = vec![0x0100_0000u32; len];
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let info = dib_info(width, height);
-        let Ok(dib) = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-        else {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return;
-        };
-        if !bits.is_null() {
-            std::ptr::copy_nonoverlapping(hit_pixels.as_ptr(), bits as *mut u32, len);
-        }
-        let old = SelectObject(mem, dib.into());
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&POINT { x, y }),
-            Some(&SIZE {
-                cx: width,
-                cy: height,
-            }),
-            Some(mem),
-            Some(&POINT { x: 0, y: 0 }),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-    }
-}
-
-fn dib_info(width: i32, height: i32) -> BITMAPINFO {
-    BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: 0,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default()],
-    }
-}
-
 /// Renders the static menu foreground layer (separators + icons + text + Clear text shadow)
 /// without the dynamic hover pill so pointer hover updates never rerun DirectWrite or blur.
 fn rasterize_static_content(state: &MenuState) -> Vec<u32> {
@@ -1456,34 +1376,7 @@ fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
 }
 
 fn fit_menu_label(label: &str, max_px: i32, fonts: &MenuFonts, scale: f32) -> String {
-    if let Ok((w, _)) = text::text_size(label, fonts, scale) {
-        if w <= max_px {
-            return label.to_string();
-        }
-    }
-    let chars: Vec<char> = label.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-        let fits = text::text_size(&candidate, fonts, scale)
-            .map(|(w, _)| w <= max_px)
-            .unwrap_or(false);
-        if fits {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        "…".to_string()
-    } else {
-        chars[..lo].iter().collect::<String>() + "…"
-    }
+    fit_label_ellipsis(label, max_px, fonts, scale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1498,77 +1391,14 @@ fn blit_icon_bilinear(
     dst_h: i32,
     opacity: f32,
 ) {
-    let sw = icon.width as i32;
-    let sh = icon.height as i32;
-    if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
-        return;
-    }
-    if icon.bgra.len() < (sw as usize) * (sh as usize) * 4 {
-        return;
-    }
-    let l = dst_x.max(0);
-    let t = dst_y.max(0);
-    let r = (dst_x + dst_w).min(width);
-    let b = (dst_y + dst_h).min(height);
-
-    let sample = |ix: i32, iy: i32| -> [f32; 4] {
-        let cx = ix.clamp(0, sw - 1) as usize;
-        let cy = iy.clamp(0, sh - 1) as usize;
-        let off = (cy * sw as usize + cx) * 4;
-        let sb = icon.bgra[off] as f32;
-        let sg = icon.bgra[off + 1] as f32;
-        let sr = icon.bgra[off + 2] as f32;
-        let sa = icon.bgra[off + 3] as f32 / 255.0;
-        [sr * sa, sg * sa, sb * sa, sa]
-    };
-
-    for y in t..b {
-        let v = ((y - dst_y) as f32 + 0.5) * (sh as f32 / dst_h as f32) - 0.5;
-        let y0 = v.floor() as i32;
-        let fy = v - y0 as f32;
-        for x in l..r {
-            let u = ((x - dst_x) as f32 + 0.5) * (sw as f32 / dst_w as f32) - 0.5;
-            let x0 = u.floor() as i32;
-            let fx = u - x0 as f32;
-
-            let p00 = sample(x0, y0);
-            let p10 = sample(x0 + 1, y0);
-            let p01 = sample(x0, y0 + 1);
-            let p11 = sample(x0 + 1, y0 + 1);
-
-            let mut out = [0.0f32; 4];
-            for c in 0..4 {
-                let top = p00[c] + (p10[c] - p00[c]) * fx;
-                let bot = p01[c] + (p11[c] - p01[c]) * fx;
-                out[c] = (top + (bot - top) * fy) * opacity;
-            }
-            let a = (out[3] * 255.0).round().clamp(0.0, 255.0) as u32;
-            if a == 0 {
-                continue;
-            }
-            let pr = out[0].round().clamp(0.0, 255.0) as u32;
-            let pg = out[1].round().clamp(0.0, 255.0) as u32;
-            let pb = out[2].round().clamp(0.0, 255.0) as u32;
-            let src = pb | (pg << 8) | (pr << 16) | (a << 24);
-            let idx = (y * width + x) as usize;
-            pixels[idx] = over(src, pixels[idx]);
-        }
-    }
+    canvas::blit_icon_bilinear(
+        pixels, width, height, icon, dst_x, dst_y, dst_w, dst_h, opacity, over,
+    );
 }
 
 #[inline]
 fn sd_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let pa = [p[0] - a[0], p[1] - a[1]];
-    let ba = [b[0] - a[0], b[1] - a[1]];
-    let denom = ba[0] * ba[0] + ba[1] * ba[1];
-    let h = if denom > 1e-6 {
-        ((pa[0] * ba[0] + pa[1] * ba[1]) / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = pa[0] - ba[0] * h;
-    let dy = pa[1] - ba[1] * h;
-    (dx * dx + dy * dy).sqrt()
+    sd_segment(p, a, b)
 }
 
 /// Renders crisp anti-aliased Fluent-style monochrome action icons (Pin, Unpin, Close, etc.).
@@ -1665,93 +1495,13 @@ fn draw_vector_menu_icon(
     }
 }
 
-fn premultiply(rgba: u32) -> u32 {
-    let r = (rgba >> 24) & 0xff;
-    let g = (rgba >> 16) & 0xff;
-    let b = (rgba >> 8) & 0xff;
-    let a = rgba & 0xff;
-    let b = b * a / 255;
-    let g = g * a / 255;
-    let r = r * a / 255;
-    b | (g << 8) | (r << 16) | (a << 24)
-}
-
-fn over(src: u32, dst: u32) -> u32 {
-    let sa = src >> 24;
-    let inv = 255 - sa;
-    let channel = |src_c: u32, dst_c: u32| src_c + dst_c * inv / 255;
-    let b = channel(src & 0xff, dst & 0xff);
-    let g = channel((src >> 8) & 0xff, (dst >> 8) & 0xff);
-    let r = channel((src >> 16) & 0xff, (dst >> 16) & 0xff);
-    let a = sa + ((dst >> 24) * inv / 255);
-    b | (g << 8) | (r << 16) | (a << 24)
-}
-
-#[inline]
-fn over_rounded(src: u32, dst: u32) -> u32 {
-    let sa = src >> 24;
-    let inv = 255 - sa;
-    let b = ((src & 0xff) + ((dst & 0xff) * inv + 127) / 255).min(255);
-    let g = (((src >> 8) & 0xff) + (((dst >> 8) & 0xff) * inv + 127) / 255).min(255);
-    let r = (((src >> 16) & 0xff) + (((dst >> 16) & 0xff) * inv + 127) / 255).min(255);
-    let a = (sa + ((dst >> 24) * inv + 127) / 255).min(255);
-    b | (g << 8) | (r << 16) | (a << 24)
-}
-
-fn fill_rect(
-    pixels: &mut [u32],
-    width: i32,
-    height: i32,
-    l: i32,
-    t: i32,
-    r: i32,
-    b: i32,
-    color: u32,
-) {
-    let l = l.max(0);
-    let t = t.max(0);
-    let r = r.min(width);
-    let b = b.min(height);
-    for y in t..b {
-        for x in l..r {
-            let dst = pixels[(y * width + x) as usize];
-            pixels[(y * width + x) as usize] = over(color, dst);
-        }
-    }
-}
-
 /// Inner hover corner radius concentric with the menu's outer squircle.
 fn hover_corner_radius(corners: CornerShape, spacing: MenuSpacing) -> f32 {
     let inset = spacing.hover_inset_x.max(spacing.pad_y + spacing.hover_inset_y);
     (corners.radius - inset).max(6.0)
 }
 
-fn sd_squircle_raw(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
-    let q = [p[0].abs() - b[0] + r, p[1].abs() - b[1] + r];
-    let qp = [q[0].max(0.0), q[1].max(0.0)];
-    let p_exp = n.clamp(2.0, 6.0);
-    let sum = qp[0].powf(p_exp) + qp[1].powf(p_exp);
-    let corner = if sum > 0.0 {
-        sum.powf(1.0 / p_exp)
-    } else {
-        0.0
-    };
-    q[0].max(q[1]).min(0.0) + corner - r
-}
-
-fn sd_squircle_box(p: [f32; 2], b: [f32; 2], r: f32, n: f32) -> f32 {
-    let d = sd_squircle_raw(p, b, r, n);
-    let eps = 0.5;
-    let gx =
-        sd_squircle_raw([p[0] + eps, p[1]], b, r, n) - sd_squircle_raw([p[0] - eps, p[1]], b, r, n);
-    let gy =
-        sd_squircle_raw([p[0], p[1] + eps], b, r, n) - sd_squircle_raw([p[0], p[1] - eps], b, r, n);
-    let g_len = (gx * gx + gy * gy).sqrt();
-    if g_len > 1e-4 { d / g_len.max(0.5) } else { d }
-}
-
 /// Smooth anti-aliased borderless squircle highlight matching the menu's corner curve.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn fill_glass_pill(
     pixels: &mut [u32],
@@ -1765,50 +1515,19 @@ fn fill_glass_pill(
     corner_power: f32,
     fill_rgba: u32,
 ) {
-    let l = left.max(0);
-    let t = top.max(0);
-    let r = right.min(width);
-    let b = bottom.min(height);
-    if r <= l || b <= t {
-        return;
-    }
-    let lf = left as f32;
-    let tf = top as f32;
-    let rf = right as f32;
-    let bf = bottom as f32;
-    let half_x = (rf - lf) * 0.5;
-    let half_y = (bf - tf) * 0.5;
-    let cx = (lf + rf) * 0.5;
-    let cy = (tf + bf) * 0.5;
-    let radius = corner_radius.clamp(0.0, half_x.min(half_y));
-    let cr = ((fill_rgba >> 24) & 0xff) as f32;
-    let cg = ((fill_rgba >> 16) & 0xff) as f32;
-    let cb = ((fill_rgba >> 8) & 0xff) as f32;
-    let base_alpha = (fill_rgba & 0xff) as f32 / 255.0;
-
-    for y in t..b {
-        let py = y as f32 + 0.5;
-        for x in l..r {
-            let px = x as f32 + 0.5;
-            let d = sd_squircle_box([px - cx, py - cy], [half_x, half_y], radius, corner_power);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov <= 0.001 {
-                continue;
-            }
-            let alpha = base_alpha * cov;
-            let a = (alpha * 255.0).round() as u32;
-            if a == 0 {
-                continue;
-            }
-            // Premultiplied BGRA borderless translucent highlight.
-            let pr = (cr * alpha).round().min(255.0) as u32;
-            let pg = (cg * alpha).round().min(255.0) as u32;
-            let pb = (cb * alpha).round().min(255.0) as u32;
-            let src = pb | (pg << 8) | (pr << 16) | (a << 24);
-            let dst = pixels[(y * width + x) as usize];
-            pixels[(y * width + x) as usize] = over(src, dst);
-        }
-    }
+    canvas::fill_squircle(
+        pixels,
+        width,
+        height,
+        left,
+        top,
+        right,
+        bottom,
+        corner_radius,
+        corner_power,
+        fill_rgba,
+        over,
+    );
 }
 
 fn set_hover(state: &mut MenuState, next: Option<usize>) {
@@ -1818,18 +1537,6 @@ fn set_hover(state: &mut MenuState, next: Option<usize>) {
     state.hot = next;
     state.dirty = true;
     sync_overlay(state);
-}
-
-fn track_leave(hwnd: HWND) {
-    let mut event = TRACKMOUSEEVENT {
-        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-        dwFlags: TME_LEAVE,
-        hwndTrack: hwnd,
-        dwHoverTime: 0,
-    };
-    unsafe {
-        let _ = TrackMouseEvent(&mut event);
-    }
 }
 
 fn point_in_rect((x, y): (i32, i32), (left, top, right, bottom): (i32, i32, i32, i32)) -> bool {
