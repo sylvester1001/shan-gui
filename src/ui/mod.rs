@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod buttons;
+mod drag_motion;
 mod focus;
 pub(crate) mod palette;
 mod right_zone;
@@ -42,6 +43,7 @@ mod settings;
 pub(crate) mod text_shadow;
 pub(crate) mod typography;
 
+use drag_motion::DragMotionState;
 use focus::{
     PendingFocus, WindowSnapshot, apply_focus_override, reconcile_pending_focus, snapshot_windows,
 };
@@ -49,7 +51,7 @@ use typography::resolve_typography;
 
 /// Stable identity for one slot in the unified app track, decoupling anchor
 /// lookup from raw child array indices.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SlotKey {
     Pin(String),
     Group(String),
@@ -84,16 +86,16 @@ struct SlotPress {
 }
 
 struct TrackDrag {
+    key: SlotKey,
+    origin_bounds: Bounds<Pixels>,
     press_x: f32,
     press_y: f32,
     index: usize,
-    origin_index: usize,
     dragging: bool,
     prepared: bool,
     persist_pins: bool,
     snapshot: TrackOrder,
     action: SlotAction,
-    outside: bool,
     mode: TrackMode,
     fx_token: u64,
 }
@@ -127,6 +129,7 @@ pub struct IslandUiView {
     slot_keys: Vec<SlotKey>,
     slot_presses: Vec<SlotPress>,
     drag: Option<TrackDrag>,
+    drag_motion: DragMotionState,
 }
 
 impl IslandUiView {
@@ -309,6 +312,7 @@ impl IslandUiView {
             slot_keys: Vec::new(),
             slot_presses: Vec::new(),
             drag: None,
+            drag_motion: DragMotionState::new(),
         }
     }
 
@@ -423,6 +427,33 @@ impl IslandUiView {
             .collect()
     }
 
+    fn track_x_extent(&self) -> (f32, f32) {
+        let Ok(slots) = self.slot_bounds.lock() else {
+            return (0.0, self.bar_logical_w);
+        };
+        let Some(first) = slots.first() else {
+            return (0.0, self.bar_logical_w);
+        };
+        let Some(last) = slots.last() else {
+            return (0.0, self.bar_logical_w);
+        };
+        (
+            f32::from(first.bounds.origin.x),
+            f32::from(last.bounds.origin.x + last.bounds.size.width),
+        )
+    }
+
+    fn resting_x_for_key(&self, key: &SlotKey) -> Option<f32> {
+        self.drag_motion.remembered_resting_x(key).or_else(|| {
+            self.slot_bounds.lock().ok().and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|s| &s.key == key)
+                    .map(|s| f32::from(s.bounds.origin.x))
+            })
+        })
+    }
+
     fn track_mouse_down(&mut self, ev: &MouseDownEvent, _cx: &mut Context<Self>) {
         if ev.button != MouseButton::Left {
             return;
@@ -433,6 +464,7 @@ impl IslandUiView {
         let Some(index) = slots.iter().position(|slot| slot.bounds.contains(&ev.position)) else {
             return;
         };
+        let slot_key = slots[index].key.clone();
         let slot_bounds = slots[index].bounds;
         drop(slots);
         let Some(press) = self.slot_presses.get(index).cloned() else {
@@ -455,23 +487,27 @@ impl IslandUiView {
             TrackMode::Separate
         };
         self.drag = Some(TrackDrag {
+            key: slot_key,
+            origin_bounds: slot_bounds,
             press_x: f32::from(ev.position.x),
             press_y: f32::from(ev.position.y),
             index,
-            origin_index: index,
             dragging: false,
             prepared: false,
             persist_pins: press.persist_pins,
             snapshot: self.track_order.clone(),
             action: press.action,
-            outside: false,
             mode,
             fx_token,
         });
     }
 
-    fn track_mouse_move(&mut self, ev: &MouseMoveEvent, inside_bar: bool, cx: &mut Context<Self>) {
-        if self.drag.is_none() || !ev.dragging() {
+    fn track_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag.is_none() {
+            return;
+        }
+        if !ev.dragging() {
+            self.cancel_drag(cx);
             return;
         }
         if escape_down() {
@@ -482,78 +518,89 @@ impl IslandUiView {
             let drag = self.drag.as_ref().unwrap();
             (drag.press_x, drag.press_y, drag.dragging)
         };
-        let dx = f32::from(ev.position.x) - press_x;
+        let pointer_x = f32::from(ev.position.x);
+        let dx = pointer_x - press_x;
         let dy = f32::from(ev.position.y) - press_y;
         if !already && !past_drag_threshold(dx, dy) {
             return;
         }
-        let mut changed = false;
+        let now = Instant::now();
+        let (track_min_x, track_max_x) = self.track_x_extent();
+        let mut just_started = None;
         if let Some(drag) = self.drag.as_mut() {
             if !drag.dragging {
                 drag.dragging = true;
                 crate::glass::fx::cancel_tab_click(drag.fx_token);
                 hover_tip::hide_now();
                 preview::hide_now();
-                changed = true;
+                just_started = Some((drag.key.clone(), drag.origin_bounds, drag.press_x));
             }
         }
-        if !inside_bar {
-            if self.drag.as_ref().is_some_and(|drag| !drag.outside) {
-                if let Some(drag) = self.drag.as_mut() {
-                    self.track_order = drag.snapshot.clone();
-                    drag.index = drag.origin_index;
-                    drag.outside = true;
-                    drag.prepared = false;
-                }
-                changed = true;
+        if let Some((key, origin_bounds, start_press_x)) = just_started {
+            if let Ok(slots) = self.slot_bounds.lock() {
+                let resting = slots
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.key.clone(),
+                            f32::from(s.bounds.origin.x),
+                            f32::from(s.bounds.size.width),
+                        )
+                    })
+                    .collect();
+                self.drag_motion.sync_resting_snapshot(resting);
             }
-            if changed {
-                cx.notify();
-            }
-            return;
+            self.drag_motion.begin_drag(
+                now,
+                key,
+                f32::from(origin_bounds.origin.x),
+                f32::from(origin_bounds.origin.y),
+                f32::from(origin_bounds.size.width),
+                f32::from(origin_bounds.size.height),
+                start_press_x,
+                pointer_x,
+                track_min_x,
+                track_max_x,
+                self.bar_logical_w,
+            );
         }
-        if self.drag.as_ref().is_some_and(|drag| drag.outside) {
-            if let Some(drag) = self.drag.as_mut() {
-                drag.outside = false;
-                drag.prepared = false;
-            }
-            changed = true;
-        }
+        // Pure 1D horizontal rail: keep tracking pointer_x even if the cursor drifts
+        // vertically outside the 60px bar; Esc cancels and restores original order.
+        self.drag_motion.update_pointer(
+            now,
+            pointer_x,
+            track_min_x,
+            track_max_x,
+            self.bar_logical_w,
+        );
         if self.drag.as_ref().is_some_and(|drag| !drag.prepared) {
             let roster = self.track_roster();
             if let Some(drag) = self.drag.as_mut() {
                 drag.index = prepare_drag(&mut self.track_order, drag.index, &roster);
                 drag.prepared = true;
             }
-            changed = true;
         }
         let spans = self.slot_spans();
         let Some(index) = self.drag.as_ref().map(|drag| drag.index) else {
             return;
         };
         if spans.len() != self.track_order.len() {
-            if changed {
-                cx.notify();
-            }
+            cx.notify();
             return;
         }
-        let target = index_at_pointer(f32::from(ev.position.x), index, &spans);
+        let target = index_at_pointer(pointer_x, index, &spans);
         if target != index {
             move_visual(&mut self.track_order, index, target);
             if let Some(drag) = self.drag.as_mut() {
                 drag.index = target;
             }
-            changed = true;
         }
-        if changed {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     fn track_mouse_up(
         &mut self,
         ev: &MouseUpEvent,
-        inside_bar: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -571,11 +618,14 @@ impl IslandUiView {
             });
             return;
         }
-        if drag.outside || !inside_bar {
-            self.track_order = drag.snapshot;
-        } else if drag.persist_pins {
+        let now = Instant::now();
+        if drag.persist_pins {
             self.persist_pin_order();
         }
+        let target_x = self
+            .resting_x_for_key(&drag.key)
+            .unwrap_or_else(|| f32::from(drag.origin_bounds.origin.x));
+        self.drag_motion.end_drag(now, target_x, true);
         cx.notify();
     }
 
@@ -583,6 +633,13 @@ impl IslandUiView {
         if let Some(drag) = self.drag.take() {
             crate::glass::fx::cancel_tab_click(drag.fx_token);
             self.track_order = drag.snapshot;
+            if drag.dragging {
+                self.drag_motion.end_drag(
+                    Instant::now(),
+                    f32::from(drag.origin_bounds.origin.x),
+                    false,
+                );
+            }
             cx.notify();
         }
     }
@@ -819,6 +876,9 @@ impl IslandUiView {
 
 impl Render for IslandUiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let anim_now = Instant::now();
+        let still_animating = self.drag_motion.tick(anim_now, self.scale_factor);
+
         let cfg = self.config_watcher.config().clone();
         let alignment = cfg.resolve_alignment(self.config_watcher.sys_settings());
         let compact_icons = self.effective_compact_icons();
@@ -835,10 +895,20 @@ impl Render for IslandUiView {
             if matches!(item.action, PinnedAction::LaunchPin(_)) {
                 continue;
             }
-            pinned_els.push(self.render_pinned_button(item, None, false, false, cx));
+            pinned_els.push(self.render_pinned_button(item, None, false, cx));
         }
         let system_els = pinned_els;
-        let track_els = self.render_app_track(compact_icons, centered, idle_style, &typo, cx);
+        let task_gap_px = if compact_icons { 4.0 } else { 6.0 };
+        let track = self.render_app_track(
+            compact_icons,
+            centered,
+            idle_style,
+            &typo,
+            task_gap_px,
+            anim_now,
+            cx,
+        );
+        let floating_overlay = track.floating_overlay;
 
         let pinned_zone = div()
             .flex()
@@ -855,9 +925,10 @@ impl Render for IslandUiView {
             .bg(rgba(pal.divider))
             .flex_shrink_0();
 
-        let task_gap = if compact_icons { px(4.0) } else { px(6.0) };
+        let task_gap = px(task_gap_px);
         let bounds_slot = self.slot_bounds.clone();
         let keys_snapshot = self.slot_keys.clone();
+        let offsets_snapshot = track.applied_offsets;
         let task_zone = div()
             .min_w_0()
             .flex()
@@ -871,11 +942,15 @@ impl Render for IslandUiView {
                         .iter()
                         .cloned()
                         .zip(bounds)
-                        .map(|(key, bounds)| SlotLayout { key, bounds })
+                        .zip(offsets_snapshot.iter().copied())
+                        .map(|((key, mut bounds), applied_x)| {
+                            bounds.origin.x -= px(applied_x);
+                            SlotLayout { key, bounds }
+                        })
                         .collect();
                 }
             })
-            .children(track_els);
+            .children(track.items);
 
         let capsule_divider = || {
             div()
@@ -939,6 +1014,7 @@ impl Render for IslandUiView {
 
         let mut root = div()
             .id("island-ui-root")
+            .relative()
             .size_full()
             .bg(gpui::transparent_black())
             .font(ui_font)
@@ -991,8 +1067,12 @@ impl Render for IslandUiView {
                 .child(right_zone);
         }
 
+        if still_animating || self.drag_motion.is_animating(anim_now, self.scale_factor) {
+            window.request_animation_frame();
+        }
+
         let entity = cx.entity();
-        root.child(
+        root.children(floating_overlay).child(
             canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
@@ -1017,12 +1097,11 @@ fn install_track_pointer(entity: gpui::Entity<IslandUiView>, window: &mut Window
     });
     window.on_mouse_event({
         let entity = entity.clone();
-        move |ev: &MouseMoveEvent, phase: DispatchPhase, window, cx| {
+        move |ev: &MouseMoveEvent, phase: DispatchPhase, _, cx| {
             if !phase.bubble() {
                 return;
             }
-            let inside = pointer_inside_bar(window, ev.position);
-            let _ = entity.update(cx, |view, cx| view.track_mouse_move(ev, inside, cx));
+            let _ = entity.update(cx, |view, cx| view.track_mouse_move(ev, cx));
         }
     });
     window.on_mouse_event({
@@ -1031,17 +1110,9 @@ fn install_track_pointer(entity: gpui::Entity<IslandUiView>, window: &mut Window
             if !phase.bubble() {
                 return;
             }
-            let inside = pointer_inside_bar(window, ev.position);
-            let _ = entity.update(cx, |view, cx| view.track_mouse_up(ev, inside, window, cx));
+            let _ = entity.update(cx, |view, cx| view.track_mouse_up(ev, window, cx));
         }
     });
-}
-
-fn pointer_inside_bar(window: &Window, pos: Point<Pixels>) -> bool {
-    let size = window.viewport_size();
-    let x = f32::from(pos.x);
-    let y = f32::from(pos.y);
-    x >= 0.0 && y >= 0.0 && x < f32::from(size.width) && y < f32::from(size.height)
 }
 
 fn resolve_slot_anchor_bounds(

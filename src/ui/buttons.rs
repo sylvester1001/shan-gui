@@ -3,14 +3,21 @@
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseUpEvent, ParentElement, Pixels, Point, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, div, img, point, prelude::FluentBuilder, px, rgba,
+    StatefulInteractiveElement, Styled, div, img, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, rgba,
 };
 
-use super::{IslandUiView, SlotAction, SlotKey, SlotPress, typography::Typography};
+use super::{
+    IslandUiView, SlotAction, SlotKey, SlotPress,
+    drag_motion::FloatingVisual,
+    palette::UiPalette,
+    typography::Typography,
+};
 use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
@@ -27,6 +34,106 @@ use crate::{
         },
     },
 };
+
+/// Output of [`IslandUiView::render_app_track`]: in-flow track elements,
+/// per-child applied horizontal FLIP offsets (subtracted in `on_children_prepainted`
+/// so `slot_bounds` always stores exact resting layout positions), and the optional
+/// top-level floating dragged/settling card overlay.
+pub(super) struct RenderedTrack {
+    pub items: Vec<AnyElement>,
+    pub applied_offsets: Vec<f32>,
+    pub floating_overlay: Option<AnyElement>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlotAnim {
+    /// Horizontal FLIP slide offset for neighbors (0.0 when settled or floating).
+    offset_x: f32,
+    /// Brief landing luminescence intensity `[0.0, 1.0]` for in-flow landed slots.
+    landing_glow: f32,
+    /// When `Some((w, h))`, renders at exact constant resting dimensions inside the
+    /// floating drag shell (disables hover/active flicker and keeps label width fixed).
+    floating_size: Option<(f32, f32)>,
+}
+
+fn scale_rgba_alpha(hex: u32, factor: f32) -> u32 {
+    let a = ((hex & 0xff) as f32 * factor.clamp(0.0, 1.0)).round() as u32;
+    (hex & 0xffff_ff00) | (a & 0xff)
+}
+
+fn render_landing_glow_overlay(glow: f32, radius: f32, pal: UiPalette) -> Option<AnyElement> {
+    if glow <= 0.005 {
+        return None;
+    }
+    let sheen = rgba(scale_rgba_alpha(pal.drag_land_sheen, glow));
+    let transparent = rgba(pal.drag_land_sheen & 0xffff_ff00);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(radius))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(sheen, 0.0),
+                linear_color_stop(transparent, 0.75),
+            ))
+            .into_any_element(),
+    )
+}
+
+fn render_floating_drag_shell(
+    vis: FloatingVisual,
+    radius: f32,
+    pal: UiPalette,
+    content: AnyElement,
+) -> AnyElement {
+    let lift_norm = vis.lift.clamp(0.0, 1.0);
+    let corner = radius + 1.0 * lift_norm;
+    let sheen_top = rgba(scale_rgba_alpha(pal.drag_sheen_top, lift_norm));
+    let sheen_bottom = rgba(scale_rgba_alpha(pal.drag_sheen_bottom, lift_norm));
+
+    // Borderless, shadow-free airy lift: GPUI BoxShadow paints behind translucent fills
+    // and would darken Clear glass cards into opaque black pills. Instead, lifting catches
+    // a soft top-lit crystal sheen while expanding smoothly around the steady inner content.
+    div()
+        .absolute()
+        .left(px(vis.left))
+        .top(px(vis.top))
+        .w(px(vis.width))
+        .h(px(vis.height))
+        .rounded(px(corner))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(content)
+        .when(lift_norm > 0.01, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(corner))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(sheen_top, 0.0),
+                        linear_color_stop(sheen_bottom, 0.72),
+                    )),
+            )
+        })
+        .children(render_landing_glow_overlay(vis.landing_glow, corner, pal))
+        .into_any_element()
+}
+
+fn render_drag_spacer(is_square: bool, centered: bool, card_height: f32) -> AnyElement {
+    let base = if is_square {
+        div().w(px(card_height)).flex_shrink_0()
+    } else if centered {
+        div().w(px(164.0)).min_w(px(88.0)).flex_shrink()
+    } else {
+        div().min_w(px(96.0)).max_w(px(200.0)).flex_1()
+    };
+    base.h(px(card_height)).into_any_element()
+}
 
 impl IslandUiView {
     pub(super) fn start_logo(&self) -> impl IntoElement {
@@ -66,7 +173,17 @@ impl IslandUiView {
         item: &PinnedItem,
         slot_key: Option<SlotKey>,
         gesture: bool,
-        grabbed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_pinned_button_anim(item, slot_key, gesture, SlotAnim::default(), cx)
+    }
+
+    fn render_pinned_button_anim(
+        &self,
+        item: &PinnedItem,
+        slot_key: Option<SlotKey>,
+        gesture: bool,
+        anim: SlotAnim,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = self.ui_palette();
@@ -119,29 +236,44 @@ impl IslandUiView {
         };
 
         let side = self.card_height();
+        let is_floating = anim.floating_size.is_some();
+        let radius = self.card_radius();
         let button = div()
             .id(elem_id)
-            .w(px(side))
-            .h(px(side))
-            .rounded(px(self.card_radius()))
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(active_bg))
-            .cursor_pointer()
+            .relative()
+            .when(anim.offset_x.abs() > 1e-3, |this| {
+                this.left(px(anim.offset_x))
+            })
+            .when_else(
+                is_floating,
+                |this| this.size_full(),
+                |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
+            )
+            .rounded(px(radius))
+            .when(!is_floating, |this| {
+                this.hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .cursor_pointer()
+            })
             .flex()
             .items_center()
             .justify_center()
-            .flex_shrink_0()
             .child(icon_el)
-            .on_hover(cx.listener(move |view, hovered, _, _| {
-                if *hovered {
-                    crate::taskbar::preview::hide_now();
+            .children(render_landing_glow_overlay(anim.landing_glow, radius, pal));
+
+        if is_floating {
+            return button.into_any_element();
+        }
+
+        let button = button.on_hover(cx.listener(move |view, hovered, _, _| {
+            if *hovered {
+                if view.is_dragging() {
+                    return;
                 }
-                hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
-            }))
-            .when(grabbed, |this| {
-                this.border_1()
-                    .border_color(rgba(pal.pill_grab_border))
-            });
+                crate::taskbar::preview::hide_now();
+            }
+            hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
+        }));
         let button = if gesture {
             button
         } else {
@@ -175,8 +307,10 @@ impl IslandUiView {
         centered: bool,
         idle_style: InactiveCardStyle,
         typo: &Typography,
+        task_gap_px: f32,
+        now: Instant,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> RenderedTrack {
         let mode = if compact_icons {
             TrackMode::Group
         } else {
@@ -190,6 +324,7 @@ impl IslandUiView {
             if let Some(drag) = self.drag.take() {
                 self.track_order = drag.snapshot;
             }
+            self.drag_motion.clear();
         }
 
         let pin_configs = self.pin_configs();
@@ -220,20 +355,32 @@ impl IslandUiView {
             self.last_track_summary = summary;
         }
 
-        let grabbed = self
-            .drag
-            .as_ref()
-            .filter(|drag| drag.dragging && !drag.outside)
-            .map(|drag| drag.index);
-        let mut presses = Vec::with_capacity(visual.len());
-        let mut keys = Vec::with_capacity(visual.len());
-        let mut els = Vec::with_capacity(visual.len());
-        for (index, slot) in visual.iter().enumerate() {
+        enum ResolvedSlot {
+            Pin {
+                stable_key: SlotKey,
+                press: SlotPress,
+                item: PinnedItem,
+            },
+            Group {
+                stable_key: SlotKey,
+                press: SlotPress,
+                group: TaskAppGroup,
+                pinned: Option<PinnedAppConfig>,
+            },
+            Window {
+                stable_key: SlotKey,
+                press: SlotPress,
+                window: TaskWindowItem,
+                pinned: Option<PinnedAppConfig>,
+            },
+        }
+
+        let mut resolved = Vec::with_capacity(visual.len());
+        for slot in &visual {
             let key = slot_key(slot);
             let entry = merged.iter().find(|entry| entry.key == key);
             let pinned = entry.and_then(|entry| entry.pinned.clone());
             let windows = entry.map(|entry| entry.windows.clone()).unwrap_or_default();
-            let is_grabbed = grabbed == Some(index);
             match slot {
                 VisualSlot::Group { .. } | VisualSlot::Placeholder { .. } => {
                     if windows.is_empty() {
@@ -241,36 +388,33 @@ impl IslandUiView {
                             continue;
                         };
                         let stable_key = SlotKey::Pin(app.id.clone());
-                        presses.push(SlotPress {
-                            action: SlotAction::Launch(app.clone()),
-                            persist_pins: true,
-                        });
-                        keys.push(stable_key.clone());
                         let item = self.pin_item(&app.id).unwrap_or_else(|| PinnedItem {
                             id: format!("pin-{}", app.id),
                             label: app.name.clone(),
-                            action: PinnedAction::LaunchPin(app),
+                            action: PinnedAction::LaunchPin(app.clone()),
                             icon: None,
                         });
-                        els.push(self.render_pinned_button(
-                            &item,
-                            Some(stable_key),
-                            true,
-                            is_grabbed,
-                            cx,
-                        ));
+                        resolved.push(ResolvedSlot::Pin {
+                            stable_key,
+                            press: SlotPress {
+                                action: SlotAction::Launch(app),
+                                persist_pins: true,
+                            },
+                            item,
+                        });
                     } else {
                         let Some(group) = group_with_pin_icon(self, &windows, pinned.as_ref())
                         else {
                             continue;
                         };
                         let stable_key = SlotKey::Group(key.to_string());
-                        presses.push(group_press(&group, key, pinned.clone()));
-                        keys.push(stable_key.clone());
-                        els.push(
-                            self.render_group_button(&group, pinned, stable_key, is_grabbed, cx)
-                                .into_any_element(),
-                        );
+                        let press = group_press(&group, key, pinned.clone());
+                        resolved.push(ResolvedSlot::Group {
+                            stable_key,
+                            press,
+                            group,
+                            pinned,
+                        });
                     }
                 }
                 VisualSlot::Window { hwnd, .. } => {
@@ -288,14 +432,218 @@ impl IslandUiView {
                         }
                     }
                     let stable_key = SlotKey::Window(*hwnd);
-                    presses.push(SlotPress {
-                        action: SlotAction::Activate(*hwnd),
-                        persist_pins: false,
+                    resolved.push(ResolvedSlot::Window {
+                        stable_key,
+                        press: SlotPress {
+                            action: SlotAction::Activate(*hwnd),
+                            persist_pins: false,
+                        },
+                        window,
+                        pinned,
                     });
-                    keys.push(stable_key.clone());
-                    els.push(
+                }
+            }
+        }
+
+        let keys: Vec<SlotKey> = resolved
+            .iter()
+            .map(|slot| match slot {
+                ResolvedSlot::Pin { stable_key, .. }
+                | ResolvedSlot::Group { stable_key, .. }
+                | ResolvedSlot::Window { stable_key, .. } => stable_key.clone(),
+            })
+            .collect();
+
+        // Sync resting slot positions and compute zero-latency C1 FLIP offsets on any order change.
+        if self.drag_motion.floating_key().is_some()
+            || self.drag_motion.is_animating(now, self.scale_factor)
+        {
+            if let Some(predicted_x) = self.drag_motion.apply_order_change(now, &keys, task_gap_px)
+            {
+                if let Some(floating_key) = self.drag_motion.floating_key().cloned() {
+                    if let Ok(slots) = self.slot_bounds.lock() {
+                        if let Some(s) = slots.iter().find(|s| s.key == floating_key) {
+                            let target_x = if slots.len() == keys.len()
+                                && slots
+                                    .iter()
+                                    .zip(keys.iter())
+                                    .all(|(sl, k)| &sl.key == k)
+                            {
+                                f32::from(s.bounds.origin.x)
+                            } else {
+                                predicted_x
+                            };
+                            self.drag_motion.update_settle_target(
+                                now,
+                                target_x,
+                                f32::from(s.bounds.origin.y),
+                                f32::from(s.bounds.size.width),
+                            );
+                        }
+                    }
+                }
+            }
+        } else if let Ok(slots) = self.slot_bounds.lock() {
+            let resting = slots
+                .iter()
+                .map(|s| {
+                    (
+                        s.key.clone(),
+                        f32::from(s.bounds.origin.x),
+                        f32::from(s.bounds.size.width),
+                    )
+                })
+                .collect();
+            self.drag_motion.sync_resting_snapshot(resting);
+        }
+
+        let pal = self.ui_palette();
+        let card_height = self.card_height();
+        let card_radius = self.card_radius();
+        let floating_key = self.drag_motion.floating_key().cloned();
+        let floating_vis = self.drag_motion.floating_visual(now);
+
+        let mut presses = Vec::with_capacity(resolved.len());
+        let mut items = Vec::with_capacity(resolved.len());
+        let mut applied_offsets = Vec::with_capacity(resolved.len());
+        let mut floating_overlay = None;
+
+        for slot in resolved {
+            match slot {
+                ResolvedSlot::Pin {
+                    stable_key,
+                    press,
+                    item,
+                } => {
+                    presses.push(press);
+                    if floating_key.as_ref() == Some(&stable_key) {
+                        if let Some(vis) = floating_vis {
+                            items.push(render_drag_spacer(true, centered, card_height));
+                            applied_offsets.push(0.0);
+                            let card = self.render_pinned_button_anim(
+                                &item,
+                                Some(stable_key),
+                                true,
+                                SlotAnim {
+                                    floating_size: Some((vis.base_width, vis.base_height)),
+                                    ..SlotAnim::default()
+                                },
+                                cx,
+                            );
+                            floating_overlay =
+                                Some(render_floating_drag_shell(vis, card_radius, pal, card));
+                            continue;
+                        }
+                    }
+                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
+                    let landing_glow = self.drag_motion.landing_glow_for(&stable_key, now);
+                    applied_offsets.push(offset_x);
+                    items.push(self.render_pinned_button_anim(
+                        &item,
+                        Some(stable_key),
+                        true,
+                        SlotAnim {
+                            offset_x,
+                            landing_glow,
+                            floating_size: None,
+                        },
+                        cx,
+                    ));
+                }
+                ResolvedSlot::Group {
+                    stable_key,
+                    press,
+                    group,
+                    pinned,
+                } => {
+                    presses.push(press);
+                    if floating_key.as_ref() == Some(&stable_key) {
+                        if let Some(vis) = floating_vis {
+                            items.push(render_drag_spacer(true, centered, card_height));
+                            applied_offsets.push(0.0);
+                            let card = self
+                                .render_group_button(
+                                    &group,
+                                    pinned,
+                                    stable_key,
+                                    SlotAnim {
+                                        floating_size: Some((vis.base_width, vis.base_height)),
+                                        ..SlotAnim::default()
+                                    },
+                                    cx,
+                                )
+                                .into_any_element();
+                            floating_overlay =
+                                Some(render_floating_drag_shell(vis, card_radius, pal, card));
+                            continue;
+                        }
+                    }
+                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
+                    let landing_glow = self.drag_motion.landing_glow_for(&stable_key, now);
+                    applied_offsets.push(offset_x);
+                    items.push(
+                        self.render_group_button(
+                            &group,
+                            pinned,
+                            stable_key,
+                            SlotAnim {
+                                offset_x,
+                                landing_glow,
+                                floating_size: None,
+                            },
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                ResolvedSlot::Window {
+                    stable_key,
+                    press,
+                    window,
+                    pinned,
+                } => {
+                    presses.push(press);
+                    if floating_key.as_ref() == Some(&stable_key) {
+                        if let Some(vis) = floating_vis {
+                            items.push(render_drag_spacer(false, centered, card_height));
+                            applied_offsets.push(0.0);
+                            let card = self
+                                .render_window_button(
+                                    &window,
+                                    pinned,
+                                    stable_key,
+                                    centered,
+                                    idle_style,
+                                    typo,
+                                    SlotAnim {
+                                        floating_size: Some((vis.base_width, vis.base_height)),
+                                        ..SlotAnim::default()
+                                    },
+                                    cx,
+                                )
+                                .into_any_element();
+                            floating_overlay =
+                                Some(render_floating_drag_shell(vis, card_radius, pal, card));
+                            continue;
+                        }
+                    }
+                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
+                    let landing_glow = self.drag_motion.landing_glow_for(&stable_key, now);
+                    applied_offsets.push(offset_x);
+                    items.push(
                         self.render_window_button(
-                            &window, pinned, stable_key, centered, idle_style, typo, is_grabbed, cx,
+                            &window,
+                            pinned,
+                            stable_key,
+                            centered,
+                            idle_style,
+                            typo,
+                            SlotAnim {
+                                offset_x,
+                                landing_glow,
+                                floating_size: None,
+                            },
+                            cx,
                         )
                         .into_any_element(),
                     );
@@ -304,7 +652,11 @@ impl IslandUiView {
         }
         self.slot_presses = presses;
         self.slot_keys = keys;
-        els
+        RenderedTrack {
+            items,
+            applied_offsets,
+            floating_overlay,
+        }
     }
 
     pub(super) fn pin_configs(&self) -> Vec<PinnedAppConfig> {
@@ -537,7 +889,7 @@ impl IslandUiView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_window_button(
+    fn render_window_button(
         &self,
         item: &TaskWindowItem,
         pinned: Option<PinnedAppConfig>,
@@ -545,7 +897,7 @@ impl IslandUiView {
         centered: bool,
         idle_style: InactiveCardStyle,
         typo: &Typography,
-        grabbed: bool,
+        anim: SlotAnim,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let hwnd_raw = item.hwnd_raw;
@@ -567,8 +919,11 @@ impl IslandUiView {
         let pressed_bg: Hsla = rgba(pal.pill_pressed_bg).into();
         let active_bg: Hsla = rgba(pal.pill_active_bg).into();
 
+        let is_floating = anim.floating_size.is_some();
         let icon_el = self.render_app_icon(&item.icon, &item.title, 24.0);
-        let sized = if centered {
+        let sized = if is_floating {
+            div().id(("win-item", hwnd_raw as usize)).size_full()
+        } else if centered {
             div()
                 .id(("win-item", hwnd_raw as usize))
                 .w(px(164.0))
@@ -597,91 +952,122 @@ impl IslandUiView {
             idle_base.bg(rgba(pal.card_background(idle_style)))
         };
 
+        let radius = self.card_radius();
+        let label_el = {
+            let label_wrap = div().flex_1().min_w_0();
+            let label_wrap =
+                if self.resolved_glass_theme() == crate::theme::GlassThemeKind::Clear {
+                    label_wrap
+                } else {
+                    label_wrap.overflow_hidden()
+                };
+            let pill_bg_rgba = if item.is_uac {
+                pal.uac_urgent_bg
+            } else if is_active {
+                pal.pill_active_bg
+            } else {
+                pal.card_background(idle_style)
+            };
+            // Account for the pill fill alpha (+ a small margin for the active under-glow).
+            let dst_alpha = ((pill_bg_rgba & 0xff) as f32 / 255.0)
+                + if is_active || item.is_uac { 0.03 } else { 0.0 };
+            label_wrap.child(self.crisp_label(
+                SharedString::from(item.title.clone()),
+                pal.text_primary,
+                typo,
+                dst_alpha,
+            ))
+        };
+
+        // When floating, keep the inner icon+label row pinned to resting `base_width` so
+        // dynamic lift/stretch expansion never changes Clear-mode label width (zero DirectXAtlas churn).
+        let row_body: AnyElement = if let Some((base_w, base_h)) = anim.floating_size {
+            div()
+                .w(px(base_w))
+                .h(px(base_h))
+                .px(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .child(icon_el)
+                .child(label_el)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .px(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .child(icon_el)
+                .child(label_el)
+                .into_any_element()
+        };
+
         styled
             .relative()
-            .h(px(self.card_height()))
-            .px(px(12.0))
-            .rounded(px(self.card_radius()))
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(pressed_bg))
-            .cursor_pointer()
+            .when(anim.offset_x.abs() > 1e-3, |this| {
+                this.left(px(anim.offset_x))
+            })
+            .when(!is_floating, |this| this.h(px(self.card_height())))
+            .rounded(px(radius))
+            .when(!is_floating, |this| {
+                this.hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(pressed_bg))
+                    .cursor_pointer()
+            })
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(9.0))
+            .justify_center()
             .overflow_hidden()
             .children(self.render_active_under_glow(is_active, item.is_uac, false))
-            .child(icon_el)
-            .child({
-                let label_wrap = div().flex_1().min_w_0();
-                let label_wrap =
-                    if self.resolved_glass_theme() == crate::theme::GlassThemeKind::Clear {
-                        label_wrap
-                    } else {
-                        label_wrap.overflow_hidden()
-                    };
-                let pill_bg_rgba = if item.is_uac {
-                    pal.uac_urgent_bg
-                } else if is_active {
-                    pal.pill_active_bg
-                } else {
-                    pal.card_background(idle_style)
-                };
-                // Account for the pill fill alpha (+ a small margin for the active under-glow).
-                let dst_alpha = ((pill_bg_rgba & 0xff) as f32 / 255.0)
-                    + if is_active || item.is_uac { 0.03 } else { 0.0 };
-                label_wrap.child(self.crisp_label(
-                    SharedString::from(item.title.clone()),
-                    pal.text_primary,
-                    typo,
-                    dst_alpha,
-                ))
-            })
+            .child(row_body)
             .child(self.render_window_indicator(is_active, item.is_uac, false))
-            .when(grabbed, |this| {
-                this.border_2()
-                    .border_color(rgba(pal.pill_grab_border))
-            })
-            .on_hover(cx.listener(move |view, hovered, _, _| {
-                if *hovered {
-                    if view.is_dragging() {
-                        return;
+            .children(render_landing_glow_overlay(anim.landing_glow, radius, pal))
+            .when(!is_floating, |this| {
+                this.on_hover(cx.listener(move |view, hovered, _, _| {
+                    if *hovered {
+                        if view.is_dragging() {
+                            return;
+                        }
+                        let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
+                        let target = view.build_preview_target(
+                            hover_key.clone(),
+                            std::slice::from_ref(&hover_window),
+                            hover_pin.clone(),
+                            hover_window.icon.as_ref(),
+                            anchor,
+                        );
+                        crate::taskbar::preview::hover_enter(target);
+                    } else {
+                        crate::taskbar::preview::hover_leave(&hover_key);
                     }
-                    let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
-                    let target = view.build_preview_target(
-                        hover_key.clone(),
-                        std::slice::from_ref(&hover_window),
-                        hover_pin.clone(),
-                        hover_window.icon.as_ref(),
-                        anchor,
-                    );
-                    crate::taskbar::preview::hover_enter(target);
-                } else {
-                    crate::taskbar::preview::hover_leave(&hover_key);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
-                    cx.stop_propagation();
-                    // Keep any open hover preview alive until `glass_menu` rasterizes and
-                    // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
-                    view.open_track_menu(
-                        menu_pin.clone(),
-                        std::slice::from_ref(&menu_window),
-                        Some(&slot_key),
-                        ev.position,
-                    );
-                }),
-            )
+                }))
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        // Keep any open hover preview alive until `glass_menu` rasterizes and
+                        // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
+                        view.open_track_menu(
+                            menu_pin.clone(),
+                            std::slice::from_ref(&menu_window),
+                            Some(&slot_key),
+                            ev.position,
+                        );
+                    }),
+                )
+            })
     }
 
-    pub(super) fn render_group_button(
+    fn render_group_button(
         &self,
         group: &TaskAppGroup,
         pinned: Option<PinnedAppConfig>,
         slot_key: SlotKey,
-        grabbed: bool,
+        anim: SlotAnim,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_multi = group.windows.len() > 1;
@@ -710,6 +1096,8 @@ impl IslandUiView {
         let group_elem_id = hasher.finish() as usize;
 
         let side = self.card_height();
+        let is_floating = anim.floating_size.is_some();
+        let radius = self.card_radius();
         let base = div().id(("app-group", group_elem_id));
         let mut btn = if group.has_uac {
             base.bg(rgba(pal.uac_urgent_bg))
@@ -725,57 +1113,63 @@ impl IslandUiView {
                 .border_color(gpui::transparent_black())
         }
         .relative()
-        .w(px(side))
-        .h(px(side))
-        .rounded(px(self.card_radius()))
+        .when(anim.offset_x.abs() > 1e-3, |this| {
+            this.left(px(anim.offset_x))
+        })
+        .when_else(
+            is_floating,
+            |this| this.size_full(),
+            |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
+        )
+        .rounded(px(radius))
         .overflow_hidden()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(pressed_bg))
-        .cursor_pointer()
+        .when(!is_floating, |this| {
+            this.hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(pressed_bg))
+                .cursor_pointer()
+        })
         .flex()
         .items_center()
         .justify_center()
-        .flex_shrink_0()
         .children(self.render_active_under_glow(is_active, group.has_uac, true))
         .child(icon_el)
         .child(self.render_window_indicator(is_active, group.has_uac, true))
-        .on_hover(cx.listener(move |view, hovered, _, _| {
-            if *hovered {
-                if view.is_dragging() {
-                    return;
+        .children(render_landing_glow_overlay(anim.landing_glow, radius, pal))
+        .when(!is_floating, |this| {
+            this.on_hover(cx.listener(move |view, hovered, _, _| {
+                if *hovered {
+                    if view.is_dragging() {
+                        return;
+                    }
+                    let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
+                    let target = view.build_preview_target(
+                        hover_key.clone(),
+                        &hover_windows,
+                        hover_pin.clone(),
+                        hover_icon.as_ref(),
+                        anchor,
+                    );
+                    crate::taskbar::preview::hover_enter(target);
+                } else {
+                    crate::taskbar::preview::hover_leave(&hover_key);
                 }
-                let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
-                let target = view.build_preview_target(
-                    hover_key.clone(),
-                    &hover_windows,
-                    hover_pin.clone(),
-                    hover_icon.as_ref(),
-                    anchor,
-                );
-                crate::taskbar::preview::hover_enter(target);
-            } else {
-                crate::taskbar::preview::hover_leave(&hover_key);
-            }
-        }))
-        .when(grabbed, |this| {
-            this.border_2()
-                .border_color(rgba(pal.pill_grab_border))
-        })
-        .on_mouse_up(
-            MouseButton::Right,
-            cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
-                cx.stop_propagation();
-                hover_tip::hide_now();
-                // Keep any open hover preview alive until `glass_menu` rasterizes and
-                // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
-                view.open_track_menu(
-                    menu_pin.clone(),
-                    &menu_windows,
-                    Some(&slot_key),
-                    ev.position,
-                );
-            }),
-        );
+            }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
+                    cx.stop_propagation();
+                    hover_tip::hide_now();
+                    // Keep any open hover preview alive until `glass_menu` rasterizes and
+                    // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
+                    view.open_track_menu(
+                        menu_pin.clone(),
+                        &menu_windows,
+                        Some(&slot_key),
+                        ev.position,
+                    );
+                }),
+            )
+        });
 
         if is_multi {
             btn = btn.child(

@@ -18,11 +18,14 @@ pub struct UiPalette {
 
     pub pill_active_bg: u32,
     pub pill_active_hover_bg: u32,
-    pub pill_grab_border: u32,
     pub pill_hover_bg: u32,
     pub pill_pressed_bg: u32,
     pub pill_idle_charcoal_bg: u32,
     pub pill_idle_mist_bg: u32,
+
+    pub drag_sheen_top: u32,
+    pub drag_sheen_bottom: u32,
+    pub drag_land_sheen: u32,
 
     pub right_capsule_bg: u32,
     pub right_capsule_border: u32,
@@ -79,11 +82,14 @@ impl UiPalette {
 
             pill_active_bg: 0xffffff18,
             pill_active_hover_bg: 0xffffff22,
-            pill_grab_border: 0xffffff40,
             pill_hover_bg: 0xffffff14,
             pill_pressed_bg: 0xffffff28,
             pill_idle_charcoal_bg: 0xffffff0c,
             pill_idle_mist_bg: 0xffffff06,
+
+            drag_sheen_top: 0xffffff2a,
+            drag_sheen_bottom: 0xffffff0c,
+            drag_land_sheen: 0xffffff2e,
 
             right_capsule_bg: 0xffffff12,
             right_capsule_border: 0xffffff18,
@@ -124,11 +130,14 @@ impl UiPalette {
 
             pill_active_bg: 0x0f172a2e,
             pill_active_hover_bg: 0x0f172a34,
-            pill_grab_border: 0xffffff28,
             pill_hover_bg: 0x0f172a21,
             pill_pressed_bg: 0x0f172a38,
             pill_idle_charcoal_bg: 0x0f172a18,
             pill_idle_mist_bg: 0x0f172a0b,
+
+            drag_sheen_top: 0xffffff26,
+            drag_sheen_bottom: 0xffffff08,
+            drag_land_sheen: 0xffffff28,
 
             right_capsule_bg: 0x0f172a24,
             right_capsule_border: 0xffffff14,
@@ -169,11 +178,14 @@ impl UiPalette {
 
             pill_active_bg: 0x0f172a14,
             pill_active_hover_bg: 0x0f172a1e,
-            pill_grab_border: 0x0f172a34,
             pill_hover_bg: 0x0f172a0e,
             pill_pressed_bg: 0x0f172a22,
             pill_idle_charcoal_bg: 0x0f172a09,
             pill_idle_mist_bg: 0x0f172a04,
+
+            drag_sheen_top: 0xffffff68,
+            drag_sheen_bottom: 0xffffff26,
+            drag_land_sheen: 0xffffff6c,
 
             right_capsule_bg: 0x0f172a0d,
             right_capsule_border: 0x0f172a14,
