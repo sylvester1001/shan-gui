@@ -1,0 +1,207 @@
+//! Startup background service wiring, 150ms UI poll loop, and optimistic click-focus updates.
+
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Timer};
+
+use super::{
+    IslandUiView,
+    focus::{PendingFocus, apply_focus_override, reconcile_pending_focus, snapshot_windows},
+    settings,
+};
+use crate::{
+    layout::{BarLayout, ResolvedGeometry},
+    taskbar::{
+        hover_tip,
+        menu::{take_bar_config_dirty, take_bar_menu_actions},
+        pinned::items_for_config,
+        preview,
+        sys_controls::{current_system_status, start_status_sampler},
+        tasks::{ClickOutcome, enumerate_taskbar_windows, stabilize_window_order},
+    },
+};
+
+impl IslandUiView {
+    #[cfg(target_os = "windows")]
+    pub(super) fn spawn_startup_tasks(
+        ui_hwnd_raw: isize,
+        layout: BarLayout,
+        geom: ResolvedGeometry,
+        cx: &mut Context<Self>,
+    ) {
+        if ui_hwnd_raw == 0 {
+            return;
+        }
+        let bar_phys = geom.bar_phys;
+        let corner_radius_phys = if layout.flush_bottom_left {
+            0
+        } else {
+            (layout.corner_radius * geom.scale_factor).round() as i32
+        };
+        // Configure HWND after `open_window` releases its `RefCell<App>` borrow so
+        // synchronous WM_SIZE/WM_MOVE callbacks don't hit `RefCell already borrowed`.
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(1)).await;
+            super::win32_host::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
+            crate::taskbar::fullscreen::register_ui_hwnd(ui_hwnd_raw);
+            crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
+            crate::taskbar::fullscreen::spawn_fullscreen_watcher();
+            if let Some(wa) = geom.target_workarea {
+                crate::taskbar::shell::shell_bar::takeover_bottom_taskbar(wa);
+            }
+            start_status_sampler(ui_hwnd_raw);
+            crate::taskbar::shell::tray_probe::spawn_tray_probe_once();
+            crate::taskbar::jumplist::warm_aumid_index_async();
+            crate::taskbar::menu::warm_host_async();
+            let _ = this.update(cx, |view, cx| {
+                view.refresh_windows();
+                view.refresh_system_status();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn spawn_poll_loop(cx: &mut Context<Self>) {
+        // Fallback poll for fullscreen yield + active polling for window list and system status.
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(150)).await;
+                let mut open_settings_req = false;
+                let mut settings_light_sync: Option<bool> = None;
+                let ok = this
+                    .update(cx, |view, cx| {
+                        use crate::diag;
+                        diag::ui_heartbeat(diag::UI_PHASE_POLL);
+                        let now_hidden = crate::taskbar::fullscreen::sync_with_detector(
+                            &view.fullscreen_detector,
+                        );
+                        let fs_resumed = view.fullscreen_hidden && !now_hidden;
+                        view.fullscreen_hidden = now_hidden;
+                        if view.fullscreen_hidden {
+                            hover_tip::hide_now();
+                            preview::hide_now();
+                            diag::ui_heartbeat(diag::UI_PHASE_IDLE);
+                            return;
+                        }
+                        let mut cfg_changed = view.config_watcher.poll();
+                        if take_bar_config_dirty() {
+                            cfg_changed |= view.config_watcher.reload_from_disk();
+                        }
+                        let actions = take_bar_menu_actions();
+                        if actions.quit {
+                            crate::taskbar::shell::shell_bar::restore_native_taskbar();
+                            cx.quit();
+                            return;
+                        }
+                        open_settings_req = actions.open_settings;
+                        if actions.toggle_takeover {
+                            crate::taskbar::shell::shell_bar::toggle_takeover(view.target_workarea);
+                        }
+                        if cfg_changed {
+                            view.pinned = items_for_config(view.config_watcher.config());
+                        }
+                        let sys_changed = view.refresh_system_status();
+                        let win_changed = view.refresh_windows();
+                        let search_open = crate::taskbar::shell::flyout::current_foreground_flyout()
+                            == crate::taskbar::shell::flyout::FLYOUT_SEARCH;
+                        let search_changed = search_open != view.search_open;
+                        if search_changed {
+                            view.search_open = search_open;
+                        }
+                        let light_theme = crate::taskbar::tasks::system_uses_light_theme();
+                        let sys_theme_changed = light_theme != view.light_theme;
+                        if sys_theme_changed {
+                            view.light_theme = light_theme;
+                        }
+                        let resolved_glass = view.resolved_glass_theme();
+                        let glass_theme_changed = resolved_glass != view.last_glass_theme;
+                        if glass_theme_changed {
+                            view.last_glass_theme = resolved_glass;
+                            crate::glass::bridge::publish_theme(resolved_glass);
+                        }
+                        let theme_changed = sys_theme_changed || glass_theme_changed;
+                        if (win_changed || theme_changed) && preview::is_open() {
+                            preview::sync_live(&view.windows, view.menu_look());
+                        }
+                        if cfg_changed || theme_changed {
+                            settings_light_sync = Some(crate::theme::resolve_settings_is_light(
+                                view.config_watcher.config().theme,
+                                view.light_theme,
+                            ));
+                        }
+                        diag::ui_heartbeat(diag::UI_PHASE_IDLE);
+                        if fs_resumed
+                            || cfg_changed
+                            || actions.toggle_takeover
+                            || sys_changed
+                            || win_changed
+                            || search_changed
+                            || theme_changed
+                        {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                if let Some(is_light) = settings_light_sync {
+                    let _ = cx.update(|cx| settings::sync_theme(is_light, cx));
+                }
+                if open_settings_req {
+                    let _ = cx.update(settings::open_or_focus);
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_system_status(&mut self) -> bool {
+        let next = current_system_status();
+        if next != self.sys_status {
+            self.sys_status = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn apply_click_optimistic(
+        &mut self,
+        hwnd_raw: isize,
+        outcome: ClickOutcome,
+    ) -> bool {
+        let expect_active = match outcome {
+            ClickOutcome::Activated => true,
+            ClickOutcome::Minimized => false,
+            ClickOutcome::Ignored => return false,
+        };
+        self.pending_focus = Some(PendingFocus {
+            hwnd_raw,
+            expect_active,
+            deadline: Instant::now() + Duration::from_millis(260),
+        });
+        apply_focus_override(&mut self.windows, hwnd_raw, expect_active);
+        let next_snap = snapshot_windows(&self.windows);
+        let changed = next_snap != self.last_snapshot;
+        if changed {
+            self.last_snapshot = next_snap;
+        }
+        changed
+    }
+
+    pub(super) fn refresh_windows(&mut self) -> bool {
+        let raw = enumerate_taskbar_windows(self.ui_hwnd_raw, &mut self.icon_cache);
+        let mut items = stabilize_window_order(&mut self.window_order, raw);
+        reconcile_pending_focus(&mut self.pending_focus, &mut items, Instant::now());
+        let next_snap = snapshot_windows(&items);
+
+        let changed = next_snap != self.last_snapshot;
+        if changed {
+            self.last_snapshot = next_snap;
+            self.windows = items;
+        }
+        changed
+    }
+}
