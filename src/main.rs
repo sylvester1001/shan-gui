@@ -5,6 +5,8 @@ mod bar_windows;
 mod broker;
 mod config;
 mod diag;
+#[cfg(windows)]
+mod dwrite;
 mod fonts;
 mod fs_watch;
 mod glass;

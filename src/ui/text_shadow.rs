@@ -19,24 +19,12 @@ use anyhow::{Context, Result};
 use gpui::{AnyElement, Bounds, Corners, IntoElement, RenderImage, SharedString, Styled, canvas, point, px, size};
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
-use windows::{
-    Win32::{
-        Graphics::DirectWrite::{
-            DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_DEFAULT,
-            DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-            DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TRIMMING,
-            DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-            DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteInlineObject,
-            IDWriteTextFormat, IDWriteTextLayout, IDWriteTextRenderer,
-        },
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
-    },
-    core::{BOOL, Interface, PCWSTR, implement, w},
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS,
 };
+
+use crate::dwrite::{self, FontPair, LayoutOptions, correct_alpha, unpack_rgba};
 
 /// Logical font size matching GPUI `.text_xs()` (`0.75rem` at 16px root).
 const DEFAULT_FONT_PX: f32 = 12.0;
@@ -208,7 +196,23 @@ thread_local! {
     static LABEL_CACHE: RefCell<BoundedLabelCache> =
         RefCell::new(BoundedLabelCache::new(MAX_CACHE_ENTRIES));
     static WIDTH_CACHE: RefCell<HashMap<WidthKey, f32>> = RefCell::new(HashMap::new());
-    static DRAW_CONTEXT: RefCell<Option<DrawContext>> = const { RefCell::new(None) };
+}
+
+fn shadow_font_pair(font: &ShadowFontSpec) -> FontPair<'_> {
+    FontPair {
+        latin_family: &font.latin_family,
+        latin_weight: font.latin_weight,
+        cjk_family: &font.cjk_family,
+        cjk_weight: font.cjk_weight,
+    }
+}
+
+fn dwrite_align(align: TextAlign) -> windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT {
+    match align {
+        TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+        TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    }
 }
 
 /// Measure intrinsic logical width of a single-line label (cached for 0-cost steady-state calls).
@@ -225,8 +229,20 @@ pub(super) fn measure_logical_width(text: &str, font: &ShadowFontSpec, scale: f3
     if let Some(hit) = WIDTH_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return hit;
     }
-    let measured = with_draw_context(|draw| {
-        let layout = draw.layout(text, font, scale, 10_000.0, TextAlign::Leading, false)?;
+    let size = font.font_px() * scale;
+    let measured = dwrite::with_context(|draw| {
+        let layout = draw.create_layout(
+            text,
+            shadow_font_pair(font),
+            LayoutOptions {
+                font_px: size,
+                max_width: 10_000.0,
+                max_height: size * 3.0,
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                no_wrap: true,
+                trim_ellipsis: false,
+            },
+        )?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut metrics) }.context("shadow text metrics")?;
         Ok((metrics.width / scale).ceil().max(1.0))
@@ -408,7 +424,8 @@ fn rasterize_shadowed_label(
     dst_alpha: f32,
 ) -> Result<CachedLabel> {
     let pad_phys = (PAD_LOG * scale).ceil() as i32;
-    let (content_w_phys, img_w, img_h, raw_mask, fg_mask) = with_draw_context(|draw| {
+    let size = font.font_px() * scale.max(1.0);
+    let (content_w_phys, img_w, img_h, raw_mask, fg_mask) = dwrite::with_context(|draw| {
         let unclipped = max_w_phys == 0 && align != TextAlign::Center;
         let layout_w = if unclipped {
             10_000.0
@@ -417,7 +434,18 @@ fn rasterize_shadowed_label(
         };
         let layout_align = if unclipped { TextAlign::Leading } else { align };
         let trim_ellipsis = !unclipped && align != TextAlign::Center;
-        let layout = draw.layout(text, font, scale, layout_w, layout_align, trim_ellipsis)?;
+        let layout = draw.create_layout(
+            text,
+            shadow_font_pair(font),
+            LayoutOptions {
+                font_px: size,
+                max_width: layout_w,
+                max_height: size * 3.0,
+                align: dwrite_align(layout_align),
+                no_wrap: true,
+                trim_ellipsis,
+            },
+        )?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut metrics) }.context("shadow layout metrics")?;
 
@@ -440,20 +468,8 @@ fn rasterize_shadowed_label(
         let mut raw_mask = vec![0.0f32; (img_w * img_h) as usize];
         let mut fg_mask = vec![0.0f32; (img_w * img_h) as usize];
 
-        let renderer: IDWriteTextRenderer = MaskRenderer.into();
         let (r, g, b, a_col) = unpack_rgba(color);
-        let ctx = MaskPaintCtx {
-            raw_mask: raw_mask.as_mut_ptr(),
-            fg_mask: fg_mask.as_mut_ptr(),
-            width: img_w,
-            height: img_h,
-            r,
-            g,
-            b,
-            a_scale: a_col as f32 / 255.0,
-            factory: draw.factory2.clone(),
-            renderer: renderer.clone(),
-        };
+        let a_scale = a_col as f32 / 255.0;
 
         // Re-align inside the tight `content_w` texture box:
         // for clipped trailing alignment, shift the layout origin left so right edge lands at `pad + content_w`.
@@ -463,16 +479,34 @@ fn rasterize_shadowed_label(
         };
         let draw_y = pad_phys as f32 + ((h_phys as f32 - metrics.height) * 0.5).round();
 
-        unsafe {
-            layout
-                .Draw(
-                    Some((&raw const ctx).cast()),
-                    &renderer,
-                    draw_x.round(),
-                    draw_y.round(),
-                )
-                .context("draw shadowed text mask")?;
-        }
+        draw.rasterize_glyph_runs(
+            &layout,
+            draw_x.round(),
+            draw_y.round(),
+            false,
+            true,
+            &mut |left, top, tex_w, tex_h, alpha| {
+                for row in 0..tex_h {
+                    for col in 0..tex_w {
+                        let raw_u8 = alpha[(row * tex_w + col) as usize];
+                        if raw_u8 == 0 {
+                            continue;
+                        }
+                        let px = left + col;
+                        let py = top + row;
+                        if px < 0 || py < 0 || px >= img_w || py >= img_h {
+                            continue;
+                        }
+                        let idx = (py * img_w + px) as usize;
+                        let raw_f = raw_u8 as f32 / 255.0;
+                        let fg_f = correct_alpha(raw_f, r, g, b) * a_scale;
+                        // Porter-Duff union for adjacent/overlapping glyph runs.
+                        raw_mask[idx] = raw_mask[idx] + raw_f * (1.0 - raw_mask[idx]);
+                        fg_mask[idx] = fg_mask[idx] + fg_f * (1.0 - fg_mask[idx]);
+                    }
+                }
+            },
+        )?;
         Ok((content_w, img_w, img_h, raw_mask, fg_mask))
     })?;
 
@@ -844,358 +878,6 @@ fn separable_gaussian_blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f
         }
     }
     dst
-}
-
-fn with_draw_context<T>(f: impl FnOnce(&DrawContext) -> Result<T>) -> Result<T> {
-    DRAW_CONTEXT.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(DrawContext::new()?);
-        }
-        f(guard.as_ref().expect("DrawContext initialized"))
-    })
-}
-
-struct DrawContext {
-    factory: IDWriteFactory,
-    factory2: IDWriteFactory2,
-    format: IDWriteTextFormat,
-}
-
-impl DrawContext {
-    fn new() -> Result<Self> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let factory: IDWriteFactory =
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).context("DirectWrite factory")?;
-            let factory2: IDWriteFactory2 = factory.cast().context("DirectWrite 2")?;
-            let format = factory
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT(400),
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    DEFAULT_FONT_PX,
-                    w!("zh-CN"),
-                )
-                .context("text format")?;
-            format
-                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
-                .context("paragraph alignment")?;
-            format
-                .SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)
-                .context("no wrap")?;
-            Ok(Self {
-                factory,
-                factory2,
-                format,
-            })
-        }
-    }
-
-    fn layout(
-        &self,
-        text: &str,
-        font: &ShadowFontSpec,
-        scale: f32,
-        max_width: f32,
-        align: TextAlign,
-        trim_ellipsis: bool,
-    ) -> Result<IDWriteTextLayout> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let size = font.font_px() * scale.max(1.0);
-        unsafe {
-            let layout = self
-                .factory
-                .CreateTextLayout(&wide, &self.format, max_width.max(1.0), size * 3.0)
-                .context("shadow text layout")?;
-            let all = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: wide.len() as u32,
-            };
-            layout
-                .SetTextAlignment(match align {
-                    TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                    TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                    TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-                })
-                .context("text alignment")?;
-            layout.SetFontSize(size, all).context("font size")?;
-            apply_fonts(&layout, text, font)?;
-            if trim_ellipsis {
-                let ellipsis = self
-                    .factory
-                    .CreateEllipsisTrimmingSign(&layout)
-                    .context("ellipsis sign")?;
-                let trimming = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                layout
-                    .SetTrimming(&trimming, Some(&ellipsis))
-                    .context("set trimming")?;
-            }
-            Ok(layout)
-        }
-    }
-}
-
-struct MaskPaintCtx {
-    raw_mask: *mut f32,
-    fg_mask: *mut f32,
-    width: i32,
-    height: i32,
-    r: u32,
-    g: u32,
-    b: u32,
-    a_scale: f32,
-    factory: IDWriteFactory2,
-    renderer: IDWriteTextRenderer,
-}
-
-#[implement(IDWriteTextRenderer)]
-struct MaskRenderer;
-
-impl windows::Win32::Graphics::DirectWrite::IDWritePixelSnapping_Impl for MaskRenderer_Impl {
-    fn IsPixelSnappingDisabled(&self, _: *const core::ffi::c_void) -> windows::core::Result<BOOL> {
-        Ok(false.into())
-    }
-
-    fn GetCurrentTransform(
-        &self,
-        _: *const core::ffi::c_void,
-        transform: *mut windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX,
-    ) -> windows::core::Result<()> {
-        unsafe {
-            *transform = windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX {
-                m11: 1.0,
-                m12: 0.0,
-                m21: 0.0,
-                m22: 1.0,
-                dx: 0.0,
-                dy: 0.0,
-            };
-        }
-        Ok(())
-    }
-
-    fn GetPixelsPerDip(&self, _: *const core::ffi::c_void) -> windows::core::Result<f32> {
-        Ok(1.0)
-    }
-}
-
-impl windows::Win32::Graphics::DirectWrite::IDWriteTextRenderer_Impl for MaskRenderer_Impl {
-    fn DrawGlyphRun(
-        &self,
-        clientdrawingcontext: *const core::ffi::c_void,
-        baselineoriginx: f32,
-        baselineoriginy: f32,
-        _measuringmode: windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE,
-        glyphrun: *const DWRITE_GLYPH_RUN,
-        _glyphrundescription: *const windows::Win32::Graphics::DirectWrite::DWRITE_GLYPH_RUN_DESCRIPTION,
-        _clientdrawingeffect: windows::core::Ref<'_, windows::core::IUnknown>,
-    ) -> windows::core::Result<()> {
-        if glyphrun.is_null() || clientdrawingcontext.is_null() {
-            return Ok(());
-        }
-        let ctx = unsafe { &*(clientdrawingcontext as *const MaskPaintCtx) };
-        let run = unsafe { &*glyphrun };
-        if run.glyphCount == 0 {
-            return Ok(());
-        }
-        stamp_masks(
-            ctx,
-            baselineoriginx,
-            baselineoriginy.round(),
-            glyphrun,
-        )
-    }
-
-    fn DrawUnderline(
-        &self,
-        _: *const core::ffi::c_void,
-        _: f32,
-        _: f32,
-        _: *const windows::Win32::Graphics::DirectWrite::DWRITE_UNDERLINE,
-        _: windows::core::Ref<'_, windows::core::IUnknown>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn DrawStrikethrough(
-        &self,
-        _: *const core::ffi::c_void,
-        _: f32,
-        _: f32,
-        _: *const windows::Win32::Graphics::DirectWrite::DWRITE_STRIKETHROUGH,
-        _: windows::core::Ref<'_, windows::core::IUnknown>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn DrawInlineObject(
-        &self,
-        clientdrawingcontext: *const core::ffi::c_void,
-        originx: f32,
-        originy: f32,
-        inlineobject: windows::core::Ref<'_, IDWriteInlineObject>,
-        issideways: BOOL,
-        isrighttoleft: BOOL,
-        clientdrawingeffect: windows::core::Ref<'_, windows::core::IUnknown>,
-    ) -> windows::core::Result<()> {
-        if clientdrawingcontext.is_null() {
-            return Ok(());
-        }
-        if let Some(obj) = inlineobject.as_ref() {
-            let ctx = unsafe { &*(clientdrawingcontext as *const MaskPaintCtx) };
-            unsafe {
-                obj.Draw(
-                    Some(clientdrawingcontext),
-                    &ctx.renderer,
-                    originx,
-                    originy,
-                    issideways.as_bool(),
-                    isrighttoleft.as_bool(),
-                    clientdrawingeffect.as_ref(),
-                )?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn stamp_masks(
-    ctx: &MaskPaintCtx,
-    x: f32,
-    y: f32,
-    run: *const DWRITE_GLYPH_RUN,
-) -> windows::core::Result<()> {
-    let analysis = unsafe {
-        ctx.factory.CreateGlyphRunAnalysis(
-            run,
-            None,
-            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-            DWRITE_MEASURING_MODE_NATURAL,
-            DWRITE_GRID_FIT_MODE_DEFAULT,
-            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-            x,
-            y,
-        )?
-    };
-    let bounds = unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) }?;
-    let tex_w = bounds.right - bounds.left;
-    let tex_h = bounds.bottom - bounds.top;
-    if tex_w <= 0 || tex_h <= 0 {
-        return Ok(());
-    }
-    let mut alpha = vec![0u8; (tex_w * tex_h) as usize];
-    unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, &mut alpha) }?;
-
-    let len = (ctx.width * ctx.height) as usize;
-    let raw_slice = unsafe { std::slice::from_raw_parts_mut(ctx.raw_mask, len) };
-    let fg_slice = unsafe { std::slice::from_raw_parts_mut(ctx.fg_mask, len) };
-
-    for row in 0..tex_h {
-        for col in 0..tex_w {
-            let raw_u8 = alpha[(row * tex_w + col) as usize];
-            if raw_u8 == 0 {
-                continue;
-            }
-            let px = bounds.left + col;
-            let py = bounds.top + row;
-            if px < 0 || py < 0 || px >= ctx.width || py >= ctx.height {
-                continue;
-            }
-            let idx = (py * ctx.width + px) as usize;
-            let raw_f = raw_u8 as f32 / 255.0;
-            let fg_f = correct_alpha(raw_f, ctx.r, ctx.g, ctx.b) * ctx.a_scale;
-            // Porter-Duff union for adjacent/overlapping glyph runs.
-            raw_slice[idx] = raw_slice[idx] + raw_f * (1.0 - raw_slice[idx]);
-            fg_slice[idx] = fg_slice[idx] + fg_f * (1.0 - fg_slice[idx]);
-        }
-    }
-    Ok(())
-}
-
-fn apply_fonts(layout: &IDWriteTextLayout, text: &str, font: &ShadowFontSpec) -> Result<()> {
-    let latin: Vec<u16> = font.latin_family.encode_utf16().chain(Some(0)).collect();
-    let cjk: Vec<u16> = font.cjk_family.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        for (start, len, ascii) in utf16_runs(text) {
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: start,
-                length: len,
-            };
-            let face = if ascii { &latin } else { &cjk };
-            let weight = if ascii {
-                font.latin_weight
-            } else {
-                font.cjk_weight
-            };
-            layout
-                .SetFontFamilyName(PCWSTR(face.as_ptr()), range)
-                .context("font family")?;
-            layout
-                .SetFontWeight(DWRITE_FONT_WEIGHT(weight), range)
-                .context("font weight")?;
-        }
-    }
-    Ok(())
-}
-
-fn utf16_runs(text: &str) -> Vec<(u32, u32, bool)> {
-    let mut runs = Vec::new();
-    let mut start = 0u32;
-    let mut index = 0u32;
-    let mut current: Option<bool> = None;
-    for ch in text.chars() {
-        let ascii = ch.is_ascii();
-        let len = ch.len_utf16() as u32;
-        if current.is_some_and(|prev| prev != ascii) {
-            runs.push((start, index - start, current.unwrap_or(true)));
-            start = index;
-        }
-        current = Some(ascii);
-        index += len;
-    }
-    if let Some(ascii) = current {
-        runs.push((start, index - start, ascii));
-    }
-    runs
-}
-
-// Matches GPUI's Windows DirectWrite shader (`alpha_correction.hlsl`, gamma = 1.8).
-const GAMMA_RATIOS_1_8: [f32; 4] = [
-    0.1469 / 4.0,
-    -0.8911 / 4.0,
-    1.4644 / 4.0,
-    -0.3234 / 4.0,
-];
-const GRAYSCALE_ENHANCED_CONTRAST: f32 = 0.5;
-
-fn correct_alpha(sample: f32, r: u32, g: u32, b: u32) -> f32 {
-    let rf = r as f32 / 255.0;
-    let gf = g as f32 / 255.0;
-    let bf = b as f32 / 255.0;
-    let brightness = 0.30 * rf + 0.59 * gf + 0.11 * bf;
-    let contrast_mult = (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
-    let k = GRAYSCALE_ENHANCED_CONTRAST * contrast_mult;
-    let contrasted = sample * (k + 1.0) / (sample * k + 1.0);
-    let gr = GAMMA_RATIOS_1_8;
-    let brightness_adj = gr[0] * brightness + gr[1];
-    let correction = brightness_adj * contrasted + (gr[2] * brightness + gr[3]);
-    (contrasted + contrasted * (1.0 - contrasted) * correction).clamp(0.0, 1.0)
-}
-
-fn unpack_rgba(rgba: u32) -> (u32, u32, u32, u32) {
-    (
-        (rgba >> 24) & 0xff,
-        (rgba >> 16) & 0xff,
-        (rgba >> 8) & 0xff,
-        rgba & 0xff,
-    )
 }
 
 #[cfg(test)]
