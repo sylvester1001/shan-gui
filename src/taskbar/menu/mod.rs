@@ -3,15 +3,13 @@
 mod bar_menu;
 mod glass_menu;
 mod hit;
-pub(crate) mod place;
 pub(crate) mod popup;
-pub(crate) mod text;
 mod window_menu;
 
 pub use bar_menu::{
     mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions,
 };
-pub use place::MenuAnchor;
+pub use crate::taskbar::popup::MenuAnchor;
 pub use window_menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 
 pub(crate) fn is_open() -> bool {

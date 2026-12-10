@@ -51,7 +51,7 @@ use windows::{
     core::{GUID, Interface, PCWSTR, w},
 };
 
-use crate::taskbar::preview::PreviewIcon;
+use crate::taskbar::popup::IconBitmap;
 use crate::win32::{
     com::{ComGuard, read_prop_string},
     icon::{hbitmap_to_bgra, hicon_to_bgra},
@@ -123,7 +123,7 @@ pub enum JumpIconSpec {
 #[derive(Clone)]
 pub struct JumpListItem {
     pub title: String,
-    pub icon: Option<PreviewIcon>,
+    pub icon: Option<IconBitmap>,
     /// Populated when the icon was not yet in `ICON_CACHE` and deferred for async fill-in.
     pub icon_spec: Option<JumpIconSpec>,
     pub target: JumpLaunchTarget,
@@ -149,13 +149,13 @@ struct CachedJumpList {
 }
 
 static JUMP_CACHE: OnceLock<Mutex<HashMap<String, CachedJumpList>>> = OnceLock::new();
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<PreviewIcon>>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<IconBitmap>>>> = OnceLock::new();
 
 fn jump_cache() -> &'static Mutex<HashMap<String, CachedJumpList>> {
     JUMP_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn icon_cache() -> &'static Mutex<HashMap<String, Option<PreviewIcon>>> {
+fn icon_cache() -> &'static Mutex<HashMap<String, Option<IconBitmap>>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1113,7 +1113,7 @@ fn load_shell_link_from_stream(
 
 /// Pure in-memory O(1) lookup in `ICON_CACHE` for a `JumpIconSpec` (never touches disk or Shell).
 /// Returns `Some(cached_result)` on hit (including cached `None`), or `None` on cache miss.
-fn try_cached_icon(spec: &JumpIconSpec) -> Option<Option<PreviewIcon>> {
+fn try_cached_icon(spec: &JumpIconSpec) -> Option<Option<IconBitmap>> {
     let key = match spec {
         JumpIconSpec::Resource {
             icon_path,
@@ -1143,7 +1143,7 @@ fn try_cached_icon(spec: &JumpIconSpec) -> Option<Option<PreviewIcon>> {
 fn resolve_or_defer_icon(
     spec: JumpIconSpec,
     resolve_icons_now: bool,
-) -> (Option<PreviewIcon>, Option<JumpIconSpec>) {
+) -> (Option<IconBitmap>, Option<JumpIconSpec>) {
     if let Some(cached) = try_cached_icon(&spec) {
         return (cached, None);
     }
@@ -1156,7 +1156,7 @@ fn resolve_or_defer_icon(
 
 /// Resolves a deferred [`JumpIconSpec`] on a background COM STA thread, populating `ICON_CACHE`
 /// so subsequent menu opens receive the icon synchronously on frame 0.
-pub fn resolve_jump_icon(spec: &JumpIconSpec) -> Option<PreviewIcon> {
+pub fn resolve_jump_icon(spec: &JumpIconSpec) -> Option<IconBitmap> {
     if let Some(cached) = try_cached_icon(spec) {
         return cached;
     }
@@ -1207,7 +1207,7 @@ pub fn resolve_jump_icon(spec: &JumpIconSpec) -> Option<PreviewIcon> {
     }
 }
 
-fn extract_shell_item_icon(item: &IShellItem, cache_key: &str) -> Option<PreviewIcon> {
+fn extract_shell_item_icon(item: &IShellItem, cache_key: &str) -> Option<IconBitmap> {
     if !cache_key.is_empty() {
         if let Ok(cache) = icon_cache().lock() {
             if let Some(hit) = cache.get(cache_key) {
@@ -1221,7 +1221,7 @@ fn extract_shell_item_icon(item: &IShellItem, cache_key: &str) -> Option<Preview
             let hbmp = factory
                 .GetImage(SIZE { cx: 32, cy: 32 }, SIIGBF_ICONONLY)
                 .ok()?;
-            let res = hbitmap_to_bgra(hbmp).map(|(w, h, bgra)| PreviewIcon {
+            let res = hbitmap_to_bgra(hbmp).map(|(w, h, bgra)| IconBitmap {
                 width: w,
                 height: h,
                 bgra: Arc::new(bgra),
@@ -1329,7 +1329,7 @@ fn attr_icon_spec(path: &str, is_dir: bool) -> (String, String, windows::Win32::
 }
 
 #[cfg(test)]
-fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Option<PreviewIcon> {
+fn icon_for_path(path: &str, explicit_icon: Option<&str>, icon_index: i32) -> Option<IconBitmap> {
     icon_for_path_with_hint(path, explicit_icon, icon_index, None)
 }
 
@@ -1338,7 +1338,7 @@ fn icon_for_path_with_hint(
     explicit_icon: Option<&str>,
     icon_index: i32,
     is_dir_hint: Option<bool>,
-) -> Option<PreviewIcon> {
+) -> Option<IconBitmap> {
     enum Lookup {
         Resource(String, i32),
         RealPath(String),
@@ -1426,7 +1426,7 @@ fn resolve_icon_resource_path(raw: &str) -> Option<String> {
     Path::new(&found).is_file().then_some(found)
 }
 
-fn extract_resource_icon(file_path: &str, index: i32) -> Option<PreviewIcon> {
+fn extract_resource_icon(file_path: &str, index: i32) -> Option<IconBitmap> {
     let wide = encode_wide(file_path);
     unsafe {
         let mut small = HICON::default();
@@ -1443,7 +1443,7 @@ fn extract_resource_icon(file_path: &str, index: i32) -> Option<PreviewIcon> {
         }
         // Prefer 32px icon for crisp bilinear downscale at 150%+ DPI; fall back to 16px small.
         let chosen = if !large.is_invalid() { large } else { small };
-        let res = hicon_to_bgra(chosen).map(|(w, h, bgra)| PreviewIcon {
+        let res = hicon_to_bgra(chosen).map(|(w, h, bgra)| IconBitmap {
             width: w,
             height: h,
             bgra: Arc::new(bgra),
@@ -1462,7 +1462,7 @@ fn extract_shell_file_icon_with(
     lookup_str: &str,
     attrs: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
     flags: windows::Win32::UI::Shell::SHGFI_FLAGS,
-) -> Option<PreviewIcon> {
+) -> Option<IconBitmap> {
     let wide = encode_wide(lookup_str);
     unsafe {
         let mut shfi = SHFILEINFOW::default();
@@ -1476,7 +1476,7 @@ fn extract_shell_file_icon_with(
         if ok == 0 || shfi.hIcon.is_invalid() {
             None
         } else {
-            let res = hicon_to_bgra(shfi.hIcon).map(|(w, h, bgra)| PreviewIcon {
+            let res = hicon_to_bgra(shfi.hIcon).map(|(w, h, bgra)| IconBitmap {
                 width: w,
                 height: h,
                 bgra: Arc::new(bgra),

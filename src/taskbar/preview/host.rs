@@ -64,7 +64,10 @@ use windows::{
 use crate::config::{BarConfig, PinnedAppConfig};
 use crate::glass::bridge::{self, HoverGlowTarget, PlateRequest};
 use crate::layout::PhysRect;
-use crate::taskbar::menu::place::{MenuAnchor, inflate};
+use crate::taskbar::popup::{
+    IconBitmap,
+    place::{MenuAnchor, inflate},
+};
 use crate::taskbar::menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 use crate::taskbar::tasks::{WindowAction, activate_window_foreground, perform_action};
 use crate::theme::MenuLook;
@@ -73,7 +76,7 @@ use super::layout::{
     LocalRect, PreviewHit, PreviewLayout, PreviewMode, compute_layout, cursor_in_bridge_zone,
     fit_thumbnail_rect, hit_test,
 };
-use super::render::{PreviewIcon, RenderItem, rasterize_preview};
+use super::render::{RenderItem, rasterize_preview};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_COMMAND: u32 = WM_APP + 0x31;
@@ -94,7 +97,7 @@ pub struct PreviewWindow {
     pub hwnd_raw: isize,
     pub title: String,
     pub is_active: bool,
-    pub icon: Option<PreviewIcon>,
+    pub icon: Option<IconBitmap>,
 }
 
 /// Decoupled description of a taskbar slot or dock group to preview.
@@ -115,7 +118,7 @@ pub(super) enum PreviewCommand {
     HoverLeave(String),
     ToggleClick(PreviewTarget),
     SyncLive {
-        windows: Vec<(isize, String, bool, Option<PreviewIcon>)>,
+        windows: Vec<(isize, String, bool, Option<IconBitmap>)>,
         look: MenuLook,
     },
     HideNow,
@@ -1195,7 +1198,7 @@ fn close_window_in_preview(state: &mut HostState, idx: usize) {
 
 fn sync_live_windows(
     state: &mut HostState,
-    live: &[(isize, String, bool, Option<PreviewIcon>)],
+    live: &[(isize, String, bool, Option<IconBitmap>)],
     look: MenuLook,
 ) {
     let Some(active) = state.active.as_ref() else {

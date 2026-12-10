@@ -7,6 +7,7 @@ pub mod menu;
 pub mod pinned;
 pub mod pins;
 pub mod plugin;
+pub(crate) mod popup;
 pub mod preview;
 pub mod shell_bar;
 pub mod status_glyphs;

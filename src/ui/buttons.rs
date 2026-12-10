@@ -722,14 +722,14 @@ impl IslandUiView {
         let app_icon = windows
             .first()
             .and_then(|w| w.icon.as_ref())
-            .and_then(crate::taskbar::preview::icon_from_render_image)
+            .and_then(crate::taskbar::popup::icon_from_render_image)
             .or_else(|| {
                 pinned
                     .as_ref()
                     .and_then(|p| self.pin_item(&p.id))
                     .and_then(|item| item.icon)
                     .as_ref()
-                    .and_then(crate::taskbar::preview::icon_from_render_image)
+                    .and_then(crate::taskbar::popup::icon_from_render_image)
             });
         request_app_context_menu(
             AppContextMenu {

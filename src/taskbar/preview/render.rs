@@ -5,9 +5,10 @@
 //! and minimized-window icon fallbacks into a transparent bitmap uploaded to the
 //! shared `GlassPlate` D3D11 swap chain.
 
-use std::sync::Arc;
-
-use crate::taskbar::menu::text::{self, LabelPaint};
+use crate::taskbar::popup::{
+    IconBitmap,
+    text::{self, LabelPaint},
+};
 use crate::theme::Material;
 use crate::ui::text_shadow::composite_clear_text_layer_bgra;
 use crate::fonts::MenuFonts;
@@ -16,19 +17,11 @@ use super::layout::{
     FALLBACK_ICON_SIZE_LOGICAL, LocalRect, PreviewHit, PreviewLayout, PreviewMode,
 };
 
-/// Straight-alpha BGRA icon bitmap extracted once from `gpui::RenderImage`.
-#[derive(Clone)]
-pub struct PreviewIcon {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Arc<Vec<u8>>,
-}
-
 /// Minimal per-window visual data needed to rasterize the preview overlay.
 #[derive(Clone)]
 pub struct RenderItem<'a> {
     pub title: &'a str,
-    pub icon: Option<&'a PreviewIcon>,
+    pub icon: Option<&'a IconBitmap>,
     /// True when a live DWM thumbnail window is currently covering the thumbnail well.
     pub has_live_thumb: bool,
 }
@@ -394,7 +387,7 @@ fn blit_icon_bilinear(
     pixels: &mut [u32],
     width: i32,
     height: i32,
-    icon: &PreviewIcon,
+    icon: &IconBitmap,
     dst: LocalRect,
     opacity: f32,
 ) {

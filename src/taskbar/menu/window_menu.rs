@@ -16,14 +16,13 @@ use windows::core::PCWSTR;
 
 use super::bar_menu::mark_bar_config_dirty;
 use super::glass_menu::{self, GlassRow, MenuIcon};
-use super::place::MenuAnchor;
+use crate::taskbar::popup::{IconBitmap, MenuAnchor};
 use crate::config::{BarConfig, PinnedAppConfig};
 use crate::taskbar::jumplist::{self, JumpLaunchTarget};
 use crate::taskbar::pins::{
     TrackMenuAction, apply_pin, apply_unpin, can_launch, preview_window_menu_actions,
     track_menu_actions,
 };
-use crate::taskbar::preview::PreviewIcon;
 use crate::taskbar::tasks::{
     WindowAction, clear_last_external_fg, perform_action, set_last_external_fg,
 };
@@ -45,7 +44,7 @@ pub struct AppContextMenu {
     pub launch: Option<PinnedAppConfig>,
     pub windows: Vec<(isize, String, bool)>,
     pub app_name: String,
-    pub app_icon: Option<PreviewIcon>,
+    pub app_icon: Option<IconBitmap>,
     pub aumid: Option<String>,
     pub exe_path: Option<String>,
     pub kind: ContextMenuKind,
@@ -165,7 +164,7 @@ fn append_track_actions(
     plan: &[TrackMenuAction],
     windows: &[(isize, String, bool)],
     app_name: &str,
-    app_icon: Option<&PreviewIcon>,
+    app_icon: Option<&IconBitmap>,
 ) {
     for &action in plan {
         if action == TrackMenuAction::Separator {
@@ -183,7 +182,7 @@ fn planned_row(
     action: TrackMenuAction,
     windows: &[(isize, String, bool)],
     app_name: &str,
-    app_icon: Option<&PreviewIcon>,
+    app_icon: Option<&IconBitmap>,
 ) -> GlassRow {
     match action {
         TrackMenuAction::RestoreOrMaximize => {

@@ -11,27 +11,11 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 
+use crate::taskbar::popup::icon_from_render_image;
 use crate::taskbar::tasks::TaskWindowItem;
 use crate::theme::MenuLook;
 
 pub use host::{PreviewTarget, PreviewWindow};
-pub use render::PreviewIcon;
-
-/// Extracts a straight-alpha BGRA [`PreviewIcon`] from a cached GPUI `RenderImage`.
-pub fn icon_from_render_image(image: &Arc<RenderImage>) -> Option<PreviewIcon> {
-    let size = image.size(0);
-    let w = size.width.0.max(0) as u32;
-    let h = size.height.0.max(0) as u32;
-    let bytes = image.as_bytes(0)?;
-    if w == 0 || h == 0 || bytes.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
-        return None;
-    }
-    Some(PreviewIcon {
-        width: w,
-        height: h,
-        bgra: Arc::new(bytes.to_vec()),
-    })
-}
 
 /// Converts taskbar window items into [`PreviewWindow`] entries for [`PreviewTarget`].
 pub fn preview_windows_from_tasks(

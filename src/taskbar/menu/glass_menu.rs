@@ -44,12 +44,14 @@ use windows::{
 
 use crate::diag;
 use super::hit::{HitRow, RowKind, hover_row};
-use super::place::{MenuAnchor, gap_px, inflate, place_menu};
 use super::popup::{claim_menu_token, is_current_token, release_menu_token};
-use super::text::{self, LabelPaint};
 use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
-use crate::taskbar::preview::PreviewIcon;
+use crate::taskbar::popup::{
+    IconBitmap,
+    place::{MenuAnchor, gap_px, inflate, place_menu},
+    text::{self, LabelPaint},
+};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_OPEN_MENU: u32 = WM_APP + 0x21;
@@ -75,7 +77,7 @@ struct IconJob {
 struct IconUpdate {
     token: u64,
     row_index: usize,
-    icon: Option<PreviewIcon>,
+    icon: Option<IconBitmap>,
 }
 
 type LazyMenuBuilder =
@@ -98,7 +100,7 @@ struct OpenRequest {
 
 #[derive(Clone)]
 pub(super) enum MenuIcon {
-    Bitmap(PreviewIcon),
+    Bitmap(IconBitmap),
     /// Fixed-width icon slot reserved while the Jump List icon resolves asynchronously.
     Pending(JumpIconSpec),
     Pin,
@@ -1489,7 +1491,7 @@ fn blit_icon_bilinear(
     pixels: &mut [u32],
     width: i32,
     height: i32,
-    icon: &PreviewIcon,
+    icon: &IconBitmap,
     dst_x: i32,
     dst_y: i32,
     dst_w: i32,
@@ -2182,7 +2184,7 @@ mod tests {
             GlassRow::separator(),
             GlassRow::item_with_icon(1, "关闭窗口", true, false, Some(MenuIcon::Close)),
         ];
-        let dummy_bmp = PreviewIcon {
+        let dummy_bmp = IconBitmap {
             width: 16,
             height: 16,
             bgra: std::sync::Arc::new(vec![255u8; 16 * 16 * 4]),
@@ -2209,7 +2211,7 @@ mod tests {
         let material = crate::theme::menu_material(crate::theme::GlassThemeKind::Clear);
         assert!(material.text_shadow, "LightClear must exercise Clear Gaussian text shadow");
 
-        let bmp = PreviewIcon {
+        let bmp = IconBitmap {
             width: 16,
             height: 16,
             bgra: std::sync::Arc::new(

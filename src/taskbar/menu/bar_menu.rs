@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::glass_menu::{self, GlassRow};
-use super::place::MenuAnchor;
+use crate::taskbar::popup::MenuAnchor;
 use crate::theme::MenuLook;
 
 static BAR_CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
