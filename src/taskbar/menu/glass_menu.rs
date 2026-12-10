@@ -42,7 +42,7 @@ use windows::{
     core::w,
 };
 
-use super::diag;
+use crate::diag;
 use super::hit::{HitRow, RowKind, hover_row};
 use super::place::{MenuAnchor, gap_px, inflate, place_menu};
 use super::popup::{claim_menu_token, is_current_token, release_menu_token};

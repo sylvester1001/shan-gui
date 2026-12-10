@@ -186,7 +186,7 @@ impl IslandUiView {
                 let mut settings_light_sync: Option<bool> = None;
                 let ok = this
                     .update(cx, |view, cx| {
-                        use crate::taskbar::menu::diag;
+                        use crate::diag;
                         diag::ui_heartbeat(diag::UI_PHASE_POLL);
                         let now_hidden = crate::taskbar::fullscreen::sync_with_detector(
                             &view.fullscreen_detector,
@@ -645,7 +645,7 @@ impl IslandUiView {
     }
 
     fn run_slot_action(&mut self, action: SlotAction, anchor: MenuAnchor, cx: &mut Context<Self>) {
-        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_INPUT);
+        crate::diag::ui_heartbeat(crate::diag::UI_PHASE_INPUT);
         match action {
             SlotAction::Launch(app) => {
                 preview::hide_now();
@@ -674,7 +674,7 @@ impl IslandUiView {
                 preview::toggle_from_click(target);
             }
         }
-        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_IDLE);
+        crate::diag::ui_heartbeat(crate::diag::UI_PHASE_IDLE);
     }
 
     pub(super) fn is_dragging(&self) -> bool {
@@ -792,7 +792,7 @@ impl IslandUiView {
             bar_top: origin_y,
             scale: self.scale_factor.max(1.0),
         };
-        let summary = if crate::taskbar::menu::diag::is_enabled() {
+        let summary = if crate::diag::is_enabled() {
             let last_str = last_span
                 .map(|(l, r)| format!("{l:.1}..{r:.1}"))
                 .unwrap_or_else(|| "none".to_string());
@@ -1029,7 +1029,7 @@ impl Render for IslandUiView {
                     hover_tip::hide_now();
                     let anchor = view.menu_anchor_for_point(ev.position);
                     let look = view.menu_look();
-                    crate::taskbar::menu::diag::trace("ui", || {
+                    crate::diag::trace("ui", || {
                         format!(
                             "root rclick pos=({:.1},{:.1}) anchor_x={} bar_top={}",
                             f32::from(ev.position.x),

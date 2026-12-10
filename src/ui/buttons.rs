@@ -683,9 +683,9 @@ impl IslandUiView {
         slot_key: Option<&SlotKey>,
         at: Point<Pixels>,
     ) {
-        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_INPUT);
+        crate::diag::ui_heartbeat(crate::diag::UI_PHASE_INPUT);
         let (anchor, anchor_summary) = self.menu_anchor_for_click(slot_key, at);
-        crate::taskbar::menu::diag::trace("ui", || {
+        crate::diag::trace("ui", || {
             let label = windows
                 .first()
                 .map(|w| w.title.as_str())
@@ -750,7 +750,7 @@ impl IslandUiView {
             anchor,
             self.menu_look(),
         );
-        crate::taskbar::menu::diag::ui_heartbeat(crate::taskbar::menu::diag::UI_PHASE_IDLE);
+        crate::diag::ui_heartbeat(crate::diag::UI_PHASE_IDLE);
     }
 
     pub(super) fn render_app_icon(

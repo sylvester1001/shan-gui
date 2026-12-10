@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::diag;
+use crate::diag;
 
 static NEXT_MENU_TOKEN: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MENU_TOKEN: AtomicU64 = AtomicU64::new(0);

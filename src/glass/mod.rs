@@ -49,10 +49,10 @@ pub fn spawn_glass_thread(ui_hwnd_raw: isize, geom: ResolvedGeometry, layout: Ba
             let ui_hwnd = HWND(ui_hwnd_raw as *mut core::ffi::c_void);
             match run_glass_loop(ui_hwnd, geom, layout) {
                 Ok(()) => {
-                    crate::taskbar::menu::diag::trace("glass", || "glass loop exited cleanly")
+                    crate::diag::trace("glass", || "glass loop exited cleanly")
                 }
                 Err(err) => {
-                    crate::taskbar::menu::diag::trace("glass", || {
+                    crate::diag::trace("glass", || {
                         format!("glass loop error: {err:?}")
                     });
                     log::error!("Glass thread error: {err:?}");
@@ -565,7 +565,7 @@ impl GlassYieldController {
                 if exclusive_d3d {
                     capture.pause();
                 }
-                crate::taskbar::menu::diag::trace("glass", || {
+                crate::diag::trace("glass", || {
                     format!("fs_enter fg={fg_hwnd:#x} exclusive_d3d={exclusive_d3d}")
                 });
             }
@@ -586,7 +586,7 @@ impl GlassYieldController {
             }
             apply_glass_fullscreen_zorder(glass_hwnd, ui_hwnd, false);
             self.last_z_check = Instant::now();
-            crate::taskbar::menu::diag::trace("glass", || {
+            crate::diag::trace("glass", || {
                 format!(
                     "fs_resume phase={phase:?} discarded_stale={discarded} settle_ms={}",
                     if self.resume_settle.is_active(Instant::now()) {
@@ -608,7 +608,7 @@ impl GlassYieldController {
                     let _ = unsafe { DwmFlush() };
                     fullscreen::uncloak_behind_fullscreen();
                     self.pending_behind_uncloak_since = None;
-                    crate::taskbar::menu::diag::trace("glass", || {
+                    crate::diag::trace("glass", || {
                         format!(
                             "fs_parked_uncloaked ms={} below_ui={}",
                             started.elapsed().as_millis(),
@@ -777,7 +777,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     let mut session_sync = SessionDesktopSync::default();
     let mut last_fallback_log = Instant::now() - Duration::from_secs(2);
     const IDLE_WGC_WAIT_MS: u32 = 100;
-    use crate::taskbar::menu::diag;
+    use crate::diag;
 
     loop {
         diag::glass_heartbeat(diag::GLASS_PHASE_LOOP);

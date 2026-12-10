@@ -1,7 +1,6 @@
 //! Liquid Glass popup menus opened from the bar.
 
 mod bar_menu;
-pub(crate) mod diag;
 mod glass_menu;
 mod hit;
 pub(crate) mod place;

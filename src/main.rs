@@ -3,6 +3,7 @@
 mod assets;
 mod broker;
 mod config;
+mod diag;
 mod glass;
 mod layout;
 mod taskbar;

@@ -172,7 +172,7 @@ unsafe extern "system" fn ui_subclass_proc(
             capture_shell_flyout_before_dismiss();
         }
         WM_RBUTTONUP | WM_NCRBUTTONUP => {
-            crate::taskbar::menu::diag::trace("win32", || {
+            crate::diag::trace("win32", || {
                 let x = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
                 let kind = if msg == WM_RBUTTONUP {

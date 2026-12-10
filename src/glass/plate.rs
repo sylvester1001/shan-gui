@@ -62,7 +62,7 @@ use crate::{
         shaders,
     },
     layout::PhysRect,
-    taskbar::menu::diag,
+    diag,
 };
 
 #[cfg(test)]
