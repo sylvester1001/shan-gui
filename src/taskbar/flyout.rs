@@ -10,24 +10,18 @@ use std::sync::{
     atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering},
 };
 
-use windows::{
-    Win32::{
-        Foundation::{CloseHandle, HWND, RECT},
-        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-        System::{
-            SystemInformation::GetTickCount64,
-            Threading::{
-                OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
-            },
-        },
-        UI::WindowsAndMessaging::{
-            FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-            GetWindowThreadProcessId, IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_NOZORDER, SetWindowPos,
-        },
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    System::SystemInformation::GetTickCount64,
+    UI::WindowsAndMessaging::{
+        FindWindowExW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     },
-    core::PWSTR,
+};
+
+use crate::win32::{
+    dwm::is_cloaked,
+    window::{process_exe_name, window_text_and_class},
 };
 
 pub const FLYOUT_NONE: u8 = 0;
@@ -108,62 +102,6 @@ fn save_orig_rect_once(hwnd_raw: isize, orig: RECT) {
         if !guard.iter().any(|item| item.hwnd_raw == hwnd_raw) {
             guard.push(SavedFlyoutRect { hwnd_raw, orig });
         }
-    }
-}
-
-pub fn process_exe_name(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        Some(
-            path.rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase(),
-        )
-    }
-}
-
-pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked: u32 = 0;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-    }
-}
-
-pub(crate) fn window_text_and_class(hwnd: HWND) -> (String, String) {
-    unsafe {
-        let mut class_buf = [0u16; 96];
-        let clen = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
-        let mut title_buf = [0u16; 96];
-        let tlen = GetWindowTextW(hwnd, &mut title_buf).max(0) as usize;
-        (
-            String::from_utf16_lossy(&class_buf[..clen]),
-            String::from_utf16_lossy(&title_buf[..tlen]),
-        )
     }
 }
 

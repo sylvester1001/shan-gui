@@ -656,7 +656,7 @@ impl FullscreenDetector {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool()
                 || IsIconic(hwnd).as_bool()
-                || crate::taskbar::flyout::is_cloaked(hwnd)
+                || crate::win32::dwm::is_cloaked(hwnd)
             {
                 return false;
             }
@@ -667,8 +667,8 @@ impl FullscreenDetector {
                 return false;
             }
 
-            let (class_name, _) = crate::taskbar::flyout::window_text_and_class(hwnd);
-            let exe_name = crate::taskbar::flyout::process_exe_name(pid).unwrap_or_default();
+            let (class_name, _) = crate::win32::window::window_text_and_class(hwnd);
+            let exe_name = crate::win32::window::process_exe_name(pid).unwrap_or_default();
             if is_excluded_fullscreen_window(&class_name, &exe_name) {
                 return false;
             }

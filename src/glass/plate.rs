@@ -26,10 +26,7 @@ use windows::{
                 ID3D11VertexShader,
             },
             DirectComposition::{IDCompositionTarget, IDCompositionVisual},
-            Dwm::{
-                DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
-            },
+            Dwm::DwmFlush,
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -2360,27 +2357,7 @@ fn create_plate_window(rect: PhysRect) -> Result<HWND> {
             None,
         )
         .context("CreateWindowExW menu plate")?;
-        let policy = DWMNCRP_DISABLED;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            &policy as *const _ as *const _,
-            std::mem::size_of_val(&policy) as u32,
-        );
-        let border_none = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_none as *const _ as *const _,
-            std::mem::size_of_val(&border_none) as u32,
-        );
-        let no_round = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &no_round as *const _ as *const _,
-            std::mem::size_of_val(&no_round) as u32,
-        );
+        crate::win32::dwm::disable_dwm_frame(hwnd);
         Ok(hwnd)
     }
 }

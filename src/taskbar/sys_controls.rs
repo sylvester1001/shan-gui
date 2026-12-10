@@ -24,7 +24,7 @@ use windows::Win32::{
         NLM_CONNECTIVITY_IPV6_INTERNET, NetworkListManager,
     },
     System::{
-        Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Com::{CLSCTX_ALL, CoCreateInstance},
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         SystemInformation::GetLocalTime,
     },
@@ -109,27 +109,6 @@ fn shared_status() -> &'static Mutex<SystemStatus> {
     STATUS.get_or_init(|| Mutex::new(SystemStatus::default()))
 }
 
-struct ComScope {
-    should_uninit: bool,
-}
-
-impl ComScope {
-    fn init_mta() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self {
-            should_uninit: hr.is_ok(),
-        }
-    }
-}
-
-impl Drop for ComScope {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 pub fn start_status_sampler(ui_hwnd_raw: isize) {
     OWN_UI_HWND.store(ui_hwnd_raw, Ordering::Relaxed);
     if SAMPLER_STARTED
@@ -142,7 +121,7 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
     std::thread::Builder::new()
         .name("sys-status-sampler".into())
         .spawn(move || {
-            let _com = ComScope::init_mta();
+            let _com = crate::win32::com::ComGuard::mta();
             let mut ticks: u32 = 0;
             let mut cached_net = NetworkState::Ethernet;
             loop {

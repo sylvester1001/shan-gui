@@ -1,7 +1,7 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use crate::win32::wstr::encode_wide;
 
 use windows::{
     Win32::{
@@ -118,10 +118,6 @@ pub fn hide_now() {
             );
         }
     }
-}
-
-fn encode_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
 unsafe fn create_tip_font(dpi: u32) -> HFONT {

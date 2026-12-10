@@ -2,14 +2,11 @@
 //! and a single unified footer (`<App Name>`, `Pin/Unpin`, `Close / CloseAll` always last).
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
     Foundation::HWND,
-    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
     UI::{
         Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY},
         WindowsAndMessaging::{IsIconic, IsWindow, IsZoomed},
@@ -317,27 +314,14 @@ fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
         }
     }
     let parsing_name = format!("shell:AppsFolder\\{key}");
-    let wide: Vec<u16> = OsStr::new(&parsing_name)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let wide = crate::win32::wstr::encode_wide(&parsing_name);
     let resolved = unsafe {
-        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let result = SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(
-            PCWSTR(wide.as_ptr()),
-            None,
-        )
-        .ok()
-        .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
-        .and_then(|pw| {
-            let text = pw.to_string().ok();
-            CoTaskMemFree(Some(pw.0 as *const _));
-            text.filter(|s| !s.trim().is_empty())
-        });
-        if com_init {
-            CoUninitialize();
-        }
-        result
+        let _com = crate::win32::com::ComGuard::sta();
+        SHCreateItemFromParsingName::<PCWSTR, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+            .ok()
+            .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
+            .map(crate::win32::wstr::take_pwstr)
+            .filter(|s| !s.trim().is_empty())
     };
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= MAX_SHELL_DISPLAY_NAME_CACHE_ENTRIES {

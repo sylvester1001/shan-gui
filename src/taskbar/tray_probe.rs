@@ -8,10 +8,7 @@ use std::time::Duration;
 use windows::{
     Win32::{
         Foundation::HWND,
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize,
-        },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
@@ -71,8 +68,7 @@ pub fn invoke_tray_overflow(bar_top: Option<i32>) {
                 std::thread::sleep(Duration::from_millis(25));
             }
 
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let _guard = ComUninit(hr.is_ok());
+            let _guard = crate::win32::com::ComGuard::mta();
 
             let Ok(uia) =
                 (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
@@ -155,8 +151,7 @@ pub fn invoke_tray_overflow(bar_top: Option<i32>) {
 /// `InvokePattern`. Used when UIPI blocks direct activation of elevated / SYSTEM (UAC) windows:
 /// Explorer then performs the activation itself, including raising the dimmed UAC prompt.
 pub fn invoke_native_taskbar_window(target: NativeButtonTarget) {
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let _guard = ComUninit(hr.is_ok());
+    let _guard = crate::win32::com::ComGuard::mta();
 
     let Ok(uia) =
         (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
@@ -251,8 +246,7 @@ fn activate_uia_element(el: &IUIAutomationElement) -> String {
 }
 
 fn probe_native_tray_uia() {
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let _guard = ComUninit(hr.is_ok());
+    let _guard = crate::win32::com::ComGuard::mta();
 
     let uia: IUIAutomation =
         match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
@@ -328,15 +322,6 @@ fn probe_handle(uia: &IUIAutomation, label: &str, hwnd: HWND) {
                 rc.left, rc.top, rc.right, rc.bottom
             );
             printed += 1;
-        }
-    }
-}
-
-struct ComUninit(bool);
-impl Drop for ComUninit {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
         }
     }
 }

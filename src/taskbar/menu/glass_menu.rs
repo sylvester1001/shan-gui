@@ -356,13 +356,7 @@ fn enqueue_icon_job(token: u64, items: Vec<(usize, JumpIconSpec)>) {
 }
 
 fn run_icon_worker(rx: std::sync::mpsc::Receiver<IconJob>) {
-    let com_ok = unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        )
-        .is_ok()
-    };
+    let _com = crate::win32::com::ComGuard::sta();
     while let Ok(mut job) = rx.recv() {
         // Always jump straight to the newest open menu if a newer job is queued.
         while let Ok(newer) = rx.try_recv() {
@@ -396,11 +390,6 @@ fn run_icon_worker(rx: std::sync::mpsc::Receiver<IconJob>) {
                     let _ = PostMessageW(Some(host), WM_APP_MENU_ICONS, WPARAM(0), LPARAM(0));
                 }
             }
-        }
-    }
-    if com_ok {
-        unsafe {
-            windows::Win32::System::Com::CoUninitialize();
         }
     }
 }

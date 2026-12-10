@@ -9,8 +9,6 @@
 //!   right-clicks hit memory in `< 1 ms`.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -28,9 +26,8 @@ use windows::{
         },
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream, IStream, STGM_READ,
-                STGM_SHARE_EXCLUSIVE, STATFLAG_NONAME, STATSTG,
+                CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile,
+                IPersistStream, IStream, STGM_READ, STGM_SHARE_EXCLUSIVE, STATFLAG_NONAME, STATSTG,
                 StructuredStorage::{
                     CreateILockBytesOnHGlobal, CreateStreamOnHGlobal, IStorage, PropVariantClear,
                     PropVariantToStringAlloc, StgOpenStorageOnILockBytes,
@@ -51,11 +48,15 @@ use windows::{
             WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL},
         },
     },
-    core::{GUID, Interface, PCWSTR, PWSTR, w},
+    core::{GUID, Interface, PCWSTR, w},
 };
 
 use crate::taskbar::preview::PreviewIcon;
-use crate::taskbar::tasks::icons::{hbitmap_to_bgra, hicon_to_bgra};
+use crate::win32::{
+    com::{ComGuard, read_prop_string},
+    icon::{hbitmap_to_bgra, hicon_to_bgra},
+    wstr::{encode_wide, take_pwstr, utf16_z_to_string},
+};
 
 use super::dest_list::{DestEntry, ParsedDestList, parse_dest_list, sort_frequent, sort_recent};
 use super::hash::candidate_app_id_hashes;
@@ -289,7 +290,7 @@ fn start_menu_aumid_for_exe(exe_path: &str) -> Option<String> {
 }
 
 fn scan_start_menu_aumids() -> HashMap<String, String> {
-    let _com = ComStaGuard::enter();
+    let _com = ComGuard::sta();
     let mut map = HashMap::new();
     let mut roots = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -351,13 +352,7 @@ fn read_shortcut_exe_and_aumid(lnk_path: &Path) -> Option<(String, String)> {
         persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
 
         let store: IPropertyStore = link.cast().ok()?;
-        let mut pv = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
-        let aumid = PropVariantToStringAlloc(&pv).ok().map(|p| take_pwstr(p));
-        let _ = PropVariantClear(&mut pv);
-        let aumid = aumid?.trim().to_string();
-        if aumid.is_empty() {
-            return None;
-        }
+        let aumid = read_prop_string(&store, &PKEY_AppUserModel_ID)?;
 
         let mut path_buf = [0u16; MAX_PATH as usize];
         let _ = link.GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
@@ -443,7 +438,7 @@ fn load_jump_list_inner(
                 let mut sections = hit.sections.clone();
                 drop(cache);
                 if resolve_icons_now {
-                    let _com = ComStaGuard::enter();
+                    let _com = ComGuard::sta();
                     for sec in &mut sections {
                         for item in &mut sec.items {
                             if item.icon.is_none() {
@@ -491,7 +486,7 @@ pub fn launch_jump_target(target: &JumpLaunchTarget) {
     std::thread::Builder::new()
         .name("jumplist-launch".to_string())
         .spawn(move || {
-            let _com = ComStaGuard::enter();
+            let _com = ComGuard::sta();
             match target {
                 JumpLaunchTarget::ShellLink {
                     target_path,
@@ -513,25 +508,6 @@ pub fn launch_jump_target(target: &JumpLaunchTarget) {
             }
         })
         .ok();
-}
-
-struct ComStaGuard(bool);
-
-impl ComStaGuard {
-    fn enter() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComStaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,7 +532,7 @@ fn parse_app_jump_list(
     has_custom: bool,
     resolve_icons_now: bool,
 ) -> Vec<JumpListSection> {
-    let _com = ComStaGuard::enter();
+    let _com = ComGuard::sta();
 
     let custom = if has_custom {
         read_custom_destinations(custom_path, resolve_icons_now)
@@ -1719,26 +1695,6 @@ fn stream_read_utf16(stream: &IStream, chars: usize) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-fn encode_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
-
-fn utf16_z_to_string(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end])
-}
-
-unsafe fn take_pwstr(ptr: PWSTR) -> String {
-    if ptr.0.is_null() {
-        return String::new();
-    }
-    let s = unsafe { ptr.to_string().unwrap_or_default() };
-    unsafe {
-        CoTaskMemFree(Some(ptr.0.cast()));
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1802,7 +1758,7 @@ mod tests {
         let Ok(entries) = std::fs::read_dir(custom_dir) else {
             return;
         };
-        let _com = ComStaGuard::enter();
+        let _com = ComGuard::sta();
         let mut parsed_any = 0usize;
         for entry in entries.flatten().take(12) {
             let path = entry.path();

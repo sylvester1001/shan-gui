@@ -1,16 +1,24 @@
-//! Low-level Win32 window handle, Z-order, and monitor geometry helpers.
+//! Low-level Win32 window handle, Z-order, process/window introspection, and monitor geometry.
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::{
-    Foundation::{HWND, POINT},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HWND, POINT},
+        Graphics::Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint,
+        },
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, IsWindow,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+        },
     },
-    UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SetWindowPos, WS_EX_TOPMOST,
-    },
+    core::PWSTR,
 };
 
 use crate::layout::PhysRect;
@@ -80,5 +88,49 @@ pub fn work_area_at(x: i32, y: i32) -> Option<PhysRect> {
             right: work.right,
             bottom: work.bottom,
         })
+    }
+}
+
+/// Lowercased executable basename (e.g. `"explorer.exe"`) for `pid`.
+pub fn process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(
+            path.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+        )
+    }
+}
+
+/// Returns `(class_name, window_text)` for `hwnd`.
+pub fn window_text_and_class(hwnd: HWND) -> (String, String) {
+    unsafe {
+        let mut class_buf = [0u16; 96];
+        let clen = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
+        let mut title_buf = [0u16; 96];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf).max(0) as usize;
+        (
+            String::from_utf16_lossy(&class_buf[..clen]),
+            String::from_utf16_lossy(&title_buf[..tlen]),
+        )
     }
 }

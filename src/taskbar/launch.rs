@@ -12,8 +12,7 @@
 //!   top of `main()` before initializing GPUI/D3D11/WGC. All heavy Shell/XAML/StateRepository DLLs
 //!   vanish immediately when the helper exits, keeping the main taskbar process at +0 MB growth.
 
-use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::OsString;
 use std::path::Path;
 
 use windows::{
@@ -24,10 +23,7 @@ use windows::{
         },
         Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
         System::{
-            Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize,
-            },
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             Console::GetConsoleWindow,
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
             JobObjects::{
@@ -409,14 +405,14 @@ fn execute_helper_command(cmd: &HelperCommand) -> bool {
                     true
                 }
                 Err(code) if code == ERROR_ELEVATION_REQUIRED.0 => {
-                    let _com = com_apartment();
+                    let _com = crate::win32::com::ComGuard::sta();
                     shell_execute_sync(exe, args.as_deref(), cwd.as_deref())
                 }
                 Err(_) => false,
             }
         }
         HelperCommand::Aumid { aumid, args } => {
-            let _com = com_apartment();
+            let _com = crate::win32::com::ComGuard::sta();
             // Packaged UWP/MSIX apps activate cleanly via IApplicationActivationManager,
             // giving us an explicit HRESULT and process PID.
             if let Ok(pid) = activate_packaged_aumid(aumid, args.as_deref()) {
@@ -431,7 +427,7 @@ fn execute_helper_command(cmd: &HelperCommand) -> bool {
             shell_execute_sync(&target, args.as_deref(), None)
         }
         HelperCommand::Shell { target, args, cwd } => {
-            let _com = com_apartment();
+            let _com = crate::win32::com::ComGuard::sta();
             shell_execute_sync(target, args.as_deref(), cwd.as_deref())
         }
     }
@@ -660,19 +656,6 @@ impl Drop for UserEnvBlock {
     }
 }
 
-fn com_apartment() -> impl Drop {
-    struct Guard(bool);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    Guard(hr.is_ok())
-}
-
 /// Quote a single Windows command-line argument according to `CommandLineToArgvW` rules.
 fn quote_win32_arg(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
@@ -703,7 +686,7 @@ fn quote_win32_arg(arg: &str) -> String {
 }
 
 fn wide(text: &str) -> Vec<u16> {
-    OsStr::new(text).encode_wide().chain(Some(0)).collect()
+    crate::win32::wstr::encode_wide(text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

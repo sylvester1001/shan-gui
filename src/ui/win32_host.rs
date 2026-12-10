@@ -2,13 +2,7 @@
 
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::{
-        Dwm::{
-            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-        },
-        Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
-    },
+    Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
@@ -25,7 +19,10 @@ use crate::{
     bar_windows::register_bar_hwnd,
     layout::PhysRect,
     taskbar::flyout::capture_shell_flyout_before_dismiss,
-    win32::window::{has_topmost_style, set_window_zorder},
+    win32::{
+        dwm::disable_dwm_frame,
+        window::{has_topmost_style, set_window_zorder},
+    },
 };
 
 const WM_ACTIVATE: u32 = 0x0006;
@@ -113,28 +110,7 @@ pub(super) fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radi
         let new_ex = ex_style | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex.0 as isize);
 
-        // Disable Windows 11 DWM outer rectangular frame/border/rounding
-        let policy = DWMNCRP_DISABLED;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            &policy as *const _ as *const _,
-            std::mem::size_of_val(&policy) as u32,
-        );
-        let border_none = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_none as *const _ as *const _,
-            std::mem::size_of_val(&border_none) as u32,
-        );
-        let no_round = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &no_round as *const _ as *const _,
-            std::mem::size_of_val(&no_round) as u32,
-        );
+        disable_dwm_frame(hwnd);
 
         // Capture exclusion is chosen later. WGC keeps WDA_NONE so screenshots show
         // the bar. Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before DuplicateOutput.
