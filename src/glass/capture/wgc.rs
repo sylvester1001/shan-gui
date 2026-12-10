@@ -270,7 +270,7 @@ impl WgcSession {
         let Some(event) = self.frame_event else {
             return 258;
         };
-        let menu = super::bridge::menu_event_raw();
+        let menu = crate::glass::bridge::menu_event_raw();
         // Use MsgWaitForMultipleObjectsEx so Win32 messages sent to `glass_hwnd` /
         // `plate_hwnd` and STA DispatcherQueue callbacks wake the loop immediately
         // instead of stalling behind the 200ms idle frame timeout.
