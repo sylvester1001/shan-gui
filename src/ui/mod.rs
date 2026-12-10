@@ -34,13 +34,13 @@ use crate::{
     },
 };
 
-mod buttons;
 mod drag_motion;
 mod focus;
 pub(crate) mod palette;
 mod right_zone;
 mod settings;
 pub(crate) mod text_shadow;
+mod track;
 pub(crate) mod typography;
 #[cfg(windows)]
 mod win32_host;
