@@ -13,144 +13,54 @@
 //!    the exact aspect-fitted thumbnail rect with Win11 `DWMWCP_ROUND` (8px corners)
 //!    and `WDA_EXCLUDEFROMCAPTURE` so thumbnails never feed back into WGC blur.
 
-use std::cell::RefCell;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::{
-            Dwm::{
-                DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
-                DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_BORDER_COLOR,
-                DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-                DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute,
-                DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
-            },
-            Gdi::{
-                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
-            },
-        },
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, GW_HWNDPREV, GetCursorPos,
-                GetMessageW, GetWindow, HTCLIENT, HTTRANSPARENT, HWND_MESSAGE, HWND_TOPMOST,
-                IDC_ARROW, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW,
-                RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetTimer,
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
+                HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
+                RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
                 SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
-                WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-                WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                WDA_EXCLUDEFROMCAPTURE, WM_TIMER, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
     core::w,
 };
 
-use crate::config::{BarConfig, PinnedAppConfig};
-use crate::glass::bridge::{self, HoverGlowTarget, PlateRequest};
+use super::input::{build_render_items, hit_wndproc, hover_glow_for_hit, republish_overlay};
+use super::layout::{PreviewHit, PreviewMode, compute_layout, cursor_in_bridge_zone, hit_test};
+use super::render::rasterize_preview;
+use super::state::{
+    ActivePreview, CLOSE_MAX_MS, HIDE_GRACE_MS, HOST_STATE, HostState, OPEN_DELAY_MS,
+    PreviewCommand, PreviewTarget, TICK_INTERVAL_MS, TIMER_HIDE, TIMER_OPEN, TIMER_TICK,
+    WM_APP_COMMAND, enqueue_command, set_open, take_commands,
+};
+use super::thumbs::{ensure_thumb_pool, ensure_thumbs_above_hit, thumb_wndproc};
+use crate::glass::bridge::{self, PlateRequest};
 use crate::layout::PhysRect;
 use crate::taskbar::popup::{
     IconBitmap,
-    hit_window::{apply_hit_surface, point_of, track_leave},
+    hit_window::apply_hit_surface,
     place::{MenuAnchor, inflate},
 };
-use crate::taskbar::menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
-use crate::taskbar::tasks::{WindowAction, activate_window_foreground, perform_action};
 use crate::theme::MenuLook;
 
-use super::layout::{
-    LocalRect, PreviewHit, PreviewLayout, PreviewMode, compute_layout, cursor_in_bridge_zone,
-    fit_thumbnail_rect, hit_test,
-};
-use super::render::{RenderItem, rasterize_preview};
-
-const WM_MOUSELEAVE: u32 = 0x02A3;
-const WM_APP_COMMAND: u32 = WM_APP + 0x31;
-
-const TIMER_OPEN: usize = 1;
-const TIMER_HIDE: usize = 2;
-const TIMER_TICK: usize = 3;
-
-/// Matches Windows 11 native taskbar thumbnail hover delay (`SPI_GETMOUSEHOVERTIME` = 400ms).
-const OPEN_DELAY_MS: u32 = 400;
-const HIDE_GRACE_MS: u32 = 180;
-const TICK_INTERVAL_MS: u32 = 16;
-const CLOSE_MAX_MS: u64 = 260;
-
-/// One window entry displayed inside a hover preview card or compact list row.
-#[derive(Clone)]
-pub struct PreviewWindow {
-    pub hwnd_raw: isize,
-    pub title: String,
-    pub is_active: bool,
-    pub icon: Option<IconBitmap>,
-}
-
-/// Decoupled description of a taskbar slot or dock group to preview.
-#[derive(Clone)]
-pub struct PreviewTarget {
-    pub key: String,
-    pub anchor: MenuAnchor,
-    pub look: MenuLook,
-    pub windows: Vec<PreviewWindow>,
-    pub pinned: Option<PinnedAppConfig>,
-    pub launch: Option<PinnedAppConfig>,
-    pub config_path: PathBuf,
-    pub config: BarConfig,
-}
-
-pub(super) enum PreviewCommand {
-    HoverEnter(PreviewTarget),
-    HoverLeave(String),
-    ToggleClick(PreviewTarget),
-    SyncLive {
-        windows: Vec<(isize, String, bool, Option<IconBitmap>)>,
-        look: MenuLook,
-    },
-    HideNow,
-    HandoffToMenu,
-}
-
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
-static COMMAND_QUEUE: Mutex<Vec<PreviewCommand>> = Mutex::new(Vec::new());
-static PREVIEW_OPEN: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn is_open() -> bool {
-    PREVIEW_OPEN.load(Ordering::Acquire)
-}
 
 pub(super) fn post_command(cmd: PreviewCommand) {
     let Some(host) = ensure_host_hwnd() else {
         return;
     };
-    if let Ok(mut q) = COMMAND_QUEUE.lock() {
-        // Coalesce redundant commands to keep UI responsiveness crisp under rapid mouse sweeps.
-        match &cmd {
-            PreviewCommand::HideNow | PreviewCommand::HandoffToMenu => q.clear(),
-            PreviewCommand::HoverEnter(_) => {
-                q.retain(|existing| {
-                    !matches!(
-                        existing,
-                        PreviewCommand::HoverEnter(_) | PreviewCommand::HoverLeave(_)
-                    )
-                });
-            }
-            PreviewCommand::SyncLive { .. } => {
-                q.retain(|existing| !matches!(existing, PreviewCommand::SyncLive { .. }));
-            }
-            _ => {}
-        }
-        q.push(cmd);
-    }
+    enqueue_command(cmd);
     unsafe {
         let _ = PostMessageW(Some(host), WM_APP_COMMAND, WPARAM(0), LPARAM(0));
     }
@@ -174,279 +84,13 @@ fn ensure_host_hwnd() -> Option<HWND> {
     }
 }
 
-struct ThumbWindow {
-    hwnd: HWND,
-    hthum: isize,
-    src_hwnd: isize,
-    visible: bool,
-    last_alpha: u8,
-    screen_rect: PhysRect,
-}
-
-impl ThumbWindow {
-    fn create(h_inst: windows::Win32::Foundation::HINSTANCE) -> Option<Self> {
-        unsafe {
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_LAYERED,
-                w!("LiquidGlassPreviewThumb"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(h_inst),
-                None,
-            )
-            .ok()?;
-
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-
-            let corner_pref = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner_pref as *const _ as *const _,
-                std::mem::size_of_val(&corner_pref) as u32,
-            );
-            let border_none = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                &border_none as *const _ as *const _,
-                std::mem::size_of_val(&border_none) as u32,
-            );
-
-            Some(Self {
-                hwnd,
-                hthum: 0,
-                src_hwnd: 0,
-                visible: false,
-                last_alpha: 0,
-                screen_rect: PhysRect {
-                    left: 0,
-                    top: 0,
-                    right: 1,
-                    bottom: 1,
-                },
-            })
-        }
-    }
-
-    fn detach(&mut self) {
-        unsafe {
-            // Hide the carrier window BEFORE unregistering its DWM thumbnail so the
-            // dark GDI paint brush can never flash for a composition frame.
-            if self.visible {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                self.visible = false;
-            }
-            if self.hthum != 0 {
-                let _ = DwmUnregisterThumbnail(self.hthum);
-                self.hthum = 0;
-            }
-            self.src_hwnd = 0;
-            self.last_alpha = 0;
-        }
-    }
-
-    /// Registers (or reuses) `src_hwnd` onto this pooled carrier and queries its live DWM size
-    /// without showing or positioning the window yet.
-    fn probe_source(&mut self, src_hwnd_raw: isize) -> Option<(i32, i32)> {
-        let src = HWND(src_hwnd_raw as *mut core::ffi::c_void);
-        if src_hwnd_raw == 0 || unsafe { !IsWindow(Some(src)).as_bool() } {
-            self.detach();
-            return None;
-        }
-
-        if self.src_hwnd != src_hwnd_raw || self.hthum == 0 {
-            if self.hthum != 0 {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(self.hthum);
-                }
-                self.hthum = 0;
-            }
-            match unsafe { DwmRegisterThumbnail(self.hwnd, src) } {
-                Ok(h) => {
-                    self.hthum = h;
-                    self.src_hwnd = src_hwnd_raw;
-                }
-                Err(_) => {
-                    self.detach();
-                    return None;
-                }
-            }
-        }
-
-        let size = match unsafe { DwmQueryThumbnailSourceSize(self.hthum) } {
-            Ok(sz) if sz.cx > 0 && sz.cy > 0 => sz,
-            _ => {
-                self.detach();
-                return None;
-            }
-        };
-        Some((size.cx, size.cy))
-    }
-
-    /// Fits the already-probed DWM thumbnail inside `well_local` and shows the carrier window.
-    fn place_in_well(
-        &mut self,
-        source_size: Option<(i32, i32)>,
-        well_local: LocalRect,
-        content_origin: (i32, i32),
-        initial_alpha: u8,
-    ) -> bool {
-        let Some((src_w, src_h)) = source_size else {
-            self.detach();
-            return false;
-        };
-        if self.hthum == 0 {
-            self.detach();
-            return false;
-        }
-        let Some(fit_local) = fit_thumbnail_rect(well_local, src_w, src_h) else {
-            self.detach();
-            return false;
-        };
-        let screen_rect = fit_local.offset(content_origin.0, content_origin.1);
-        let w = screen_rect.width().max(1);
-        let h = screen_rect.height().max(1);
-
-        unsafe {
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: RECT {
-                    left: 0,
-                    top: 0,
-                    right: w,
-                    bottom: h,
-                },
-                rcSource: RECT::default(),
-                opacity: 255,
-                fVisible: true.into(),
-                fSourceClientAreaOnly: false.into(),
-            };
-            if DwmUpdateThumbnailProperties(self.hthum, &props).is_err() {
-                self.detach();
-                return false;
-            }
-            self.screen_rect = screen_rect;
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), initial_alpha, LWA_ALPHA);
-            self.last_alpha = initial_alpha;
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                screen_rect.left,
-                screen_rect.top,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            self.visible = true;
-        }
-        true
-    }
-
-    fn set_alpha(&mut self, alpha: u8) {
-        if !self.visible || self.last_alpha == alpha {
-            return;
-        }
-        unsafe {
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
-        }
-        self.last_alpha = alpha;
-    }
-
-    fn bring_to_topmost(&self) {
-        if !self.visible {
-            return;
-        }
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-}
-
-/// Ensures every visible thumbnail carrier sits above `hit_hwnd` in Z-order without
-/// issuing redundant `SetWindowPos` calls when they are already stacked above it.
-fn ensure_thumbs_above_hit(thumbs: &[ThumbWindow], hit_hwnd: HWND) {
-    let any_visible = thumbs.iter().any(|t| t.visible);
-    if !any_visible {
-        return;
-    }
-    let mut above_hit = Vec::with_capacity(thumbs.len());
-    unsafe {
-        let mut cur = hit_hwnd;
-        for _ in 0..32 {
-            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
-                break;
-            };
-            if prev.0.is_null() {
-                break;
-            }
-            above_hit.push(prev.0 as isize);
-            cur = prev;
-        }
-    }
-    for thumb in thumbs {
-        if thumb.visible && !above_hit.contains(&(thumb.hwnd.0 as isize)) {
-            thumb.bring_to_topmost();
-        }
-    }
-}
-
-struct ActivePreview {
-    target: PreviewTarget,
-    layout: PreviewLayout,
-    generation: u64,
-    hover: PreviewHit,
-    live_thumbs: Vec<bool>,
-    opened_by_click: bool,
-    hide_armed: bool,
-    closing_since: Option<Instant>,
-    handoff_since: Option<Instant>,
-    prev_lbtn: bool,
-    prev_rbtn: bool,
-}
-
-struct HostState {
-    h_inst: windows::Win32::Foundation::HINSTANCE,
-    host_hwnd: HWND,
-    hit_hwnd: HWND,
-    thumbs: Vec<ThumbWindow>,
-    pending_open: Option<PreviewTarget>,
-    active: Option<ActivePreview>,
-}
-
-thread_local! {
-    static HOST_STATE: RefCell<Option<HostState>> = const { RefCell::new(None) };
-}
-
 fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
     unsafe {
         let Ok(h_inst) = GetModuleHandleW(None) else {
             let _ = ready_tx.send(0);
             return;
         };
-        let h_inst: windows::Win32::Foundation::HINSTANCE = h_inst.into();
+        let h_inst: HINSTANCE = h_inst.into();
 
         let host_class = w!("LiquidGlassPreviewHost");
         let host_wc = WNDCLASSW {
@@ -534,27 +178,6 @@ fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
     }
 }
 
-unsafe extern "system" fn thumb_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_PAINT => unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let brush = CreateSolidBrush(COLORREF(0x00161412));
-            let _ = FillRect(hdc, &ps.rcPaint, brush);
-            let _ = DeleteObject(brush.into());
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        },
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
 unsafe extern "system" fn host_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -563,10 +186,7 @@ unsafe extern "system" fn host_wndproc(
 ) -> LRESULT {
     match msg {
         WM_APP_COMMAND => {
-            let commands = COMMAND_QUEUE
-                .lock()
-                .map(|mut q| std::mem::take(&mut *q))
-                .unwrap_or_default();
+            let commands = take_commands();
             HOST_STATE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     for cmd in commands {
@@ -585,109 +205,6 @@ unsafe extern "system" fn host_wndproc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-unsafe extern "system" fn hit_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_SETCURSOR && ((lparam.0 & 0xffff) as u32) == HTCLIENT {
-        unsafe {
-            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                SetCursor(Some(arrow));
-            }
-        }
-        return LRESULT(1);
-    }
-    match msg {
-        WM_NCHITTEST => {
-            let closing = HOST_STATE.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .and_then(|s| s.active.as_ref())
-                    .is_some_and(|a| a.closing_since.is_some())
-            });
-            if closing {
-                LRESULT(HTTRANSPARENT as isize)
-            } else {
-                LRESULT(HTCLIENT as isize)
-            }
-        }
-        WM_MOUSEMOVE => {
-            track_leave(hwnd);
-            let (lx, ly) = point_of(lparam);
-            HOST_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    on_hit_mouse_move(state, lx, ly);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            HOST_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    on_hit_mouse_leave(state);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (lx, ly) = point_of(lparam);
-            let deferred = HOST_STATE.with(|slot| {
-                slot.borrow_mut()
-                    .as_mut()
-                    .and_then(|state| on_hit_left_click(state, lx, ly))
-            });
-            if let Some(action) = deferred {
-                run_deferred_action(action);
-            }
-            LRESULT(0)
-        }
-        WM_MBUTTONUP => {
-            let (lx, ly) = point_of(lparam);
-            HOST_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    on_hit_middle_click(state, lx, ly);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let (lx, ly) = point_of(lparam);
-            let deferred = HOST_STATE.with(|slot| {
-                slot.borrow_mut()
-                    .as_mut()
-                    .and_then(|state| on_hit_right_click(state, lx, ly))
-            });
-            if let Some(action) = deferred {
-                run_deferred_action(action);
-            }
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-enum DeferredAction {
-    ActivateWindow(isize),
-    OpenContextMenu {
-        menu: AppContextMenu,
-        anchor: MenuAnchor,
-        look: MenuLook,
-    },
-}
-
-fn run_deferred_action(action: DeferredAction) {
-    match action {
-        DeferredAction::ActivateWindow(hwnd_raw) => {
-            activate_window_foreground(hwnd_raw);
-        }
-        DeferredAction::OpenContextMenu { menu, anchor, look } => {
-            request_app_context_menu(menu, anchor, look);
-        }
     }
 }
 
@@ -732,7 +249,9 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
                 }
             }
             if let Some(active) = state.active.as_mut() {
-                if active.target.key == key && active.closing_since.is_none() && !active.opened_by_click
+                if active.target.key == key
+                    && active.closing_since.is_none()
+                    && !active.opened_by_click
                 {
                     // Arm grace timer; `TIMER_TICK` cancels it immediately if cursor enters preview.
                     arm_hide_timer(state.host_hwnd, active);
@@ -740,9 +259,7 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
             }
         }
         PreviewCommand::ToggleClick(target) => {
-            if target.windows.is_empty()
-                || crate::taskbar::fullscreen::is_fullscreen_hidden()
-            {
+            if target.windows.is_empty() || crate::taskbar::fullscreen::is_fullscreen_hidden() {
                 return;
             }
             crate::taskbar::hover_tip::hide_now();
@@ -782,7 +299,9 @@ fn handle_timer(state: &mut HostState, id: usize) {
             let Some(target) = state.pending_open.take() else {
                 return;
             };
-            if crate::taskbar::menu::is_open() || crate::taskbar::fullscreen::is_fullscreen_hidden() {
+            if crate::taskbar::menu::is_open()
+                || crate::taskbar::fullscreen::is_fullscreen_hidden()
+            {
                 return;
             }
             open_or_switch(state, target, false);
@@ -820,7 +339,7 @@ fn handle_timer(state: &mut HostState, id: usize) {
     }
 }
 
-fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click: bool) {
+pub(super) fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click: bool) {
     if target.windows.is_empty() {
         hide_immediately(state);
         return;
@@ -828,7 +347,7 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
 
     // Probe each window's live DWM source size first so every card adapts its width
     // to match the window's real aspect ratio without gray letterbox margins.
-    ensure_thumb_pool(state, target.windows.len());
+    ensure_thumb_pool(&mut state.thumbs, state.h_inst, target.windows.len());
     let mut source_sizes = Vec::with_capacity(target.windows.len());
     for (i, win) in target.windows.iter().enumerate() {
         let sz = state
@@ -967,227 +486,9 @@ fn open_or_switch(state: &mut HostState, target: PreviewTarget, opened_by_click:
         prev_lbtn,
         prev_rbtn,
     });
-    PREVIEW_OPEN.store(true, Ordering::Release);
+    set_open(true);
     unsafe {
         let _ = SetTimer(Some(state.host_hwnd), TIMER_TICK, TICK_INTERVAL_MS, None);
-    }
-}
-
-fn ensure_thumb_pool(state: &mut HostState, needed: usize) {
-    while state.thumbs.len() < needed {
-        let Some(tw) = ThumbWindow::create(state.h_inst) else {
-            break;
-        };
-        state.thumbs.push(tw);
-    }
-}
-
-fn build_render_items<'a>(
-    windows: &'a [PreviewWindow],
-    live_thumbs: &[bool],
-) -> Vec<RenderItem<'a>> {
-    windows
-        .iter()
-        .enumerate()
-        .map(|(i, w)| RenderItem {
-            title: &w.title,
-            icon: w.icon.as_ref(),
-            has_live_thumb: live_thumbs.get(i).copied().unwrap_or(false),
-        })
-        .collect()
-}
-
-fn republish_overlay(active: &ActivePreview) {
-    if active.generation == 0 || active.closing_since.is_some() {
-        return;
-    }
-    let render_items = build_render_items(&active.target.windows, &active.live_thumbs);
-    let pixels = rasterize_preview(
-        &active.layout,
-        &render_items,
-        active.hover,
-        active.target.look.material,
-        &active.target.look.fonts,
-    );
-    bridge::publish_overlay_for(
-        active.generation,
-        active.layout.content.width().max(1),
-        active.layout.content.height().max(1),
-        pixels,
-    );
-}
-
-fn hover_glow_for_hit(
-    layout: &PreviewLayout,
-    hit: PreviewHit,
-    lx: i32,
-    ly: i32,
-) -> Option<HoverGlowTarget> {
-    if layout.mode != PreviewMode::Cards {
-        return None;
-    }
-    let idx = match hit {
-        PreviewHit::Item(i) | PreviewHit::CloseButton(i) => i,
-        PreviewHit::None => return None,
-    };
-    let item = layout.items.get(idx)?;
-    // Anchor vertically on the thumbnail well's center so the flowing ribbon stays
-    // lush along the thumbnail's bottom and side margins while gently feathering off
-    // before the top title band so title text stays razor-sharp in Clear/Light themes.
-    let cx = (item.bounds.left + item.bounds.right) as f32 * 0.5;
-    let cy = item
-        .thumb_well
-        .map(|w| (w.top + w.bottom) as f32 * 0.5)
-        .unwrap_or_else(|| layout.content.height() as f32 * 0.58);
-    let half_w = (item.bounds.width() as f32 * 0.5).max(32.0);
-    let half_h = (layout.content.height() as f32 * 0.46).max(32.0);
-    Some(HoverGlowTarget {
-        center: [cx, cy],
-        half_size: [half_w, half_h],
-        cursor: [lx as f32, ly as f32],
-    })
-}
-
-fn on_hit_mouse_move(state: &mut HostState, lx: i32, ly: i32) {
-    let Some(active) = state.active.as_mut() else {
-        return;
-    };
-    if active.closing_since.is_some() {
-        return;
-    }
-    if active.hide_armed {
-        active.hide_armed = false;
-        unsafe {
-            let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
-        }
-    }
-    let next = hit_test(&active.layout, lx, ly);
-    bridge::publish_hover_glow(
-        active.generation,
-        hover_glow_for_hit(&active.layout, next, lx, ly),
-    );
-    if next != active.hover {
-        active.hover = next;
-        republish_overlay(active);
-    }
-}
-
-fn on_hit_mouse_leave(state: &mut HostState) {
-    let Some(active) = state.active.as_mut() else {
-        return;
-    };
-    if active.closing_since.is_some() {
-        return;
-    }
-    bridge::publish_hover_glow(active.generation, None);
-    if active.hover != PreviewHit::None {
-        active.hover = PreviewHit::None;
-        republish_overlay(active);
-    }
-    if !active.opened_by_click {
-        arm_hide_timer(state.host_hwnd, active);
-    }
-}
-
-fn on_hit_left_click(state: &mut HostState, lx: i32, ly: i32) -> Option<DeferredAction> {
-    let hit = state
-        .active
-        .as_ref()
-        .filter(|a| a.closing_since.is_none())
-        .map(|a| hit_test(&a.layout, lx, ly))?;
-
-    match hit {
-        PreviewHit::None => None,
-        PreviewHit::CloseButton(idx) => {
-            close_window_in_preview(state, idx);
-            None
-        }
-        PreviewHit::Item(idx) => {
-            let hwnd_raw = state
-                .active
-                .as_ref()
-                .and_then(|a| a.target.windows.get(idx))
-                .map(|w| w.hwnd_raw)?;
-            hide_immediately(state);
-            Some(DeferredAction::ActivateWindow(hwnd_raw))
-        }
-    }
-}
-
-fn on_hit_middle_click(state: &mut HostState, lx: i32, ly: i32) {
-    let Some(hit) = state
-        .active
-        .as_ref()
-        .filter(|a| a.closing_since.is_none())
-        .map(|a| hit_test(&a.layout, lx, ly))
-    else {
-        return;
-    };
-    match hit {
-        PreviewHit::Item(idx) | PreviewHit::CloseButton(idx) => {
-            close_window_in_preview(state, idx);
-        }
-        PreviewHit::None => {}
-    }
-}
-
-fn on_hit_right_click(state: &mut HostState, lx: i32, ly: i32) -> Option<DeferredAction> {
-    let hit = state
-        .active
-        .as_ref()
-        .filter(|a| a.closing_since.is_none())
-        .map(|a| hit_test(&a.layout, lx, ly))?;
-    let idx = match hit {
-        PreviewHit::Item(i) | PreviewHit::CloseButton(i) => i,
-        PreviewHit::None => return None,
-    };
-
-    let active = state.active.as_ref()?;
-    let win = active.target.windows.get(idx)?.clone();
-    let pinned = active.target.pinned.clone();
-    let app_name = pinned
-        .as_ref()
-        .map(|p| p.name.clone())
-        .or_else(|| active.target.launch.as_ref().map(|l| l.name.clone()))
-        .unwrap_or_else(|| "打开新窗口".to_string());
-    let menu = AppContextMenu {
-        config_path: active.target.config_path.clone(),
-        config: active.target.config.clone(),
-        pinned_id: pinned.map(|p| p.id),
-        launch: active.target.launch.clone(),
-        windows: vec![(win.hwnd_raw, win.title, win.is_active)],
-        app_name,
-        app_icon: win.icon,
-        aumid: None,
-        exe_path: None,
-        kind: ContextMenuKind::PreviewWindow,
-    };
-    let anchor = active.target.anchor;
-    let look = active.target.look.clone();
-
-    // Let `glass_menu` hand off atomically once the context menu is rasterized so
-    // thumbnails never vanish ahead of the glass plate (no empty-frame flash).
-    Some(DeferredAction::OpenContextMenu { menu, anchor, look })
-}
-
-fn close_window_in_preview(state: &mut HostState, idx: usize) {
-    let Some(active) = state.active.as_ref() else {
-        return;
-    };
-    let Some(win) = active.target.windows.get(idx) else {
-        return;
-    };
-    let hwnd_raw = win.hwnd_raw;
-    perform_action(hwnd_raw, WindowAction::Close);
-
-    // Optimistically remove this window from the preview in-place (or close if last).
-    let mut next_target = active.target.clone();
-    let opened_by_click = active.opened_by_click;
-    next_target.windows.retain(|w| w.hwnd_raw != hwnd_raw);
-    if next_target.windows.is_empty() {
-        start_fade_close(state);
-    } else {
-        open_or_switch(state, next_target, opened_by_click);
     }
 }
 
@@ -1321,7 +622,8 @@ fn on_tick(state: &mut HostState) {
         // Dismiss immediately on any mouse click outside both preview & anchor button.
         let lbtn = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
         let rbtn = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
-        let outside_click = (!in_bridge) && ((lbtn && !active.prev_lbtn) || (rbtn && !active.prev_rbtn));
+        let outside_click =
+            (!in_bridge) && ((lbtn && !active.prev_lbtn) || (rbtn && !active.prev_rbtn));
         active.prev_lbtn = lbtn;
         active.prev_rbtn = rbtn;
         if outside_click {
@@ -1367,7 +669,7 @@ fn on_tick(state: &mut HostState) {
     }
 }
 
-fn arm_hide_timer(host_hwnd: HWND, active: &mut ActivePreview) {
+pub(super) fn arm_hide_timer(host_hwnd: HWND, active: &mut ActivePreview) {
     if !active.hide_armed {
         active.hide_armed = true;
         unsafe {
@@ -1376,7 +678,7 @@ fn arm_hide_timer(host_hwnd: HWND, active: &mut ActivePreview) {
     }
 }
 
-fn start_fade_close(state: &mut HostState) {
+pub(super) fn start_fade_close(state: &mut HostState) {
     state.pending_open = None;
     unsafe {
         let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
@@ -1392,7 +694,7 @@ fn start_fade_close(state: &mut HostState) {
     bridge::publish_close_if_gen(active.generation);
     // Keep `hit_hwnd` alive (click-through via `WM_NCHITTEST -> HTTRANSPARENT`) until
     // `finish_hide` so `GlassPlate` never loses its Z-order anchor mid-fade.
-    PREVIEW_OPEN.store(false, Ordering::Release);
+    set_open(false);
 }
 
 fn start_handoff_fade(state: &mut HostState) {
@@ -1402,7 +704,7 @@ fn start_handoff_fade(state: &mut HostState) {
         let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
         let _ = ShowWindow(state.hit_hwnd, SW_HIDE);
     }
-    PREVIEW_OPEN.store(false, Ordering::Release);
+    set_open(false);
     let Some(active) = state.active.as_mut() else {
         return;
     };
@@ -1419,7 +721,7 @@ fn start_handoff_fade(state: &mut HostState) {
     }
 }
 
-fn hide_immediately(state: &mut HostState) {
+pub(super) fn hide_immediately(state: &mut HostState) {
     state.pending_open = None;
     unsafe {
         let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
@@ -1440,7 +742,7 @@ fn finish_hide(state: &mut HostState) {
         thumb.detach();
     }
     state.active = None;
-    PREVIEW_OPEN.store(false, Ordering::Release);
+    set_open(false);
 }
 
 fn work_area(anchor: &MenuAnchor) -> PhysRect {
