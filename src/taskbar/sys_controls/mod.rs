@@ -22,13 +22,15 @@ pub use audio::{adjust_volume_steps, toggle_mute};
 pub use network::NetworkState;
 
 use crate::taskbar::{
-    flyout::{self, FLYOUT_NONE, current_foreground_flyout, take_flyout_at_press},
     pinned::send_key_chord,
-    shell_bar::{is_takeover_active, target_workarea_bottom},
+    shell::{
+        flyout::{self, FLYOUT_NONE, current_foreground_flyout, take_flyout_at_press},
+        shell_bar::{is_takeover_active, target_workarea_bottom},
+    },
 };
 
 // Share flyout category with win32 for click-to-toggle light-dismiss detection.
-pub const FLYOUT_SHELL_PANEL: u8 = crate::taskbar::flyout::FLYOUT_SHELL_PANEL;
+pub const FLYOUT_SHELL_PANEL: u8 = crate::taskbar::shell::flyout::FLYOUT_SHELL_PANEL;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemStatus {

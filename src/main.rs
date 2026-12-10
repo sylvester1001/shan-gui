@@ -24,7 +24,7 @@ use gpui::{
 use crate::{
     config::BarConfig,
     layout::{BarLayout, resolve_geometry},
-    taskbar::shell_bar::{ShellTakeoverGuard, restore_native_taskbar},
+    taskbar::shell::shell_bar::{ShellTakeoverGuard, restore_native_taskbar},
     ui::IslandUiView,
 };
 

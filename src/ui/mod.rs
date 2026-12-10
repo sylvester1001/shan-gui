@@ -165,10 +165,10 @@ impl IslandUiView {
                 crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
                 crate::taskbar::fullscreen::spawn_fullscreen_watcher();
                 if let Some(wa) = geom.target_workarea {
-                    crate::taskbar::shell_bar::takeover_bottom_taskbar(wa);
+                    crate::taskbar::shell::shell_bar::takeover_bottom_taskbar(wa);
                 }
                 start_status_sampler(ui_hwnd_raw);
-                crate::taskbar::tray_probe::spawn_tray_probe_once();
+                crate::taskbar::shell::tray_probe::spawn_tray_probe_once();
                 crate::taskbar::jumplist::warm_aumid_index_async();
                 crate::taskbar::menu::warm_host_async();
                 let _ = this.update(cx, |view, cx| {
@@ -207,21 +207,21 @@ impl IslandUiView {
                         }
                         let actions = take_bar_menu_actions();
                         if actions.quit {
-                            crate::taskbar::shell_bar::restore_native_taskbar();
+                            crate::taskbar::shell::shell_bar::restore_native_taskbar();
                             cx.quit();
                             return;
                         }
                         open_settings_req = actions.open_settings;
                         if actions.toggle_takeover {
-                            crate::taskbar::shell_bar::toggle_takeover(view.target_workarea);
+                            crate::taskbar::shell::shell_bar::toggle_takeover(view.target_workarea);
                         }
                         if cfg_changed {
                             view.pinned = items_for_config(view.config_watcher.config());
                         }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
-                        let search_open = crate::taskbar::flyout::current_foreground_flyout()
-                            == crate::taskbar::flyout::FLYOUT_SEARCH;
+                        let search_open = crate::taskbar::shell::flyout::current_foreground_flyout()
+                            == crate::taskbar::shell::flyout::FLYOUT_SEARCH;
                         let search_changed = search_open != view.search_open;
                         if search_changed {
                             view.search_open = search_open;
@@ -979,7 +979,7 @@ impl Render for IslandUiView {
                 "btn-tray-overflow",
                 self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
                 |view, _, _| {
-                    crate::taskbar::tray_probe::invoke_tray_overflow(
+                    crate::taskbar::shell::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
                     );
                 },

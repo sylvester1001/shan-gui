@@ -80,7 +80,7 @@ fn item_from_pin(app: &PinnedAppConfig) -> PinnedItem {
 }
 
 pub fn execute_pinned_action(action: &PinnedAction) {
-    use crate::taskbar::flyout::{
+    use crate::taskbar::shell::flyout::{
         FLYOUT_SEARCH, FLYOUT_START_MENU, current_foreground_flyout, take_flyout_at_press,
     };
     match action {
@@ -94,13 +94,13 @@ pub fn execute_pinned_action(action: &PinnedAction) {
             // Win toggles Start closed when open, and switches from Search to Start.
             trigger_start_menu();
             if now != FLYOUT_START_MENU {
-                if let Some(bottom) = crate::taskbar::shell_bar::target_workarea_bottom() {
+                if let Some(bottom) = crate::taskbar::shell::shell_bar::target_workarea_bottom() {
                     std::thread::Builder::new()
                         .name("lift-start".into())
                         .spawn(move || {
                             for delay_ms in [30u64, 140] {
                                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                                crate::taskbar::flyout::lift_start_menu_if_needed(bottom);
+                                crate::taskbar::shell::flyout::lift_start_menu_if_needed(bottom);
                             }
                         })
                         .ok();

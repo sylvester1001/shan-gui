@@ -22,12 +22,11 @@ use windows::{
     core::w,
 };
 
+use super::flyout::{self, FLYOUT_NONE, current_foreground_flyout};
 use crate::taskbar::{
-    flyout,
     pinned::dismiss_active_flyout,
     tasks::{NativeButtonTarget, native_button_exact, native_button_matches},
 };
-use crate::taskbar::flyout::{FLYOUT_NONE, current_foreground_flyout};
 
 pub fn spawn_tray_probe_once() {
     if std::env::var_os("SHAN_GUI_NO_SHELL_TAKEOVER").is_some() {

@@ -18,7 +18,7 @@ use windows::Win32::{
 use crate::{
     bar_windows::register_bar_hwnd,
     layout::PhysRect,
-    taskbar::flyout::capture_shell_flyout_before_dismiss,
+    taskbar::shell::flyout::capture_shell_flyout_before_dismiss,
     win32::{
         dwm::disable_dwm_frame,
         window::{has_topmost_style, set_window_zorder},
@@ -177,7 +177,7 @@ fn apply_ui_fullscreen_zorder(hwnd: HWND, phase: crate::taskbar::fullscreen::Yie
             crate::taskbar::fullscreen::YieldPhase::Visible
             | crate::taskbar::fullscreen::YieldPhase::PendingUncloak => {
                 set_window_zorder(hwnd, HWND_TOPMOST);
-                crate::taskbar::shell_bar::ensure_tray_hidden_on_resume();
+                crate::taskbar::shell::shell_bar::ensure_tray_hidden_on_resume();
             }
         }
     }

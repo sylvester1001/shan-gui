@@ -111,7 +111,7 @@ pub fn takeover_bottom_taskbar(target_workarea: PhysRect) {
 
     // Asynchronously notify existing non-tray windows once so maximized apps adjust.
     spawn_workarea_notify("takeover");
-    crate::taskbar::flyout::lift_start_menu_if_needed(target_workarea.bottom);
+    super::flyout::lift_start_menu_if_needed(target_workarea.bottom);
 
     spawn_takeover_guard_thread();
 }
@@ -167,9 +167,9 @@ fn spawn_takeover_guard_thread() {
                     right: TARGET_WA_R.load(Ordering::Relaxed),
                     bottom: TARGET_WA_B.load(Ordering::Relaxed),
                 };
-                crate::taskbar::flyout::fast_lift_cached_flyouts(target.bottom);
+                super::flyout::fast_lift_cached_flyouts(target.bottom);
                 if ticks % 80 == 0 {
-                    crate::taskbar::flyout::lift_start_menu_if_needed(target.bottom);
+                    super::flyout::lift_start_menu_if_needed(target.bottom);
                     ensure_takeover_active_quiet(target);
                 }
                 ticks = ticks.wrapping_add(1);
@@ -236,7 +236,7 @@ pub fn restore_native_taskbar() {
         return;
     }
 
-    crate::taskbar::flyout::restore_start_menu_position();
+    super::flyout::restore_start_menu_position();
 
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
