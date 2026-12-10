@@ -184,18 +184,18 @@ impl DesktopCapture {
 
         let (use_wgc, wgc, duplication) = if dda_forced() {
             log::info!("capture backend=dda reason=SHAN_GUI_CAPTURE=dda");
-            crate::win32::set_bar_capture_exclusion(true);
+            crate::bar_windows::set_bar_capture_exclusion(true);
             (false, None, try_duplicate(&output1, &device))
         } else {
             match super::wgc::WgcSession::start(&device, mon_rect) {
                 Ok(session) => {
-                    crate::win32::set_bar_capture_exclusion(false);
+                    crate::bar_windows::set_bar_capture_exclusion(false);
                     log::info!("capture backend=wgc");
                     (true, Some(session), None)
                 }
                 Err(err) => {
                     log::warn!("capture backend=dda fallback={err:#}");
-                    crate::win32::set_bar_capture_exclusion(true);
+                    crate::bar_windows::set_bar_capture_exclusion(true);
                     (false, None, try_duplicate(&output1, &device))
                 }
             }
@@ -297,7 +297,7 @@ impl DesktopCapture {
             }
             return;
         }
-        crate::win32::set_bar_capture_exclusion(true);
+        crate::bar_windows::set_bar_capture_exclusion(true);
     }
 
     pub fn capture_phys(&self) -> PhysRect {
@@ -741,7 +741,7 @@ impl DesktopCapture {
         log::warn!("capture backend=dda fallback={reason}");
         self.use_wgc = false;
         self.wgc = None;
-        crate::win32::set_bar_capture_exclusion(true);
+        crate::bar_windows::set_bar_capture_exclusion(true);
         self.duplication = try_duplicate(&self.output1, &self.device);
         self.last_reinit_attempt = Some(Instant::now());
         CaptureUpdate {

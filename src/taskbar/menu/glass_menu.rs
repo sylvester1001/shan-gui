@@ -922,7 +922,7 @@ fn measure(
 
 fn work_area(anchor: &MenuAnchor) -> PhysRect {
     let x = anchor.button.left + anchor.button.width() / 2;
-    crate::win32::work_area_at(x, anchor.bar_top).unwrap_or(PhysRect {
+    crate::win32::window::work_area_at(x, anchor.bar_top).unwrap_or(PhysRect {
         left: anchor.button.left - 4000,
         top: anchor.bar_top - 4000,
         right: anchor.button.right + 4000,
@@ -2044,7 +2044,7 @@ unsafe extern "system" fn menu_wndproc(
                         ));
                     }
                 }
-                if !crate::win32::has_topmost_style(hwnd) {
+                if !crate::win32::window::has_topmost_style(hwnd) {
                     unsafe {
                         let _ = SetWindowPos(
                             hwnd,

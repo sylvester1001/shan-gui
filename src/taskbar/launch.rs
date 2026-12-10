@@ -129,8 +129,7 @@ fn launch_blocking(app: &PinnedAppConfig) {
             // GUI apps that call `AttachConsole(ATTACH_PARENT_PROCESS)` (such as Electron) would
             // otherwise attach to our terminal and bleed logs into it. Routing through a 1 ms
             // console-free detached helper severs parent-console inheritance completely.
-            let is_gui = crate::win32::read_pe_subsystem(Path::new(&exe))
-                == Some(crate::win32::PeSubsystem::WindowsGui);
+            let is_gui = read_pe_subsystem(Path::new(&exe)) == Some(PeSubsystem::WindowsGui);
             if is_gui && current_process_has_console() {
                 spawn_launch_helper(&HelperCommand::Exe { exe, args, cwd });
                 return;
@@ -250,15 +249,15 @@ fn spawn_direct_exe(exe: &str, args: Option<&str>, cwd: Option<&str>) -> Result<
         cmdline.push(' ');
         cmdline.push_str(extra);
     }
-    let flags = direct_exe_creation_flags(crate::win32::read_pe_subsystem(Path::new(exe)));
+    let flags = direct_exe_creation_flags(read_pe_subsystem(Path::new(exe)));
     create_process_isolated(exe, &cmdline, cwd, flags).map(|proc| proc.pid)
 }
 
-fn direct_exe_creation_flags(subsystem: Option<crate::win32::PeSubsystem>) -> PROCESS_CREATION_FLAGS {
+fn direct_exe_creation_flags(subsystem: Option<PeSubsystem>) -> PROCESS_CREATION_FLAGS {
     match subsystem {
         // GUI binaries (e.g. Electron, Chromium, Win32 GUI apps) should never inherit or allocate
         // a console; detaching prevents console log bleed into debug shells.
-        Some(crate::win32::PeSubsystem::WindowsGui) => {
+        Some(PeSubsystem::WindowsGui) => {
             DETACHED_PROCESS | CREATE_DEFAULT_ERROR_MODE
         }
         // Console apps and unknown targets get their own console so Ctrl+C works normally.
@@ -707,9 +706,85 @@ fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(Some(0)).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeSubsystem {
+    WindowsGui,
+    WindowsCui,
+    Other(u16),
+}
+
+/// Reads the PE optional-header `Subsystem` field of a Windows executable without loading it.
+/// Returns `None` if the file cannot be opened or is not a valid PE32/PE32+ image.
+fn read_pe_subsystem(path: &Path) -> Option<PeSubsystem> {
+    let mut file = std::fs::File::open(path).ok()?;
+    parse_pe_subsystem(&mut file)
+}
+
+fn parse_pe_subsystem<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Option<PeSubsystem> {
+    use std::io::SeekFrom;
+
+    let mut dos = [0u8; 64];
+    reader.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_offset < 64 {
+        return None;
+    }
+
+    // 4-byte "PE\0\0" + 20-byte COFF header + first 70 bytes of Optional Header
+    // (`Subsystem` sits at offset 68 in both PE32 and PE32+ optional headers -> 24 + 68 = 92).
+    reader.seek(SeekFrom::Start(pe_offset)).ok()?;
+    let mut pe = [0u8; 94];
+    reader.read_exact(&mut pe).ok()?;
+    if &pe[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let magic = u16::from_le_bytes([pe[24], pe[25]]);
+    if magic != 0x010b && magic != 0x020b {
+        return None;
+    }
+    let subsystem = u16::from_le_bytes([pe[92], pe[93]]);
+    Some(match subsystem {
+        2 => PeSubsystem::WindowsGui,
+        3 => PeSubsystem::WindowsCui,
+        other => PeSubsystem::Other(other),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn synthetic_pe(magic: u16, subsystem: u16) -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let mut buf = vec![0u8; pe_off + 96];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_off + 24..pe_off + 26].copy_from_slice(&magic.to_le_bytes());
+        buf[pe_off + 92..pe_off + 94].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parses_pe32_and_pe32_plus_subsystems() {
+        assert_eq!(
+            parse_pe_subsystem(&mut Cursor::new(synthetic_pe(0x020b, 2))),
+            Some(PeSubsystem::WindowsGui)
+        );
+        assert_eq!(
+            parse_pe_subsystem(&mut Cursor::new(synthetic_pe(0x010b, 3))),
+            Some(PeSubsystem::WindowsCui)
+        );
+        assert_eq!(
+            parse_pe_subsystem(&mut Cursor::new(b"not a pe file".as_slice())),
+            None
+        );
+    }
 
     fn pin(exe: Option<&str>, aumid: Option<&str>, args: Option<&str>) -> PinnedAppConfig {
         PinnedAppConfig {

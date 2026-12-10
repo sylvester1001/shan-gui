@@ -131,7 +131,7 @@ pub fn create_glass_window(rect: PhysRect, ui_hwnd: HWND) -> Result<HWND> {
 
         // Capture exclusion is applied by the active backend. WGC leaves this at
         // WDA_NONE; Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before it acquires.
-        crate::win32::register_bar_hwnd(hwnd.0 as isize);
+        crate::bar_windows::register_bar_hwnd(hwnd.0 as isize);
 
         // Place glass_hwnd immediately below ui_hwnd in Z-order
         let _ = SetWindowPos(

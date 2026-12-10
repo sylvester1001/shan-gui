@@ -80,7 +80,7 @@ fn item_from_pin(app: &PinnedAppConfig) -> PinnedItem {
 }
 
 pub fn execute_pinned_action(action: &PinnedAction) {
-    use crate::win32::{
+    use crate::taskbar::flyout::{
         FLYOUT_SEARCH, FLYOUT_START_MENU, current_foreground_flyout, take_flyout_at_press,
     };
     match action {

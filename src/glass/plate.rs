@@ -1297,7 +1297,7 @@ impl GlassPlate {
         unsafe {
             let _ = DwmFlush();
         }
-        crate::win32::register_bar_hwnd(hwnd.0 as isize);
+        crate::bar_windows::register_bar_hwnd(hwnd.0 as isize);
         Ok(())
     }
 
@@ -1399,7 +1399,7 @@ impl GlassPlate {
                 } else {
                     if was_new {
                         if let Some(hwnd) = self.hwnd {
-                            crate::win32::register_bar_hwnd(hwnd.0 as isize);
+                            crate::bar_windows::register_bar_hwnd(hwnd.0 as isize);
                         }
                         capture.refresh_popup_exclusion();
                     }
@@ -1720,7 +1720,7 @@ fn insert_after(content: isize) -> HWND {
     }
     let hwnd = HWND(content as *mut core::ffi::c_void);
     if unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
-        && crate::win32::has_topmost_style(hwnd)
+        && crate::win32::window::has_topmost_style(hwnd)
     {
         hwnd
     } else {
@@ -1857,7 +1857,7 @@ impl GlassPlate {
             return;
         };
         unsafe {
-            let need_topmost = !crate::win32::has_topmost_style(plate);
+            let need_topmost = !crate::win32::window::has_topmost_style(plate);
             if need_topmost {
                 let _ = SetWindowPos(
                     plate,
@@ -1896,7 +1896,7 @@ impl GlassPlate {
         let width = plate.width().max(1);
         let height = plate.height().max(1);
         unsafe {
-            if !crate::win32::has_topmost_style(hwnd) {
+            if !crate::win32::window::has_topmost_style(hwnd) {
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -1936,7 +1936,7 @@ impl GlassPlate {
         let height = plate.height().max(1) as u32;
         if self.hwnd.is_none() {
             let hwnd = create_plate_window(plate)?;
-            crate::win32::register_bar_hwnd(hwnd.0 as isize);
+            crate::bar_windows::register_bar_hwnd(hwnd.0 as isize);
             self.hwnd = Some(hwnd);
             self.current_window_rect = Some(plate);
         }

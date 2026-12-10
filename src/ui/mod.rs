@@ -42,6 +42,8 @@ mod right_zone;
 mod settings;
 pub(crate) mod text_shadow;
 pub(crate) mod typography;
+#[cfg(windows)]
+mod win32_host;
 
 use drag_motion::DragMotionState;
 use focus::{
@@ -140,7 +142,7 @@ impl IslandUiView {
         cx: &mut Context<Self>,
     ) -> Self {
         #[cfg(target_os = "windows")]
-        let ui_hwnd_raw = crate::win32::hwnd_from_gpui_window(window)
+        let ui_hwnd_raw = crate::win32::window::hwnd_from_gpui_window(window)
             .map(|h| h.0 as isize)
             .unwrap_or(0);
         #[cfg(not(target_os = "windows"))]
@@ -158,7 +160,7 @@ impl IslandUiView {
             // synchronous WM_SIZE/WM_MOVE callbacks don't hit `RefCell already borrowed`.
             cx.spawn(async move |this, cx| {
                 Timer::after(Duration::from_millis(1)).await;
-                crate::win32::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
+                win32_host::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
                 crate::taskbar::fullscreen::register_ui_hwnd(ui_hwnd_raw);
                 crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
                 crate::taskbar::fullscreen::spawn_fullscreen_watcher();
@@ -218,8 +220,8 @@ impl IslandUiView {
                         }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();
-                        let search_open = crate::win32::current_foreground_flyout()
-                            == crate::win32::FLYOUT_SEARCH;
+                        let search_open = crate::taskbar::flyout::current_foreground_flyout()
+                            == crate::taskbar::flyout::FLYOUT_SEARCH;
                         let search_changed = search_open != view.search_open;
                         if search_changed {
                             view.search_open = search_open;
@@ -823,7 +825,7 @@ impl IslandUiView {
     }
 
     fn live_bar_origin_phys(&self) -> (i32, i32) {
-        crate::win32::client_origin_phys(self.ui_hwnd_raw)
+        crate::win32::window::client_origin_phys(self.ui_hwnd_raw)
             .unwrap_or((self.bar_left_phys, self.bar_top_phys))
     }
 

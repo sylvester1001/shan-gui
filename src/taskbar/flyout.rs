@@ -7,25 +7,87 @@
 
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicIsize, Ordering},
+    atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering},
 };
 
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-        System::Threading::{
-            OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+        System::{
+            SystemInformation::GetTickCount64,
+            Threading::{
+                OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
         },
         UI::WindowsAndMessaging::{
-            FindWindowExW, GetClassNameW, GetWindowRect, GetWindowTextW,
+            FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
             GetWindowThreadProcessId, IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE,
             SWP_NOZORDER, SetWindowPos,
         },
     },
     core::PWSTR,
 };
+
+pub const FLYOUT_NONE: u8 = 0;
+pub const FLYOUT_START_MENU: u8 = 1;
+pub const FLYOUT_SEARCH: u8 = 2;
+pub const FLYOUT_SHELL_PANEL: u8 = 3;
+
+static DISMISSED_FLYOUT_KIND: AtomicU8 = AtomicU8::new(FLYOUT_NONE);
+static DISMISSED_FLYOUT_TICK: AtomicU64 = AtomicU64::new(0);
+
+pub fn foreground_shell_flyout_hwnd() -> Option<(u8, HWND)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let exe = process_exe_name(pid)?;
+        let kind = match exe.as_str() {
+            "startmenuexperiencehost.exe" => FLYOUT_START_MENU,
+            "searchhost.exe" | "searchapp.exe" => FLYOUT_SEARCH,
+            "shellexperiencehost.exe" | "controlcenter.exe" | "shellhost.exe" => FLYOUT_SHELL_PANEL,
+            _ => return None,
+        };
+        Some((kind, fg))
+    }
+}
+
+pub fn current_foreground_flyout() -> u8 {
+    // Check Start menu first via FindWindowExW: on Windows 11 24H2+, Start can keep
+    // SearchHost.exe as GetForegroundWindow() while StartMenuExperienceHost is open.
+    if start_menu_shown() {
+        return FLYOUT_START_MENU;
+    }
+    foreground_shell_flyout_hwnd()
+        .map(|(k, _)| k)
+        .unwrap_or(FLYOUT_NONE)
+}
+
+pub(crate) fn capture_shell_flyout_before_dismiss() {
+    let kind = current_foreground_flyout();
+    if kind != FLYOUT_NONE {
+        DISMISSED_FLYOUT_KIND.store(kind, Ordering::Release);
+        DISMISSED_FLYOUT_TICK.store(unsafe { GetTickCount64() }, Ordering::Release);
+    }
+}
+
+/// Returns which shell flyout (if any) was in the foreground when the mouse was pressed on
+/// the bar within the last `within_ms`, and clears the record.
+pub fn take_flyout_at_press(within_ms: u64) -> u8 {
+    let kind = DISMISSED_FLYOUT_KIND.swap(FLYOUT_NONE, Ordering::AcqRel);
+    let elapsed =
+        unsafe { GetTickCount64() }.saturating_sub(DISMISSED_FLYOUT_TICK.load(Ordering::Acquire));
+    if elapsed <= within_ms {
+        kind
+    } else {
+        FLYOUT_NONE
+    }
+}
 
 static CACHED_START_HWND: AtomicIsize = AtomicIsize::new(0);
 static CACHED_QUICK_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);

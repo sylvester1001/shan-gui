@@ -45,7 +45,7 @@ use windows::{
 };
 use windows_collections::IIterable;
 
-use crate::{layout::PhysRect, win32};
+use crate::{bar_windows, layout::PhysRect};
 
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -175,7 +175,7 @@ impl WgcSession {
             .cast::<IDisplayGraphicsCaptureSession>()
             .context("IDisplayGraphicsCaptureSession is missing")?;
         let exclusion = exclusion_list()?;
-        let window_count = win32::bar_hwnds().len();
+        let window_count = bar_windows::bar_hwnds().len();
         display
             .SetWindowExclusionList(&exclusion)
             .context("SetWindowExclusionList failed")?;
@@ -367,7 +367,7 @@ fn frame_texture(frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
 }
 
 fn exclusion_list() -> Result<IIterable<WindowId>> {
-    let hwnds = win32::bar_hwnds();
+    let hwnds = bar_windows::bar_hwnds();
     if hwnds.is_empty() {
         bail!("no bar windows registered for WGC exclusion");
     }

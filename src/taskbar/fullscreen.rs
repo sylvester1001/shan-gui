@@ -137,11 +137,11 @@ fn lock_state() -> std::sync::MutexGuard<'static, YieldState> {
 
 fn set_windows_cloaked(ui_raw: isize, glass_raw: isize, cloaked: bool) {
     if cloaked {
-        crate::win32::set_window_cloaked(ui_raw, true);
-        crate::win32::set_window_cloaked(glass_raw, true);
+        crate::win32::dwm::set_window_cloaked(ui_raw, true);
+        crate::win32::dwm::set_window_cloaked(glass_raw, true);
     } else {
-        crate::win32::set_window_cloaked(glass_raw, false);
-        crate::win32::set_window_cloaked(ui_raw, false);
+        crate::win32::dwm::set_window_cloaked(glass_raw, false);
+        crate::win32::dwm::set_window_cloaked(ui_raw, false);
     }
 }
 

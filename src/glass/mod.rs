@@ -39,7 +39,7 @@ use crate::{
     },
     layout::{BarLayout, PhysRect, ResolvedGeometry},
     taskbar::fullscreen::{self, FullscreenDetector, YieldPhase},
-    win32::{has_topmost_style, set_window_zorder},
+    win32::window::{has_topmost_style, set_window_zorder},
 };
 
 pub fn spawn_glass_thread(ui_hwnd_raw: isize, geom: ResolvedGeometry, layout: BarLayout) {

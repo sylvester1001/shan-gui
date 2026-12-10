@@ -48,7 +48,7 @@ use crate::taskbar::{
     pinned::send_key_chord,
     shell_bar::{is_takeover_active, target_workarea_bottom},
 };
-use crate::win32::{FLYOUT_NONE, current_foreground_flyout, take_flyout_at_press};
+use crate::taskbar::flyout::{FLYOUT_NONE, current_foreground_flyout, take_flyout_at_press};
 
 const WM_IME_CONTROL: u32 = 0x0283;
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
@@ -57,7 +57,7 @@ const IMC_GETOPENSTATUS: usize = 0x0005;
 const IME_CMODE_NATIVE: usize = 0x0001;
 
 // Share flyout category with win32 for click-to-toggle light-dismiss detection.
-pub const FLYOUT_SHELL_PANEL: u8 = crate::win32::FLYOUT_SHELL_PANEL;
+pub const FLYOUT_SHELL_PANEL: u8 = crate::taskbar::flyout::FLYOUT_SHELL_PANEL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkState {
