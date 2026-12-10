@@ -4,6 +4,7 @@ mod assets;
 mod broker;
 mod config;
 mod diag;
+mod fs_watch;
 mod glass;
 mod layout;
 mod taskbar;

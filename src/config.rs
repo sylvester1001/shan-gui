@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::glass::params::FileMtimeWatcher;
+use crate::fs_watch::FileMtimeWatcher;
 
 /// Outer bar shell geometry mode. `DockIsland` is reserved in schema for a future
 /// content-sized floating island layout.
