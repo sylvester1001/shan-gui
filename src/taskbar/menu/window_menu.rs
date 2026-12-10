@@ -15,7 +15,8 @@ use windows::Win32::{
 use windows::core::PCWSTR;
 
 use super::bar_menu::mark_bar_config_dirty;
-use super::glass_menu::{self, GlassRow, MenuIcon};
+use super::host;
+use super::model::{GlassRow, MenuIcon};
 use crate::taskbar::popup::{IconBitmap, MenuAnchor};
 use crate::config::{BarConfig, PinnedAppConfig};
 use crate::taskbar::jumplist::{self, JumpLaunchTarget};
@@ -60,7 +61,7 @@ enum MenuCommand {
 /// Jump List loading and localized Shell display names run lazily on `glass-menu-host`
 /// so the GPUI UI thread never blocks on COM/filesystem reads.
 pub fn request_app_context_menu(request: AppContextMenu, anchor: MenuAnchor, look: MenuLook) {
-    glass_menu::open_glass_menu_lazy(anchor, look, move || build_app_menu(request))
+    host::open_glass_menu_lazy(anchor, look, move || build_app_menu(request))
 }
 
 fn build_app_menu(request: AppContextMenu) -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) {

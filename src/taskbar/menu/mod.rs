@@ -1,9 +1,12 @@
 //! Liquid Glass popup menus opened from the bar.
 
 mod bar_menu;
-mod glass_menu;
 mod hit;
+mod host;
+mod icon_worker;
+mod model;
 pub(crate) mod popup;
+mod render;
 mod window_menu;
 
 pub use bar_menu::{
@@ -17,5 +20,5 @@ pub(crate) fn is_open() -> bool {
 }
 
 pub(crate) fn warm_host_async() {
-    glass_menu::warm_host_async();
+    host::warm_host_async();
 }
