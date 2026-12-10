@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::taskbar::menu::text::{self, LabelPaint};
 use crate::theme::Material;
 use crate::ui::text_shadow::composite_clear_text_layer_bgra;
-use crate::ui::typography::MenuFonts;
+use crate::fonts::MenuFonts;
 
 use super::layout::{
     FALLBACK_ICON_SIZE_LOGICAL, LocalRect, PreviewHit, PreviewLayout, PreviewMode,

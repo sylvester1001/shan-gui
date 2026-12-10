@@ -1,7 +1,10 @@
 //! Semantic color palette (`0xRRGGBBAA`) used by the bar UI across themes.
 
 use crate::config::InactiveCardStyle;
-use crate::theme::GlassThemeKind;
+use crate::theme::{
+    GlassThemeKind, TEXT_PRIMARY_DARK_INK, TEXT_PRIMARY_LIGHT_INK, TEXT_SECONDARY_DARK_INK,
+    TEXT_SECONDARY_LIGHT_INK,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiPalette {
@@ -69,8 +72,8 @@ impl UiPalette {
     /// iOS-style deep obsidian smoked glass: crisp white ink with subtle luminous frost pills.
     pub const fn dark_smoked() -> Self {
         Self {
-            text_primary: 0xf8fafcff,
-            text_secondary: 0xffffffc4,
+            text_primary: TEXT_PRIMARY_LIGHT_INK,
+            text_secondary: TEXT_SECONDARY_LIGHT_INK,
 
             divider: 0xffffff22,
             capsule_divider: 0xffffff18,
@@ -165,8 +168,8 @@ impl UiPalette {
     /// Airy ice-light frost glass: crisp dark charcoal ink with subtle crystal glass capsules.
     pub const fn frost() -> Self {
         Self {
-            text_primary: 0x14161aff,
-            text_secondary: 0x1e2430b8,
+            text_primary: TEXT_PRIMARY_DARK_INK,
+            text_secondary: TEXT_SECONDARY_DARK_INK,
 
             divider: 0x0f172a1c,
             capsule_divider: 0x0f172a16,
@@ -210,8 +213,3 @@ impl UiPalette {
         }
     }
 }
-
-pub const TEXT_PRIMARY_LIGHT_INK: u32 = UiPalette::dark_smoked().text_primary;
-pub const TEXT_SECONDARY_LIGHT_INK: u32 = UiPalette::dark_smoked().text_secondary;
-pub const TEXT_PRIMARY_DARK_INK: u32 = UiPalette::frost().text_primary;
-pub const TEXT_SECONDARY_DARK_INK: u32 = UiPalette::frost().text_secondary;

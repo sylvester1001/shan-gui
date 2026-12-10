@@ -57,7 +57,7 @@ const WM_APP_MENU_ICONS: u32 = WM_APP + 0x22;
 
 use crate::taskbar::jumplist::JumpIconSpec;
 use crate::theme::{CornerShape, Material, MenuLook, MenuSpacing};
-use crate::ui::typography::MenuFonts;
+use crate::fonts::MenuFonts;
 
 const TIMER_TICK: usize = 1;
 
@@ -2165,7 +2165,7 @@ mod tests {
 
     #[test]
     fn pending_and_bitmap_icons_produce_identical_menu_geometry() {
-        let fonts = crate::ui::typography::menu_fonts(crate::config::UiFontPreset::Auto, 400);
+        let fonts = crate::fonts::menu_fonts(crate::config::UiFontPreset::Auto, 400);
         let spacing = crate::theme::menu_spacing();
         let pending_rows = vec![
             GlassRow::header("最近"),
@@ -2203,7 +2203,7 @@ mod tests {
 
     #[test]
     fn layered_hover_composite_matches_single_pass_within_1_lsb_and_leaves_no_residue() {
-        let fonts = crate::ui::typography::menu_fonts(crate::config::UiFontPreset::Auto, 400);
+        let fonts = crate::fonts::menu_fonts(crate::config::UiFontPreset::Auto, 400);
         let spacing = crate::theme::menu_spacing();
         let corners = crate::theme::menu_corners();
         let material = crate::theme::menu_material(crate::theme::GlassThemeKind::Clear);

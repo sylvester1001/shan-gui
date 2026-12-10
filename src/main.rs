@@ -5,6 +5,7 @@ mod bar_windows;
 mod broker;
 mod config;
 mod diag;
+mod fonts;
 mod fs_watch;
 mod glass;
 mod layout;

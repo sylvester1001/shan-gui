@@ -22,7 +22,7 @@ use windows::{
     core::{BOOL, Interface, PCWSTR, implement, w},
 };
 
-use crate::ui::typography::MenuFonts;
+use crate::fonts::MenuFonts;
 
 const FONT_PX: f32 = 12.0;
 
