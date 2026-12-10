@@ -9,6 +9,7 @@ mod latency;
 pub mod params;
 mod plate;
 pub(crate) mod shaders;
+mod timing;
 mod window;
 
 use std::time::{Duration, Instant};
