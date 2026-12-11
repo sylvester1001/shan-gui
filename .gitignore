@@ -1,5 +1,11 @@
-/target/
+target/
 *.log
 *.pdb
 .DS_Store
 Thumbs.db
+
+# local notes and experiments
+/docs/
+/experiments/
+/handbook/
+.idea/workspace.xml
