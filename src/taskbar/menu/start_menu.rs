@@ -1,5 +1,5 @@
-//! Start button right-click menu (Windows 11 Win+X Quick Link menu) with an in-place
-//! Liquid Glass power submenu (`关机或注销`).
+//! Start button right-click menu (Windows 11 Win+X Quick Link menu) with a cascading
+//! right-side Liquid Glass power submenu (`关机或注销`).
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -47,11 +47,19 @@ const CMD_RUN: usize = 15;
 const CMD_POWER_SUBMENU: usize = 16;
 const CMD_DESKTOP: usize = 17;
 
-const CMD_POWER_BACK: usize = 100;
 const CMD_POWER_SIGN_OUT: usize = 101;
 const CMD_POWER_SLEEP: usize = 102;
 const CMD_POWER_SHUTDOWN: usize = 103;
 const CMD_POWER_RESTART: usize = 104;
+
+fn power_submenu_rows() -> Vec<GlassRow> {
+    vec![
+        GlassRow::item(CMD_POWER_SIGN_OUT, "注销", true, false),
+        GlassRow::item(CMD_POWER_SLEEP, "睡眠", true, false),
+        GlassRow::item(CMD_POWER_SHUTDOWN, "关机", true, false),
+        GlassRow::item(CMD_POWER_RESTART, "重启", true, false),
+    ]
+}
 
 fn start_menu_rows() -> Vec<GlassRow> {
     vec![
@@ -72,19 +80,8 @@ fn start_menu_rows() -> Vec<GlassRow> {
         GlassRow::item(CMD_SEARCH, "搜索", true, false),
         GlassRow::item(CMD_RUN, "运行", true, false),
         GlassRow::separator(),
-        GlassRow::submenu_item(CMD_POWER_SUBMENU, "关机或注销"),
+        GlassRow::submenu_item(CMD_POWER_SUBMENU, "关机或注销", power_submenu_rows()),
         GlassRow::item(CMD_DESKTOP, "桌面", true, false),
-    ]
-}
-
-fn power_submenu_rows() -> Vec<GlassRow> {
-    vec![
-        GlassRow::item(CMD_POWER_BACK, "‹ 返回", true, false),
-        GlassRow::separator(),
-        GlassRow::item(CMD_POWER_SIGN_OUT, "注销", true, false),
-        GlassRow::item(CMD_POWER_SLEEP, "睡眠", true, false),
-        GlassRow::item(CMD_POWER_SHUTDOWN, "关机", true, false),
-        GlassRow::item(CMD_POWER_RESTART, "重启", true, false),
     ]
 }
 
@@ -101,21 +98,10 @@ fn compact_start_look(mut look: MenuLook) -> MenuLook {
 pub fn request_start_context_menu(anchor: MenuAnchor, look: MenuLook) {
     let menu_look = compact_start_look(look);
     let rows = start_menu_rows();
-    let reopen_look = menu_look.clone();
-    host::open_glass_menu(rows, anchor, menu_look, move |cmd| {
-        dispatch_start_command(cmd, anchor, reopen_look);
-    });
+    host::open_glass_menu(rows, anchor, menu_look, dispatch_start_command);
 }
 
-fn open_power_submenu(anchor: MenuAnchor, look: MenuLook) {
-    let rows = power_submenu_rows();
-    let reopen_look = look.clone();
-    host::open_glass_menu(rows, anchor, look, move |cmd| {
-        dispatch_power_command(cmd, anchor, reopen_look);
-    });
-}
-
-fn dispatch_start_command(cmd: usize, anchor: MenuAnchor, look: MenuLook) {
+fn dispatch_start_command(cmd: usize) {
     match cmd {
         CMD_INSTALLED_APPS => shell_open("ms-settings:appsfeatures", None),
         CMD_POWER_OPTIONS => shell_open("ms-settings:powersleep", None),
@@ -135,15 +121,7 @@ fn dispatch_start_command(cmd: usize, anchor: MenuAnchor, look: MenuLook) {
             "explorer.exe",
             Some("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
         ),
-        CMD_POWER_SUBMENU => open_power_submenu(anchor, look),
         CMD_DESKTOP => send_key_chord(&[VK_LWIN, VK_D]),
-        _ => {}
-    }
-}
-
-fn dispatch_power_command(cmd: usize, anchor: MenuAnchor, look: MenuLook) {
-    match cmd {
-        CMD_POWER_BACK => request_start_context_menu(anchor, look),
         CMD_POWER_SIGN_OUT => run_hidden_shutdown(&["/l"]),
         CMD_POWER_SLEEP => unsafe {
             let _ = SetSuspendState(false, false, false);
@@ -233,16 +211,14 @@ mod tests {
             ]
         );
         let power_row = rows.iter().find(|r| r.id == CMD_POWER_SUBMENU).unwrap();
-        assert!(power_row.submenu);
-    }
-
-    #[test]
-    fn power_submenu_includes_back_and_all_power_actions() {
-        let rows = power_submenu_rows();
-        let labels: Vec<&str> = rows
+        assert!(power_row.has_submenu());
+        let sub_labels: Vec<&str> = power_row
+            .submenu_rows
+            .as_ref()
+            .unwrap()
             .iter()
-            .map(|r| if r.separator { "---" } else { r.label.as_str() })
+            .map(|r| r.label.as_str())
             .collect();
-        assert_eq!(labels, vec!["‹ 返回", "---", "注销", "睡眠", "关机", "重启"]);
+        assert_eq!(sub_labels, vec!["注销", "睡眠", "关机", "重启"]);
     }
 }

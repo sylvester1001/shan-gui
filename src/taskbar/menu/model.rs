@@ -32,11 +32,15 @@ pub(super) struct GlassRow {
     pub checked: bool,
     pub separator: bool,
     pub header: bool,
-    pub submenu: bool,
+    pub submenu_rows: Option<Vec<GlassRow>>,
     pub icon: Option<MenuIcon>,
 }
 
 impl GlassRow {
+    pub(super) fn has_submenu(&self) -> bool {
+        self.submenu_rows.is_some()
+    }
+
     pub(super) fn item(id: usize, label: impl Into<String>, enabled: bool, checked: bool) -> Self {
         Self {
             id,
@@ -45,12 +49,16 @@ impl GlassRow {
             checked,
             separator: false,
             header: false,
-            submenu: false,
+            submenu_rows: None,
             icon: None,
         }
     }
 
-    pub(super) fn submenu_item(id: usize, label: impl Into<String>) -> Self {
+    pub(super) fn submenu_item(
+        id: usize,
+        label: impl Into<String>,
+        children: Vec<GlassRow>,
+    ) -> Self {
         Self {
             id,
             label: label.into(),
@@ -58,7 +66,7 @@ impl GlassRow {
             checked: false,
             separator: false,
             header: false,
-            submenu: true,
+            submenu_rows: Some(children),
             icon: None,
         }
     }
@@ -77,7 +85,7 @@ impl GlassRow {
             checked,
             separator: false,
             header: false,
-            submenu: false,
+            submenu_rows: None,
             icon,
         }
     }
@@ -90,7 +98,7 @@ impl GlassRow {
             checked: false,
             separator: false,
             header: true,
-            submenu: false,
+            submenu_rows: None,
             icon: None,
         }
     }
@@ -103,13 +111,14 @@ impl GlassRow {
             checked: false,
             separator: true,
             header: false,
-            submenu: false,
+            submenu_rows: None,
             icon: None,
         }
     }
 }
 
 pub(super) struct MenuState {
+    pub(super) plate_slot: crate::glass::bridge::PlateSlot,
     pub(super) rows: Vec<GlassRow>,
     pub(super) tops: Vec<i32>,
     pub(super) row_h: i32,
@@ -235,7 +244,7 @@ pub(super) fn measure(
             continue;
         }
         let (width, _) = text::text_size(&display_label(row), fonts, scale)?;
-        let trailing = if row.submenu {
+        let trailing = if row.has_submenu() {
             icon_sz + (12.0 * scale).round().max(1.0) as i32
         } else {
             0

@@ -11,6 +11,7 @@ use windows::Win32::Graphics::{
 use crate::layout::PhysRect;
 
 use super::{DesktopCapture, create_backdrop_texture, dirty::bottom_strip_bounds};
+use crate::glass::bridge::PlateSlot;
 
 /// Default bottom desktop strip cached while hovering or opening menus.
 /// 1440px covers even tall 4K Jump List menus (up to 960 logical px at 150% DPI)
@@ -20,15 +21,40 @@ pub(super) const DEFAULT_MENU_STRIP_HEIGHT: u32 = 1440;
 
 
 impl DesktopCapture {
-    pub fn set_plate_region(&mut self, region: Option<PhysRect>) {
-        if self.plate_region != region {
+    pub(super) fn active_plate_union(&self) -> Option<PhysRect> {
+        let mut acc: Option<PhysRect> = None;
+        for slot in &self.plate_slots {
+            if let Some(r) = slot.region {
+                acc = Some(match acc {
+                    Some(prev) => PhysRect {
+                        left: prev.left.min(r.left),
+                        top: prev.top.min(r.top),
+                        right: prev.right.max(r.right),
+                        bottom: prev.bottom.max(r.bottom),
+                    },
+                    None => r,
+                });
+            }
+        }
+        acc
+    }
+
+    pub(super) fn any_plate_missing_tex(&self) -> bool {
+        self.plate_slots
+            .iter()
+            .any(|slot| slot.region.is_some() && slot.tex.is_none())
+    }
+
+    pub fn set_plate_region_for(&mut self, slot: PlateSlot, region: Option<PhysRect>) {
+        let idx = slot.index();
+        if self.plate_slots[idx].region != region {
             self.plate_present_echo = 0;
         }
-        self.plate_region = region;
+        self.plate_slots[idx].region = region;
         let Some(region) = region else {
-            self.plate_size = (0, 0);
-            self.plate_tex = None;
-            self.plate_srv = None;
+            self.plate_slots[idx].size = (0, 0);
+            self.plate_slots[idx].tex = None;
+            self.plate_slots[idx].srv = None;
             return;
         };
         let mon_h = self.mon_rect.height().max(1) as u32;
@@ -37,24 +63,25 @@ impl DesktopCapture {
             self.strip_min_height = needed_from_bottom.min(mon_h);
         }
         if self.strip_cache_stale {
-            self.plate_size = (0, 0);
-            self.plate_tex = None;
-            self.plate_srv = None;
+            self.plate_slots[idx].size = (0, 0);
+            self.plate_slots[idx].tex = None;
+            self.plate_slots[idx].srv = None;
             return;
         }
         if let Some(src) = self.strip_cache_tex.clone() {
             let (w, h) = self.strip_cache_size;
             let origin_y = self.strip_cache_origin_y;
-            self.copy_plate_with_origin(&src, w, h, origin_y);
+            copy_single_plate_slot(self, idx, &src, w, h, origin_y);
         }
     }
 
-    pub fn plate_sources(&self) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView)> {
-        Some((self.plate_tex.as_ref()?, self.plate_srv.as_ref()?))
+    pub fn plate_sources_for(
+        &self,
+        slot: PlateSlot,
+    ) -> Option<(&ID3D11Texture2D, &ID3D11ShaderResourceView)> {
+        let entry = &self.plate_slots[slot.index()];
+        Some((entry.tex.as_ref()?, entry.srv.as_ref()?))
     }
-
-    /// WGC: push the current HWND list again. DDA: set `WDA_EXCLUDEFROMCAPTURE`
-    /// on every registered window, including a popup that appeared after startup.
 
     pub(super) fn cache_monitor_frame(&mut self, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
         if tex_w == 0 || tex_h == 0 {
@@ -141,16 +168,6 @@ impl DesktopCapture {
     pub(super) fn copy_plate(&mut self, src: &ID3D11Texture2D, tex_w: u32, tex_h: u32) {
         copy_plate_from(self, src, tex_w, tex_h, 0);
     }
-
-    pub(super) fn copy_plate_with_origin(
-        &mut self,
-        src: &ID3D11Texture2D,
-        tex_w: u32,
-        tex_h: u32,
-        origin_y: u32,
-    ) {
-        copy_plate_from(self, src, tex_w, tex_h, origin_y);
-    }
 }
 
 fn copy_plate_from(
@@ -160,17 +177,30 @@ fn copy_plate_from(
     tex_h: u32,
     src_origin_y: u32,
 ) {
-    let Some(region) = capture.plate_region else {
+    for idx in 0..capture.plate_slots.len() {
+        copy_single_plate_slot(capture, idx, src, tex_w, tex_h, src_origin_y);
+    }
+}
+
+fn copy_single_plate_slot(
+    capture: &mut DesktopCapture,
+    idx: usize,
+    src: &ID3D11Texture2D,
+    tex_w: u32,
+    tex_h: u32,
+    src_origin_y: u32,
+) {
+    let Some(region) = capture.plate_slots[idx].region else {
         return;
     };
     let width = region.width().max(1) as u32;
     let height = region.height().max(1) as u32;
-    if capture.plate_size != (width, height) || capture.plate_tex.is_none() {
+    if capture.plate_slots[idx].size != (width, height) || capture.plate_slots[idx].tex.is_none() {
         match create_backdrop_texture(&capture.device, width, height, capture.tex_format) {
             Ok((tex, srv)) => {
-                capture.plate_tex = Some(tex);
-                capture.plate_srv = Some(srv);
-                capture.plate_size = (width, height);
+                capture.plate_slots[idx].tex = Some(tex);
+                capture.plate_slots[idx].srv = Some(srv);
+                capture.plate_slots[idx].size = (width, height);
             }
             Err(err) => {
                 log::warn!("menu plate texture failed: {err:?}");
@@ -178,7 +208,7 @@ fn copy_plate_from(
             }
         }
     }
-    let Some(dest) = capture.plate_tex.as_ref() else {
+    let Some(dest) = capture.plate_slots[idx].tex.as_ref() else {
         return;
     };
     let rel_x = (region.left - capture.mon_rect.left).max(0) as u32;

@@ -194,7 +194,7 @@ impl DesktopCapture {
         CaptureUpdate {
             has_frame: self.has_frame,
             bar_updated: updated,
-            plate_updated: updated && self.plate_region.is_some(),
+            plate_updated: updated && self.active_plate_union().is_some(),
             available: self.duplication.is_some(),
         }
     }

@@ -51,6 +51,7 @@ use surface::{apply_menu_material, create_plate_window};
 use surface::grow_backing_size;
 
 pub struct GlassPlate {
+    slot: bridge::PlateSlot,
     logic: PlateLogic,
     hover_glow: HoverGlowAnim,
     telemetry: AnimTelemetry,
@@ -93,7 +94,16 @@ impl Drop for GlassPlate {
 
 impl GlassPlate {
     pub fn new() -> Self {
+        Self::new_for_slot(bridge::PlateSlot::Primary)
+    }
+
+    pub fn new_sub() -> Self {
+        Self::new_for_slot(bridge::PlateSlot::Secondary)
+    }
+
+    fn new_for_slot(slot: bridge::PlateSlot) -> Self {
         Self {
+            slot,
             logic: PlateLogic::new(),
             hover_glow: HoverGlowAnim::new(),
             telemetry: AnimTelemetry::new(),
@@ -191,7 +201,7 @@ impl GlassPlate {
     /// Single source of truth for whether `draw()` has all GPU and backdrop prerequisites
     /// needed to present a frame. Shared by `can_pace_vsync()` and `draw()`.
     fn ready_to_draw(&self, capture: &DesktopCapture) -> bool {
-        self.has_draw_surface() && capture.plate_sources().is_some()
+        self.has_draw_surface() && capture.plate_sources_for(self.slot).is_some()
     }
 
     /// True when the plate is actively animating and ready to present with `Present(1, 0)`
@@ -222,7 +232,7 @@ impl GlassPlate {
     /// Apply a new open/close from the menu thread; active spring motion steps right
     /// inside `draw()` (after any bar VSync wait) so frames never render stale `dt`.
     pub fn begin_frame(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
-        let snap = bridge::snapshot();
+        let snap = bridge::snapshot_for(self.slot);
         if snap.generation != self.logic.seen_generation
             || snap.closing
             || self.logic.phase.is_closing()
@@ -262,7 +272,7 @@ impl GlassPlate {
                     self.logic.fail_open();
                     self.telemetry.finish();
                     self.clear_prev_overlay();
-                    capture.set_plate_region(None);
+                    capture.set_plate_region_for(self.slot, None);
                 } else {
                     if was_new {
                         if let Some(hwnd) = self.hwnd {
@@ -270,7 +280,7 @@ impl GlassPlate {
                         }
                         capture.refresh_popup_exclusion();
                     }
-                    capture.set_plate_region(Some(plan.canvas_plate));
+                    capture.set_plate_region_for(self.slot, Some(plan.canvas_plate));
                     self.blur_dirty = true;
                     self.presents_in_gen = 0;
                     diag::trace("plate", || {
@@ -282,7 +292,7 @@ impl GlassPlate {
                             plan.canvas_plate.top,
                             plan.canvas_plate.right,
                             plan.canvas_plate.bottom,
-                            capture.plate_sources().is_some()
+                            capture.plate_sources_for(self.slot).is_some()
                         )
                     });
                 }
@@ -308,9 +318,11 @@ impl GlassPlate {
         if snap.overlay_revision != self.logic.seen_overlay_rev
             || (self.logic.phase.request().is_some() && self.overlay_tex.is_none())
         {
-            if let Some(upload) =
-                bridge::take_overlay_upload(self.overlay_tex.is_none(), self.overlay_size)
-            {
+            if let Some(upload) = bridge::take_overlay_upload_for(
+                self.slot,
+                self.overlay_tex.is_none(),
+                self.overlay_size,
+            ) {
                 self.logic.seen_overlay_rev = upload.revision();
                 if let Err(err) = self.upload_overlay(renderer, &upload) {
                     diag::trace("plate", || format!("overlay upload failed: {err:#}"));
@@ -321,7 +333,7 @@ impl GlassPlate {
             }
         }
 
-        bridge::set_opacity(self.logic.current_opacity());
+        bridge::set_opacity_for(self.slot, self.logic.current_opacity());
         if self.logic.should_conceal() {
             self.conceal(renderer, capture);
         } else if self.logic.phase.is_pending_clear() {
@@ -347,8 +359,8 @@ impl GlassPlate {
         self.clear_prev_overlay();
         self.needs_comp_commit = false;
         self.pending_window_rect = None;
-        bridge::set_opacity(0.0);
-        capture.set_plate_region(None);
+        bridge::set_opacity_for(self.slot, 0.0);
+        capture.set_plate_region_for(self.slot, None);
         let busy = if already_clear {
             false
         } else {
@@ -375,7 +387,7 @@ impl GlassPlate {
     ) -> Option<PresentStatus> {
         if !self.ready_to_draw(capture) {
             if self.has_draw_surface()
-                && capture.plate_sources().is_none()
+                && capture.plate_sources_for(self.slot).is_none()
                 && self.logged_no_src_gen != self.logic.seen_generation
             {
                 self.logged_no_src_gen = self.logic.seen_generation;
@@ -390,7 +402,7 @@ impl GlassPlate {
         }
         let request = self.logic.phase.request()?;
         let (sharp_tex, sharp_srv) = {
-            let (tex, srv) = capture.plate_sources()?;
+            let (tex, srv) = capture.plate_sources_for(self.slot)?;
             (tex.clone(), srv.clone())
         };
         let (plate_w, plate_h) = self.size;
@@ -435,7 +447,7 @@ impl GlassPlate {
         self.logic.step_motion();
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
         let opacity = frame.plate_opacity;
-        bridge::set_opacity(opacity);
+        bridge::set_opacity_for(self.slot, opacity);
         if opacity <= 0.001 && !self.needs_comp_commit {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
