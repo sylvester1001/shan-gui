@@ -12,8 +12,9 @@ use windows::{
                 GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
                 HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
                 RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW,
-                SetWindowPos, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-                WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                SetWindowPos, WINDOW_EX_STYLE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST,
             },
         },
     },
@@ -102,6 +103,11 @@ unsafe extern "system" fn ui_subclass_proc(
                 LPARAM(((-4000i16 as u16 as usize) | ((-4000i16 as u16 as usize) << 16)) as isize);
             unsafe {
                 let _ = DefSubclassProc(hwnd, WM_MOUSEMOVE, WPARAM(0), offscreen);
+            }
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                crate::taskbar::shell::shell_bar::restore_native_taskbar();
             }
         }
         m if m == crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC => {

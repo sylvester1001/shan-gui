@@ -1,11 +1,18 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering,
+};
 use std::time::Duration;
 
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM},
-        System::SystemInformation::GetTickCount64,
+        System::{
+            Diagnostics::Debug::{
+                EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER, SetUnhandledExceptionFilter,
+            },
+            SystemInformation::GetTickCount64,
+        },
         UI::WindowsAndMessaging::{
             EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes,
             GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, LWA_ALPHA,
@@ -42,6 +49,8 @@ static TARGET_WA_T: AtomicI32 = AtomicI32::new(0);
 static TARGET_WA_R: AtomicI32 = AtomicI32::new(0);
 static TARGET_WA_B: AtomicI32 = AtomicI32::new(0);
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PREV_EXCEPTION_FILTER: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
 pub struct ShellTakeoverGuard;
 
@@ -70,6 +79,11 @@ pub fn install_restore_hooks() {
             Some(console_ctrl_handler),
             true,
         );
+        let prev: LPTOP_LEVEL_EXCEPTION_FILTER =
+            SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+        if let Some(prev_fn) = prev {
+            PREV_EXCEPTION_FILTER.store(prev_fn as *mut core::ffi::c_void, Ordering::Release);
+        }
     }
 }
 
@@ -77,6 +91,50 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     restore_native_taskbar();
     // Return FALSE so default handler terminates the process after restoration.
     BOOL(0)
+}
+
+/// Lock-free, allocation-free, file-I/O-free emergency restoration on fatal native exceptions
+/// (e.g. access violations in D3D/COM/FFI). Chains to any previously installed filter.
+unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    unsafe {
+        emergency_restore_on_crash();
+    }
+    let prev_ptr = PREV_EXCEPTION_FILTER.load(Ordering::Acquire);
+    if !prev_ptr.is_null() {
+        let prev_fn: unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32 =
+            unsafe { core::mem::transmute(prev_ptr) };
+        return unsafe { prev_fn(info) };
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Minimal async Win32-only restoration safe to invoke when process memory/locks are untrusted.
+unsafe fn emergency_restore_on_crash() {
+    if !TAKEOVER_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+
+    let tracked_tray = LAST_TRAY_HWND.swap(0, Ordering::AcqRel);
+    let added_bits = ADDED_TRAY_EXSTYLE.swap(0, Ordering::AcqRel);
+
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !tray.is_invalid() && (tracked_tray == 0 || tray.0 as isize == tracked_tray) {
+                restore_tray_style(tray, added_bits, true);
+            }
+        }
+        restore_system_tray_window(true);
+
+        if ORIG_WA_VALID.load(Ordering::Acquire) {
+            let orig = PhysRect {
+                left: ORIG_WA_L.load(Ordering::Relaxed),
+                top: ORIG_WA_T.load(Ordering::Relaxed),
+                right: ORIG_WA_R.load(Ordering::Relaxed),
+                bottom: ORIG_WA_B.load(Ordering::Relaxed),
+            };
+            restore_workarea_and_broadcast(orig);
+        }
+    }
 }
 
 pub fn takeover_bottom_taskbar(target_workarea: PhysRect) {
