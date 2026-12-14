@@ -43,41 +43,6 @@ impl IslandUiView {
         }
     }
 
-    /// Resolves the physical screen anchor for a non-track chrome button (Start, Search,
-    /// Task View, or right-side utility capsule buttons) captured during prepaint.
-    pub(super) fn menu_anchor_for_chrome(&self, id: &str) -> MenuAnchor {
-        let (origin_x, origin_y) = self.live_bar_origin_phys();
-        let button = self
-            .chrome_bounds
-            .lock()
-            .ok()
-            .and_then(|map| map.get(id).copied())
-            .map(|bounds| self.bounds_to_phys_at(bounds, origin_x, origin_y))
-            .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
-        MenuAnchor {
-            button,
-            bar_top: origin_y,
-            scale: self.scale_factor.max(1.0),
-        }
-    }
-
-    pub(super) fn show_hover_tip(
-        &self,
-        key: impl Into<String>,
-        text: impl Into<String>,
-        anchor: MenuAnchor,
-    ) {
-        if self.is_dragging() {
-            return;
-        }
-        crate::taskbar::hover_tip::hover_enter(crate::taskbar::hover_tip::HoverTipTarget {
-            key: key.into(),
-            text: text.into(),
-            anchor,
-            look: self.tooltip_look(),
-        });
-    }
-
     pub(super) fn build_preview_target(
         &self,
         key: String,

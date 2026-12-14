@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use super::IslandUiView;
+use super::components::tooltip::glass_tooltip;
 use super::text_shadow::{self, ShadowFontSpec, TextAlign};
 use super::typography::Typography;
 use crate::theme::GlassThemeKind;
@@ -60,7 +61,7 @@ impl IslandUiView {
         let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(pal.right_item_hover).into();
         let active_bg: Hsla = rgba(pal.right_item_pressed).into();
-        div()
+        let btn = div()
             .id(id)
             .px(px(9.0))
             .h(px(self.inner_item_height()))
@@ -73,19 +74,10 @@ impl IslandUiView {
             .justify_center()
             .flex_shrink_0()
             .child(child)
-            .on_hover(cx.listener(move |view, hovered, _, _| {
-                if *hovered {
-                    let anchor = view.menu_anchor_for_chrome(id);
-                    let text = tooltip(view);
-                    view.show_hover_tip(id, text, anchor);
-                } else {
-                    crate::taskbar::hover_tip::hover_leave(id);
-                }
-            }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                crate::taskbar::hover_tip::hide_now();
                 on_click(this, window, cx);
-            }))
+            }));
+        glass_tooltip(id, btn, tooltip, self.tooltip_host(), cx)
     }
 
     pub(super) fn render_quick_settings_button(
@@ -104,7 +96,7 @@ impl IslandUiView {
             self.fluent_glyph(battery_glyph(pct, self.sys_status.charging), 16.0)
         });
 
-        div()
+        let btn = div()
             .id("btn-quick-settings")
             .px(px(9.0))
             .h(px(self.inner_item_height()))
@@ -121,18 +113,7 @@ impl IslandUiView {
             .child(net)
             .child(vol)
             .children(battery)
-            .on_hover(cx.listener(|view, hovered, _, _| {
-                if *hovered {
-                    let anchor = view.menu_anchor_for_chrome("btn-quick-settings");
-                    let text =
-                        crate::taskbar::sys_controls::quick_settings_tooltip(&view.sys_status);
-                    view.show_hover_tip("btn-quick-settings", text, anchor);
-                } else {
-                    crate::taskbar::hover_tip::hover_leave("btn-quick-settings");
-                }
-            }))
             .on_click(cx.listener(|_, _, _, _| {
-                crate::taskbar::hover_tip::hide_now();
                 toggle_quick_settings();
             }))
             .on_mouse_up(
@@ -163,7 +144,14 @@ impl IslandUiView {
                         cx.notify();
                     }
                 }
-            }))
+            }));
+        glass_tooltip(
+            "btn-quick-settings",
+            btn,
+            |view| crate::taskbar::sys_controls::quick_settings_tooltip(&view.sys_status),
+            self.tooltip_host(),
+            cx,
+        )
     }
 
     pub(super) fn render_clock_button(
@@ -187,7 +175,7 @@ impl IslandUiView {
 
         let capsule_alpha = (pal.right_capsule_bg & 0xff) as f32 / 255.0;
 
-        div()
+        let btn = div()
             .id("btn-clock")
             .px(px(9.0))
             .h(px(self.inner_item_height()))
@@ -218,18 +206,15 @@ impl IslandUiView {
                 TextAlign::Trailing,
                 capsule_alpha,
             ))
-            .on_hover(cx.listener(|view, hovered, _, _| {
-                if *hovered {
-                    let anchor = view.menu_anchor_for_chrome("btn-clock");
-                    let text = crate::taskbar::sys_controls::clock_tooltip();
-                    view.show_hover_tip("btn-clock", text, anchor);
-                } else {
-                    crate::taskbar::hover_tip::hover_leave("btn-clock");
-                }
-            }))
             .on_click(cx.listener(|_, _, _, _| {
-                crate::taskbar::hover_tip::hide_now();
                 toggle_notification_center();
-            }))
+            }));
+        glass_tooltip(
+            "btn-clock",
+            btn,
+            |_| crate::taskbar::sys_controls::clock_tooltip(),
+            self.tooltip_host(),
+            cx,
+        )
     }
 }
