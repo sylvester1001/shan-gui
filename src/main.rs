@@ -11,6 +11,7 @@ mod fonts;
 mod fs_watch;
 mod glass;
 mod layout;
+mod paths;
 mod taskbar;
 mod theme;
 mod ui;
@@ -49,7 +50,7 @@ fn main() {
 
     enable_per_monitor_dpi_v2();
 
-    let bar_config = BarConfig::load_or_default("bar_config.toml");
+    let bar_config = BarConfig::load_or_init(paths::config_file_path());
     let bar_layout = BarLayout::from_config(&bar_config);
     let geom = resolve_geometry(&bar_layout, &bar_config);
     let _takeover_guard = ShellTakeoverGuard;

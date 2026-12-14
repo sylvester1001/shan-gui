@@ -9,6 +9,8 @@ pub(crate) mod dwm;
 #[cfg(windows)]
 pub(crate) mod icon;
 #[cfg(windows)]
+pub(crate) mod known_folders;
+#[cfg(windows)]
 pub(crate) mod window;
 #[cfg(windows)]
 pub(crate) mod wstr;

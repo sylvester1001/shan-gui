@@ -174,6 +174,35 @@ impl Default for BarConfig {
 }
 
 impl BarConfig {
+    /// Loads the config from `path`. When the file does not exist yet, writes a complete
+    /// default config atomically so users have an editable baseline on first run.
+    /// Existing files with read or parse errors are never overwritten.
+    pub fn load_or_init(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<BarConfig>(&text) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    log::warn!("Invalid TOML in {:?} (using defaults): {err}", path);
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Self::default();
+                if let Err(write_err) = cfg.save(path) {
+                    log::warn!("Failed to initialize default config at {:?}: {write_err}", path);
+                } else {
+                    log::info!("Initialized default config at {:?}", path);
+                }
+                cfg
+            }
+            Err(err) => {
+                log::warn!("Failed to read {:?} (using defaults): {err}", path);
+                Self::default()
+            }
+        }
+    }
+
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         match std::fs::read_to_string(path) {
@@ -193,7 +222,7 @@ impl BarConfig {
         let content = format!(
             "# Bar behavior & bottom takeover configuration (hot-reloaded automatically)\n{body}"
         );
-        std::fs::write(path, content)
+        crate::paths::atomic_write(path.as_ref(), content.as_bytes())
     }
 
     pub fn resolve_alignment(&self, sys: SystemTaskbarSettings) -> ResolvedAlignment {
@@ -269,7 +298,7 @@ pub fn read_system_taskbar_settings() -> SystemTaskbarSettings {
     SystemTaskbarSettings::default()
 }
 
-/// Watches `bar_config.toml` mtime and periodic system taskbar registry settings so changes
+/// Watches the user config TOML mtime and periodic system taskbar registry settings so changes
 /// from either the future Settings UI, the bar context menu, or Windows Settings apply live.
 pub struct BarConfigWatcher {
     watcher: FileMtimeWatcher,
@@ -498,5 +527,44 @@ flush_bottom_left = false
 
         let clear: BarConfig = toml::from_str(r#"theme = "clear""#).unwrap();
         assert_eq!(clear.theme, ThemeMode::Clear);
+    }
+
+    #[test]
+    fn load_or_init_creates_default_config_when_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "shan_gui_config_init_test_{}",
+            std::process::id()
+        ));
+        let path = base.join("config.toml");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let loaded = BarConfig::load_or_init(&path);
+        assert_eq!(loaded, BarConfig::default());
+        assert!(path.exists(), "load_or_init should create config.toml on first run");
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let reparsed: BarConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(reparsed, BarConfig::default());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_or_init_preserves_invalid_file_without_overwriting() {
+        let base = std::env::temp_dir().join(format!(
+            "shan_gui_config_invalid_test_{}",
+            std::process::id()
+        ));
+        let path = base.join("config.toml");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let broken = "theme = [invalid\n";
+        std::fs::write(&path, broken).unwrap();
+
+        let loaded = BarConfig::load_or_init(&path);
+        assert_eq!(loaded, BarConfig::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

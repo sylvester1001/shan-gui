@@ -105,7 +105,7 @@ impl IslandUiView {
         Self::spawn_startup_tasks(ui_hwnd_raw, layout, geom, cx);
         Self::spawn_poll_loop(cx);
 
-        let mut config_watcher = BarConfigWatcher::new("bar_config.toml");
+        let mut config_watcher = BarConfigWatcher::new(crate::paths::config_file_path());
         crate::taskbar::pins::import_native_pins_if_needed(&mut config_watcher);
         let pinned = items_for_config(config_watcher.config());
         let light_theme = crate::taskbar::tasks::system_uses_light_theme();
