@@ -1,18 +1,23 @@
 //! Win32 subclassing and HWND framing for the GPUI bar window (`ui_hwnd`).
 
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
-    UI::{
-        Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{
-            GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-            HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
-            WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+use std::sync::OnceLock;
+
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+                HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
+                RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW,
+                SetWindowPos, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+                WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            },
         },
     },
+    core::w,
 };
 
 use crate::{
@@ -27,6 +32,30 @@ use crate::{
 
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+fn taskbar_created_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+fn sync_bar_and_glass_zorder(hwnd: HWND) {
+    let phase = crate::taskbar::fullscreen::yield_phase();
+    apply_ui_fullscreen_zorder(hwnd, phase);
+    let glass_raw = crate::taskbar::fullscreen::glass_hwnd_raw();
+    if glass_raw != 0 {
+        let glass_hwnd = HWND(glass_raw as *mut core::ffi::c_void);
+        unsafe {
+            if IsWindow(Some(glass_hwnd)).as_bool() {
+                let _ = PostMessageW(
+                    Some(glass_hwnd),
+                    crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
 
 unsafe extern "system" fn ui_subclass_proc(
     hwnd: HWND,
@@ -78,18 +107,13 @@ unsafe extern "system" fn ui_subclass_proc(
         m if m == crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC => {
             // Read live authoritative phase instead of queued message params so rapid
             // fullscreen / Alt+Tab transitions can never apply a stale Z-order.
-            let phase = crate::taskbar::fullscreen::yield_phase();
-            apply_ui_fullscreen_zorder(hwnd, phase);
-            let glass_raw = crate::taskbar::fullscreen::glass_hwnd_raw();
-            if glass_raw != 0 {
-                let glass_hwnd = HWND(glass_raw as *mut core::ffi::c_void);
-                unsafe {
-                    if IsWindow(Some(glass_hwnd)).as_bool() {
-                        let _ = PostMessageW(Some(glass_hwnd), m, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
+            sync_bar_and_glass_zorder(hwnd);
             return LRESULT(0);
+        }
+        m if m != 0 && m == taskbar_created_msg() => {
+            if crate::taskbar::shell::shell_bar::handle_explorer_recreated() {
+                sync_bar_and_glass_zorder(hwnd);
+            }
         }
         _ => {}
     }

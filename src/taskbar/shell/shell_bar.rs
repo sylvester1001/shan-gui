@@ -8,8 +8,8 @@ use windows::{
         System::SystemInformation::GetTickCount64,
         UI::WindowsAndMessaging::{
             EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes,
-            GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA,
-            SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA,
+            GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, LWA_ALPHA,
+            PostMessageW, SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA,
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW, SetLayeredWindowAttributes,
             SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WM_SETTINGCHANGE,
         },
@@ -215,6 +215,63 @@ fn spawn_takeover_guard_thread() {
         .ok();
 }
 
+fn saved_target_workarea() -> PhysRect {
+    PhysRect {
+        left: TARGET_WA_L.load(Ordering::Relaxed),
+        top: TARGET_WA_T.load(Ordering::Relaxed),
+        right: TARGET_WA_R.load(Ordering::Relaxed),
+        bottom: TARGET_WA_B.load(Ordering::Relaxed),
+    }
+}
+
+/// Reapplies native taskbar hiding, work area, flyout lifting, and persisted state when
+/// Explorer recreates `Shell_TrayWnd` (triggered by `TaskbarCreated`).
+/// Returns `true` when takeover is active so the UI host can re-sync window Z-order.
+pub fn handle_explorer_recreated() -> bool {
+    if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let target = saved_target_workarea();
+    log::info!("Explorer recreated the taskbar (TaskbarCreated); reapplying takeover");
+    reapply_after_explorer_restart(target, "explorer-restart");
+    true
+}
+
+fn reapply_after_explorer_restart(target: PhysRect, reason: &'static str) {
+    super::flyout::clear_cached_flyouts();
+    unsafe {
+        let _ = hide_native_taskbar_windows();
+    }
+    persist_current_takeover_state();
+
+    if !crate::taskbar::fullscreen::is_fullscreen_hidden() {
+        unsafe {
+            apply_workarea_quiet(target);
+        }
+        spawn_workarea_notify(reason);
+        super::flyout::lift_start_menu_if_needed(target.bottom);
+    }
+}
+
+fn request_bar_zorder_sync() {
+    let ui_raw = crate::taskbar::fullscreen::ui_hwnd_raw();
+    if ui_raw == 0 {
+        return;
+    }
+    let ui_hwnd = HWND(ui_raw as *mut _);
+    unsafe {
+        if IsWindow(Some(ui_hwnd)).as_bool() {
+            let _ = PostMessageW(
+                Some(ui_hwnd),
+                crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
     if !TAKEOVER_ACTIVE.load(Ordering::Acquire)
         || crate::taskbar::fullscreen::is_fullscreen_hidden()
@@ -222,9 +279,23 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
         return;
     }
 
-    unsafe {
-        let _ = hide_native_taskbar_windows();
+    let tray_changed = unsafe { hide_native_taskbar_windows() };
+    if tray_changed {
+        log::info!(
+            "Detected recreated Shell_TrayWnd via guard check; reapplying takeover and Z-order"
+        );
+        super::flyout::clear_cached_flyouts();
+        persist_current_takeover_state();
+        unsafe {
+            apply_workarea_quiet(target_workarea);
+        }
+        spawn_workarea_notify("explorer-restart-fallback");
+        super::flyout::lift_start_menu_if_needed(target_workarea.bottom);
+        request_bar_zorder_sync();
+        return;
+    }
 
+    unsafe {
         let mut cur = RECT::default();
         if SystemParametersInfoW(
             SPI_GETWORKAREA,
