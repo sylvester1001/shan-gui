@@ -29,7 +29,7 @@ use crate::{
     glass::bridge::{self, PlateRequest, PopupKind},
     layout::PhysRect,
     taskbar::popup::{
-        place::{MenuAnchor, inflate},
+        place::{MenuAnchor, gap_px, inflate},
         text::{self, LabelPaint},
     },
     theme::{MenuLook, plate_outset_px},
@@ -52,8 +52,6 @@ const MULTI_PAD_Y_LOGICAL: f32 = 10.0;
 const LINE_GAP_LOGICAL: f32 = 2.0;
 const PARA_GAP_LOGICAL: f32 = 10.0;
 const MIN_HEIGHT_LOGICAL: f32 = 30.0;
-const GAP_ABOVE_BAR_LOGICAL: f32 = 8.0;
-const MONITOR_EDGE_LOGICAL: f32 = 8.0;
 const MAX_WIDTH_LOGICAL: f32 = 420.0;
 
 #[derive(Clone)]
@@ -417,8 +415,7 @@ pub(crate) fn compute_multiline_tooltip_layout(
     let line_gap = (LINE_GAP_LOGICAL * scale).round() as i32;
     let para_gap = (PARA_GAP_LOGICAL * scale).round() as i32;
     let min_h = (MIN_HEIGHT_LOGICAL * scale).round() as i32;
-    let gap = (GAP_ABOVE_BAR_LOGICAL * scale).round() as i32;
-    let edge = (MONITOR_EDGE_LOGICAL * scale).round() as i32;
+    let gap = gap_px(scale);
 
     let max_text_w = measured
         .iter()
@@ -445,16 +442,18 @@ pub(crate) fn compute_multiline_tooltip_layout(
         }
     }
 
-    let max_w = ((monitor.width() - edge * 2).max(1))
+    let max_w = monitor
+        .width()
+        .max(1)
         .min((MAX_WIDTH_LOGICAL * scale).round() as i32);
     let w = (max_text_w + pad_x * 2).min(max_w).max(1);
     let h = (content_h + pad_y * 2).max(min_h);
 
     let center_x = (button.left + button.right) / 2;
-    let min_x = monitor.left + edge;
-    let max_x = (monitor.right - edge - w).max(min_x);
+    let min_x = monitor.left;
+    let max_x = (monitor.right - w).max(min_x);
     let left = (center_x - w / 2).clamp(min_x, max_x);
-    let top = (bar_top - h - gap).max(monitor.top + edge);
+    let top = (bar_top - h - gap).max(monitor.top + gap);
 
     let content = PhysRect {
         left,
@@ -536,7 +535,9 @@ fn rasterize_tooltip_lines(
 
 fn publish_tooltip(state: &mut HostState, target: HoverTipTarget) {
     let scale = target.anchor.scale.max(1.0);
-    let monitor = monitor_rect_for_anchor(&target.anchor);
+    let monitor = target
+        .anchor
+        .clamp_work_x(monitor_rect_for_anchor(&target.anchor));
     let raw_lines: Vec<&str> = target.text.lines().collect();
     let is_multiline = raw_lines.len() > 1;
     let pad_x = ((if is_multiline {
@@ -545,8 +546,9 @@ fn publish_tooltip(state: &mut HostState, target: HoverTipTarget) {
         PAD_X_LOGICAL
     }) * scale)
         .round() as i32;
-    let edge = (MONITOR_EDGE_LOGICAL * scale).round() as i32;
-    let max_text_w = (((monitor.width() - edge * 2).max(1))
+    let max_text_w = (monitor
+        .width()
+        .max(1)
         .min((MAX_WIDTH_LOGICAL * scale).round() as i32)
         - pad_x * 2)
         .max(24);
@@ -608,9 +610,9 @@ mod tests {
     #[test]
     fn tooltip_layout_centers_single_line_and_left_aligns_multiline_paragraphs() {
         let mon = PhysRect {
-            left: 0,
+            left: 12,
             top: 0,
-            right: 1920,
+            right: 1908,
             bottom: 1080,
         };
         let mid_btn = PhysRect {
@@ -628,22 +630,22 @@ mod tests {
         assert_eq!(lines[0].x, (content.width() - 100) / 2);
         assert_eq!(lines[0].y, (content.height() - 16) / 2);
 
-        // Far-left Start button clamps safely at monitor.left + edge (8px).
+        // Far-left Start button clamps flush with the floating bar's left edge (12px).
         let left_btn = PhysRect {
-            left: 12,
+            left: 16,
             top: 1020,
-            right: 52,
+            right: 56,
             bottom: 1070,
         };
         let wide = [(Some("长名称应用".to_string()), 140, 16)];
         let (left_content, _) = compute_multiline_tooltip_layout(&wide, left_btn, 1020, mon, 1.0);
-        assert_eq!(left_content.left, 8);
+        assert_eq!(left_content.left, 12);
 
-        // Far-right Clock multiline tooltip clamps at monitor.right - edge (1912px) and left-aligns.
+        // Far-right Clock multiline tooltip clamps flush with the floating bar's right edge (1908px).
         let right_btn = PhysRect {
             left: 1850,
             top: 1020,
-            right: 1910,
+            right: 1904,
             bottom: 1070,
         };
         let multi = [
@@ -653,7 +655,7 @@ mod tests {
         ];
         let (right_content, multi_lines) =
             compute_multiline_tooltip_layout(&multi, right_btn, 1020, mon, 1.0);
-        assert_eq!(right_content.right, 1912);
+        assert_eq!(right_content.right, 1908);
         assert_eq!(multi_lines.len(), 2);
         assert_eq!(multi_lines[0].x, multi_lines[1].x);
         // Second paragraph sits below line 0 height (16) + paragraph gap (10)

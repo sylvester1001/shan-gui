@@ -371,7 +371,7 @@ pub(super) fn open_or_switch(state: &mut HostState, target: PreviewTarget, opene
         thumb.detach();
     }
 
-    let work = work_area(&target.anchor);
+    let work = target.anchor.clamp_work_x(work_area(&target.anchor));
     let Some(layout) = compute_layout(
         &source_sizes,
         target.anchor.button,

@@ -344,7 +344,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
     }
 
     let scale = anchor.scale.max(1.0);
-    let work = work_area(&anchor);
+    let work = anchor.clamp_work_x(work_area(&anchor));
     let max_menu_h = (anchor.bar_top - gap_px(scale) - work.top - (16.0 * scale).round() as i32)
         .max((160.0 * scale).round() as i32);
     let rows = trim_rows_to_height(rows, max_menu_h, scale, look.spacing);
@@ -648,15 +648,15 @@ fn place_submenu(
     scale: f32,
 ) -> PhysRect {
     let gap = (SUBMENU_GAP_LOGICAL * scale.max(1.0)).round() as i32;
-    let edge = (8.0 * scale.max(1.0)).round() as i32;
+    let top_edge = (8.0 * scale.max(1.0)).round() as i32;
     let right_candidate = main_rect.right + gap;
-    let left = if right_candidate + sub_w <= work.right - edge {
+    let left = if right_candidate + sub_w <= work.right {
         right_candidate
     } else {
-        (main_rect.left - gap - sub_w).max(work.left + edge)
+        (main_rect.left - gap - sub_w).max(work.left)
     };
-    let min_top = work.top + edge;
-    let max_top = (work.bottom - edge - sub_h).max(min_top);
+    let min_top = work.top + top_edge;
+    let max_top = (work.bottom - top_edge - sub_h).max(min_top);
     let top = (row_top_y - pad_y).clamp(min_top, max_top);
     PhysRect {
         left,

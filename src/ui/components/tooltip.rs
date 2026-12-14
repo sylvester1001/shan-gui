@@ -27,6 +27,7 @@ use crate::{
 pub(in crate::ui) struct TooltipHost {
     pub ui_hwnd_raw: isize,
     pub bar_left_phys: i32,
+    pub bar_width_phys: i32,
     pub bar_top_phys: i32,
     pub scale_factor: f32,
     pub look: MenuLook,
@@ -49,6 +50,8 @@ impl TooltipHost {
                 right: left + width,
                 bottom: top + height,
             },
+            bar_left: origin_x,
+            bar_right: origin_x + self.bar_width_phys,
             bar_top: origin_y,
             scale,
         }

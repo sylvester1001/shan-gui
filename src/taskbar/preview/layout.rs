@@ -45,7 +45,8 @@ pub const FALLBACK_ICON_SIZE_LOGICAL: f32 = 36.0;
 pub const CLOSE_BTN_SIZE_LOGICAL: f32 = 16.0;
 /// Gap between title text right edge and close button when hovered (logical px).
 pub const TITLE_CLOSE_GAP_LOGICAL: f32 = 6.0;
-/// Horizontal safe margin from monitor work-area edges (logical px).
+/// Top safe margin from monitor work-area top edge (logical px); horizontal bounds come
+/// directly from `work.left..work.right` (already clamped to the floating bar's edges).
 pub const WORK_EDGE_MARGIN_LOGICAL: f32 = 12.0;
 /// Standard width of the compact vertical glass list fallback (logical px).
 pub const COMPACT_LIST_WIDTH_LOGICAL: f32 = 296.0;
@@ -169,11 +170,11 @@ pub fn compute_layout(
         return None;
     }
     let scale = scale.max(1.0);
-    let edge_margin = px(WORK_EDGE_MARGIN_LOGICAL, scale);
+    let top_margin = px(WORK_EDGE_MARGIN_LOGICAL, scale);
     let safe_work = PhysRect {
-        left: work.left + edge_margin,
-        top: work.top + edge_margin,
-        right: (work.right - edge_margin).max(work.left + edge_margin + 1),
+        left: work.left,
+        top: work.top + top_margin,
+        right: work.right.max(work.left + 1),
         bottom: work.bottom,
     };
     let avail_w = safe_work.width().max(1);

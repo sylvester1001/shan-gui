@@ -58,6 +58,7 @@ pub struct IslandUiView {
     target_workarea: Option<PhysRect>,
     bar_logical_w: f32,
     bar_left_phys: i32,
+    bar_width_phys: i32,
     bar_top_phys: i32,
     scale_factor: f32,
     bar_height: f32,
@@ -123,6 +124,7 @@ impl IslandUiView {
             target_workarea: geom.target_workarea,
             bar_logical_w: f32::from(geom.bar_logical.size.width),
             bar_left_phys: geom.bar_phys.left,
+            bar_width_phys: geom.bar_phys.width(),
             bar_top_phys: geom.bar_phys.top,
             scale_factor: geom.scale_factor,
             bar_height: layout.height,
@@ -207,6 +209,7 @@ impl IslandUiView {
         components::tooltip::TooltipHost {
             ui_hwnd_raw: self.ui_hwnd_raw,
             bar_left_phys: self.bar_left_phys,
+            bar_width_phys: self.bar_width_phys,
             bar_top_phys: self.bar_top_phys,
             scale_factor: self.scale_factor,
             look: crate::theme::tooltip_look(
