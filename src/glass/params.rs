@@ -56,7 +56,7 @@ impl Default for GlassParams {
             ca: 0.06,
             sharp_mix: 0.45,
             saturation: 1.25,
-            brightness: 0.03,
+            brightness: 0.01,
             tint: [1.0, 1.0, 1.0, 0.06],
             sheen_alpha: 0.05,
             light_dir: [-0.707, -0.707],
@@ -65,7 +65,7 @@ impl Default for GlassParams {
             rim_intensity: 0.45,
             inner_glow: 0.12,
             shadow_sigma: 10.0,
-            shadow_alpha: 0.28,
+            shadow_alpha: 0.05,
             shadow_offset_y: 4.0,
             corner_power: 2.8,
         }

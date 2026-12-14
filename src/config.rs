@@ -155,11 +155,11 @@ impl Default for BarConfig {
             replace_taskbar: true,
             bar_mode: BarShellMode::FullWidth,
             alignment: TaskbarAlignment::Inherit,
-            combine_mode: CombineMode::Inherit,
+            combine_mode: CombineMode::WhenFull,
             inactive_card_style: InactiveCardStyle::SoftCharcoal,
             theme: ThemeMode::System,
             click_effect: ClickEffectKind::GlassWave,
-            font_preset: UiFontPreset::Auto,
+            font_preset: UiFontPreset::GoogleSans,
             cjk_font_weight: 400,
             edge_margin_x: 12.0,
             edge_margin_bottom: 8.0,
@@ -413,7 +413,17 @@ mod tests {
         assert_eq!(custom_sys.combine_mode, ResolvedCombineMode::Never);
 
         let mut cfg = BarConfig::default();
+        assert_eq!(cfg.font_preset, UiFontPreset::GoogleSans);
+        assert_eq!(cfg.combine_mode, CombineMode::WhenFull);
+        assert_eq!(cfg.theme, ThemeMode::System);
         assert_eq!(cfg.resolve_alignment(custom_sys), ResolvedAlignment::Left);
+        assert_eq!(
+            cfg.resolve_combine_mode(custom_sys),
+            ResolvedCombineMode::WhenFull
+        );
+
+        // Inherit delegates combine_mode to system registry settings
+        cfg.combine_mode = CombineMode::Inherit;
         assert_eq!(
             cfg.resolve_combine_mode(custom_sys),
             ResolvedCombineMode::Never
