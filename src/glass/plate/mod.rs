@@ -405,14 +405,16 @@ impl GlassPlate {
             return None;
         }
         let request = self.logic.phase.request()?;
-        let (sharp_tex, sharp_srv) = {
-            let (tex, srv) = capture.plate_sources_for(self.slot)?;
-            (tex.clone(), srv.clone())
+        let (sharp_tex, sharp_srv, cap_rect) = {
+            let (tex, srv, cap_rect) = capture.plate_sources_for(self.slot)?;
+            (tex.clone(), srv.clone(), cap_rect)
         };
         let (plate_w, plate_h) = self.size;
+        let cap_w = cap_rect.width().max(1) as u32;
+        let cap_h = cap_rect.height().max(1) as u32;
         if let Some(blur) = self.blur.as_mut() {
-            if !blur.matches(plate_w, plate_h) {
-                if let Err(err) = blur.resize(plate_w, plate_h, capture.tex_format()) {
+            if !blur.matches(cap_w, cap_h) {
+                if let Err(err) = blur.resize(cap_w, cap_h, capture.tex_format()) {
                     log::warn!("menu plate blur resize failed: {err:?}");
                     return None;
                 }
@@ -422,8 +424,8 @@ impl GlassPlate {
             match DualKawaseBlur::new(
                 renderer.device.clone(),
                 renderer.context.clone(),
-                plate_w,
-                plate_h,
+                cap_w,
+                cap_h,
                 capture.tex_format(),
             ) {
                 Ok(blur) => {
@@ -510,8 +512,11 @@ impl GlassPlate {
         let mut params = *base;
         params.opacity = opacity;
         params.win_size = [plate_w as f32, plate_h as f32];
-        params.cap_origin = [0.0, 0.0];
-        params.cap_size = [plate_w as f32, plate_h as f32];
+        params.cap_origin = [
+            (canvas_plate.left - cap_rect.left) as f32,
+            (canvas_plate.top - cap_rect.top) as f32,
+        ];
+        params.cap_size = [cap_w as f32, cap_h as f32];
         params.has_capture = 1.0;
         params.debug_view = 0;
         params.half_size = [frame.cur_box.hx.max(1.0), frame.cur_box.hy.max(1.0)];

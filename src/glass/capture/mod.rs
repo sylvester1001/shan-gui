@@ -67,6 +67,7 @@ impl WgcFrameOutcome {
 #[derive(Default)]
 struct PlateCaptureSlot {
     region: Option<PhysRect>,
+    cap_rect: Option<PhysRect>,
     tex: Option<ID3D11Texture2D>,
     srv: Option<ID3D11ShaderResourceView>,
     size: (u32, u32),
