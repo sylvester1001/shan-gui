@@ -78,6 +78,8 @@ impl IslandUiView {
         let action = item.action.clone();
         let menu_action = action.clone();
         let tip_label = item.label.clone();
+        let tip_key = item.id.clone();
+        let tip_slot_key = slot_key.clone();
         let elem_id = SharedString::new(item.id.clone());
 
         let icon_el: AnyElement = if let Some(render_img) = &item.icon {
@@ -156,9 +158,14 @@ impl IslandUiView {
                 if view.is_dragging() {
                     return;
                 }
-                crate::taskbar::preview::hide_now();
+                let anchor = match tip_slot_key.as_ref() {
+                    Some(key) => view.menu_anchor_for_slot_key(key),
+                    None => view.menu_anchor_for_chrome(&tip_key),
+                };
+                view.show_hover_tip(tip_key.clone(), tip_label.clone(), anchor);
+            } else {
+                hover_tip::hover_leave(&tip_key);
             }
-            hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
         }));
         let button = if gesture {
             button

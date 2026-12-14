@@ -217,7 +217,12 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
             {
                 return;
             }
-            crate::taskbar::hover_tip::hide_now();
+            let handed_off_from_tip = crate::taskbar::hover_tip::is_visible();
+            if handed_off_from_tip {
+                crate::taskbar::hover_tip::handoff_to_popup();
+            } else {
+                crate::taskbar::hover_tip::hide_now();
+            }
             unsafe {
                 let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
             }
@@ -230,6 +235,8 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
                     // Same slot re-entered: refresh anchor/windows silently if needed.
                     active.target.anchor = target.anchor;
                 }
+            } else if handed_off_from_tip {
+                open_or_switch(state, target, false);
             } else {
                 state.pending_open = Some(target);
                 unsafe {
@@ -262,7 +269,11 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
             if target.windows.is_empty() || crate::taskbar::fullscreen::is_fullscreen_hidden() {
                 return;
             }
-            crate::taskbar::hover_tip::hide_now();
+            if crate::taskbar::hover_tip::is_visible() {
+                crate::taskbar::hover_tip::handoff_to_popup();
+            } else {
+                crate::taskbar::hover_tip::hide_now();
+            }
             unsafe {
                 let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
                 let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);

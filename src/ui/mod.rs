@@ -1,11 +1,12 @@
 //! Bar UI root view (`IslandUiView`): state, layout metrics, and top-level render composition.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Render,
-    Styled, Window, canvas, div, px, rgba,
+    Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement,
+    Pixels, Render, Styled, Window, canvas, div, px, rgba,
 };
 
 use crate::{
@@ -78,6 +79,7 @@ pub struct IslandUiView {
     last_track_summary: String,
     track_order: TrackOrder,
     slot_bounds: Arc<Mutex<Vec<SlotLayout>>>,
+    chrome_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     slot_keys: Vec<SlotKey>,
     slot_presses: Vec<SlotPress>,
     drag: Option<TrackDrag>,
@@ -143,6 +145,7 @@ impl IslandUiView {
             last_track_summary: String::new(),
             track_order: TrackOrder::new(),
             slot_bounds: Arc::new(Mutex::new(Vec::new())),
+            chrome_bounds: Arc::new(Mutex::new(HashMap::new())),
             slot_keys: Vec::new(),
             slot_presses: Vec::new(),
             drag: None,
@@ -200,6 +203,15 @@ impl IslandUiView {
             self.resolved_glass_theme(),
         )
     }
+
+    pub(super) fn tooltip_look(&self) -> crate::theme::MenuLook {
+        let cfg = self.config_watcher.config();
+        crate::theme::tooltip_look(
+            cfg.font_preset,
+            cfg.cjk_font_weight,
+            self.resolved_glass_theme(),
+        )
+    }
 }
 
 impl Render for IslandUiView {
@@ -219,10 +231,12 @@ impl Render for IslandUiView {
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
         let pinned_snapshot = self.pinned.clone();
         let mut pinned_els = Vec::new();
+        let mut system_ids = Vec::new();
         for item in &pinned_snapshot {
             if matches!(item.action, PinnedAction::LaunchPin(_)) {
                 continue;
             }
+            system_ids.push(item.id.clone());
             pinned_els.push(self.render_pinned_button(item, None, false, cx));
         }
         let system_els = pinned_els;
@@ -238,12 +252,20 @@ impl Render for IslandUiView {
         );
         let floating_overlay = track.floating_overlay;
 
+        let sys_chrome_bounds = self.chrome_bounds.clone();
         let pinned_zone = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0))
             .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Ok(mut map) = sys_chrome_bounds.lock() {
+                    for (id, rect) in system_ids.iter().zip(bounds) {
+                        map.insert(id.clone(), rect);
+                    }
+                }
+            })
             .children(system_els);
 
         let pal = self.ui_palette();
@@ -289,6 +311,15 @@ impl Render for IslandUiView {
                 .flex_shrink_0()
         };
 
+        let right_chrome_bounds = self.chrome_bounds.clone();
+        const RIGHT_CHILD_IDS: [&str; 6] = [
+            "btn-tray-overflow",
+            "btn-ime",
+            "",
+            "btn-quick-settings",
+            "",
+            "btn-clock",
+        ];
         let right_capsule = div()
             .h(px(self.card_height()))
             .px(px(4.0))
@@ -301,9 +332,19 @@ impl Render for IslandUiView {
             .items_center()
             .gap(px(2.0))
             .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Ok(mut map) = right_chrome_bounds.lock() {
+                    for (id, rect) in RIGHT_CHILD_IDS.iter().zip(bounds) {
+                        if !id.is_empty() {
+                            map.insert((*id).to_string(), rect);
+                        }
+                    }
+                }
+            })
             .child(self.render_utility_button(
                 "btn-tray-overflow",
                 self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
+                |_| "显示隐藏的图标".to_string(),
                 |view, _, _| {
                     crate::taskbar::shell::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
@@ -321,6 +362,7 @@ impl Render for IslandUiView {
                     text_shadow::TextAlign::Leading,
                     (pal.right_capsule_bg & 0xff) as f32 / 255.0,
                 ),
+                |view| crate::taskbar::sys_controls::ime_tooltip(&view.sys_status),
                 |_, _, _| {
                     toggle_ime();
                 },

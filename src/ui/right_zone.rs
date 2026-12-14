@@ -53,6 +53,7 @@ impl IslandUiView {
         &self,
         id: &'static str,
         child: impl IntoElement,
+        tooltip: impl Fn(&Self) -> String + 'static,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -72,7 +73,17 @@ impl IslandUiView {
             .justify_center()
             .flex_shrink_0()
             .child(child)
+            .on_hover(cx.listener(move |view, hovered, _, _| {
+                if *hovered {
+                    let anchor = view.menu_anchor_for_chrome(id);
+                    let text = tooltip(view);
+                    view.show_hover_tip(id, text, anchor);
+                } else {
+                    crate::taskbar::hover_tip::hover_leave(id);
+                }
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
+                crate::taskbar::hover_tip::hide_now();
                 on_click(this, window, cx);
             }))
     }
@@ -110,7 +121,18 @@ impl IslandUiView {
             .child(net)
             .child(vol)
             .children(battery)
+            .on_hover(cx.listener(|view, hovered, _, _| {
+                if *hovered {
+                    let anchor = view.menu_anchor_for_chrome("btn-quick-settings");
+                    let text =
+                        crate::taskbar::sys_controls::quick_settings_tooltip(&view.sys_status);
+                    view.show_hover_tip("btn-quick-settings", text, anchor);
+                } else {
+                    crate::taskbar::hover_tip::hover_leave("btn-quick-settings");
+                }
+            }))
             .on_click(cx.listener(|_, _, _, _| {
+                crate::taskbar::hover_tip::hide_now();
                 toggle_quick_settings();
             }))
             .on_mouse_up(
@@ -196,7 +218,17 @@ impl IslandUiView {
                 TextAlign::Trailing,
                 capsule_alpha,
             ))
+            .on_hover(cx.listener(|view, hovered, _, _| {
+                if *hovered {
+                    let anchor = view.menu_anchor_for_chrome("btn-clock");
+                    let text = crate::taskbar::sys_controls::clock_tooltip();
+                    view.show_hover_tip("btn-clock", text, anchor);
+                } else {
+                    crate::taskbar::hover_tip::hover_leave("btn-clock");
+                }
+            }))
             .on_click(cx.listener(|_, _, _, _| {
+                crate::taskbar::hover_tip::hide_now();
                 toggle_notification_center();
             }))
     }
