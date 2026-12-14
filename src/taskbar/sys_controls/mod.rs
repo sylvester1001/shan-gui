@@ -19,7 +19,7 @@ use windows::Win32::{
 };
 
 pub use audio::{adjust_volume_steps, toggle_mute};
-pub use network::NetworkState;
+pub use network::{ConnectedNetwork, NetworkState};
 
 use crate::taskbar::{
     pinned::send_key_chord,
@@ -38,7 +38,9 @@ pub struct SystemStatus {
     pub date_text: String,
     pub volume_pct: u8,
     pub muted: bool,
+    pub audio_device_name: Option<String>,
     pub network: NetworkState,
+    pub connected_networks: Vec<ConnectedNetwork>,
     pub battery_pct: Option<u8>,
     pub charging: bool,
     pub ime_label: &'static str,
@@ -53,7 +55,9 @@ impl Default for SystemStatus {
             date_text,
             volume_pct: 50,
             muted: false,
+            audio_device_name: None,
             network: NetworkState::Ethernet,
+            connected_networks: Vec::new(),
             battery_pct: None,
             charging: false,
             ime_label: "英",
@@ -85,6 +89,8 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
             let _com = crate::win32::com::ComGuard::mta();
             let mut ticks: u32 = 0;
             let mut cached_net = NetworkState::Ethernet;
+            let mut cached_networks: Vec<ConnectedNetwork> = Vec::new();
+            let mut cached_audio_name: Option<String> = None;
             loop {
                 audio::apply_pending_audio_actions();
                 if crate::taskbar::fullscreen::is_fullscreen_hidden() {
@@ -97,7 +103,10 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
                 audio::store_audio_status(vol_pct, muted);
 
                 if ticks % 4 == 0 {
-                    cached_net = network::read_network_state();
+                    let (net_state, nets) = network::read_network_snapshot();
+                    cached_net = net_state;
+                    cached_networks = nets;
+                    cached_audio_name = audio::read_default_device_name();
                 }
                 let (battery_pct, charging) = read_battery_status();
                 let ime_label = ime::read_ime_label(ui_hwnd_raw);
@@ -109,7 +118,9 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
                     guard.date_text = date_text;
                     guard.volume_pct = vol_pct;
                     guard.muted = muted;
+                    guard.audio_device_name = cached_audio_name.clone();
                     guard.network = cached_net;
+                    guard.connected_networks = cached_networks.clone();
                     guard.battery_pct = battery_pct;
                     guard.charging = charging;
                     guard.ime_label = ime_label;
@@ -192,95 +203,142 @@ pub fn current_local_clock_and_date() -> (String, String) {
 /// Win11-style hover tooltip for the IME indicator button.
 pub fn ime_tooltip(status: &SystemStatus) -> String {
     if status.ime_label == "中" {
-        "中文(简体) · 点击切换输入法".to_string()
+        "中文(简体)".to_string()
     } else {
-        "英语 · 点击切换输入法".to_string()
+        "英语".to_string()
     }
 }
 
-/// Win11-style hover tooltip summarizing network, volume, and optional battery state.
-pub fn quick_settings_tooltip(status: &SystemStatus) -> String {
-    let net = match status.network {
-        NetworkState::Ethernet => "以太网: 已连接",
-        NetworkState::Wifi => "Wi-Fi: 已连接",
-        NetworkState::Limited => "网络: 无 Internet 访问",
-        NetworkState::Offline => "网络: 未连接",
-    };
-    let vol = if status.muted {
-        "扬声器: 已静音".to_string()
+/// Win11-style hover tooltip for the speaker icon showing default output device name and volume.
+pub fn volume_tooltip(status: &SystemStatus) -> String {
+    let device = status.audio_device_name.as_deref().unwrap_or("扬声器");
+    if status.muted {
+        format!("{device}: 已静音")
     } else {
-        format!("扬声器: {}%", status.volume_pct)
-    };
-    let mut parts = vec![net.to_string(), vol];
-    if let Some(pct) = status.battery_pct {
-        let bat = if status.charging {
-            format!("电池: {}% (正在充电)", pct)
-        } else {
-            format!("电池: {}%", pct)
-        };
-        parts.push(bat);
+        format!("{device}: {}%", status.volume_pct)
     }
-    parts.push("点击打开快捷设置".to_string());
-    parts.join(" · ")
 }
 
-fn format_full_date_and_weekday(year: u16, month: u16, day: u16, day_of_week: u16) -> String {
+/// Win11-style multiline hover tooltip listing every connected network and its connectivity.
+pub fn network_tooltip(status: &SystemStatus) -> String {
+    if !status.connected_networks.is_empty() {
+        return status
+            .connected_networks
+            .iter()
+            .map(|entry| format!("{}\n{}", entry.name, entry.status.label()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    match status.network {
+        NetworkState::Ethernet => "以太网\nInternet 访问".to_string(),
+        NetworkState::Wifi => "Wi-Fi\nInternet 访问".to_string(),
+        NetworkState::Limited => "网络\n无 Internet 访问".to_string(),
+        NetworkState::Offline => "未连接\n无可用连接".to_string(),
+    }
+}
+
+/// Win11-style hover tooltip for the battery icon (laptops only).
+pub fn battery_tooltip(status: &SystemStatus) -> String {
+    let Some(pct) = status.battery_pct else {
+        return String::new();
+    };
+    if status.charging {
+        format!("{pct}% 可用 (已接通电源)")
+    } else {
+        format!("{pct}% 可用")
+    }
+}
+
+fn format_clock_tooltip(
+    year: u16,
+    month: u16,
+    day: u16,
+    day_of_week: u16,
+    hour: u16,
+    minute: u16,
+) -> String {
     let weekday = match day_of_week {
-        0 => "星期日",
-        1 => "星期一",
-        2 => "星期二",
-        3 => "星期三",
-        4 => "星期四",
-        5 => "星期五",
-        6 => "星期六",
+        0 => "周日",
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        6 => "周六",
         _ => "",
     };
     if weekday.is_empty() {
-        format!("{year}年{month}月{day}日 · 点击打开通知中心和日历")
+        format!("{year}年{month}月{day}日\n\n{hour:02}:{minute:02} (本地时间)")
     } else {
-        format!("{year}年{month}月{day}日 {weekday} · 点击打开通知中心和日历")
+        format!("{year}年{month}月{day}日\n\n{weekday} {hour:02}:{minute:02} (本地时间)")
     }
 }
 
-/// Win11-style hover tooltip for the taskbar clock showing full date, weekday, and action.
+/// Win11-style two-section hover tooltip for the taskbar clock.
 pub fn clock_tooltip() -> String {
     let st = unsafe { GetLocalTime() };
-    format_full_date_and_weekday(st.wYear, st.wMonth, st.wDay, st.wDayOfWeek)
+    format_clock_tooltip(
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wDayOfWeek,
+        st.wHour,
+        st.wMinute,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use super::network::NetworkEntryStatus;
     use super::*;
 
     #[test]
-    fn system_control_tooltips_include_live_state_and_action_hints() {
+    fn system_control_tooltips_match_native_win11_formats() {
         let mut st = SystemStatus::default();
         st.ime_label = "中";
-        assert_eq!(ime_tooltip(&st), "中文(简体) · 点击切换输入法");
+        assert_eq!(ime_tooltip(&st), "中文(简体)");
         st.ime_label = "英";
-        assert_eq!(ime_tooltip(&st), "英语 · 点击切换输入法");
+        assert_eq!(ime_tooltip(&st), "英语");
 
-        st.network = NetworkState::Wifi;
-        st.volume_pct = 68;
+        st.audio_device_name = Some("扬声器 (Realtek High Definition Audio)".to_string());
+        st.volume_pct = 16;
         st.muted = false;
+        assert_eq!(
+            volume_tooltip(&st),
+            "扬声器 (Realtek High Definition Audio): 16%"
+        );
+        st.muted = true;
+        assert_eq!(
+            volume_tooltip(&st),
+            "扬声器 (Realtek High Definition Audio): 已静音"
+        );
+
+        st.connected_networks = vec![
+            ConnectedNetwork {
+                name: "Meta".to_string(),
+                status: NetworkEntryStatus::Internet,
+            },
+            ConnectedNetwork {
+                name: "网络".to_string(),
+                status: NetworkEntryStatus::LocalConnected,
+            },
+            ConnectedNetwork {
+                name: "Tailscale".to_string(),
+                status: NetworkEntryStatus::NoInternet,
+            },
+        ];
+        assert_eq!(
+            network_tooltip(&st),
+            "Meta\nInternet 访问\n\n网络\n已连接\n\nTailscale\n无法访问 Internet"
+        );
+
         st.battery_pct = Some(82);
         st.charging = true;
-        assert_eq!(
-            quick_settings_tooltip(&st),
-            "Wi-Fi: 已连接 · 扬声器: 68% · 电池: 82% (正在充电) · 点击打开快捷设置"
-        );
-
-        st.muted = true;
-        st.battery_pct = None;
-        st.network = NetworkState::Offline;
-        assert_eq!(
-            quick_settings_tooltip(&st),
-            "网络: 未连接 · 扬声器: 已静音 · 点击打开快捷设置"
-        );
+        assert_eq!(battery_tooltip(&st), "82% 可用 (已接通电源)");
 
         assert_eq!(
-            format_full_date_and_weekday(2026, 12, 14, 1),
-            "2026年12月14日 星期一 · 点击打开通知中心和日历"
+            format_clock_tooltip(2026, 12, 14, 1, 12, 41),
+            "2026年12月14日\n\n周一 12:41 (本地时间)"
         );
     }
 }

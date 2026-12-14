@@ -87,18 +87,57 @@ impl IslandUiView {
         let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(pal.right_item_hover).into();
         let active_bg: Hsla = rgba(pal.right_item_pressed).into();
-        let net = self.fluent_glyph(network_glyph(self.sys_status.network), 16.0);
-        let vol = self.fluent_glyph(
-            volume_glyph(self.sys_status.muted, self.sys_status.volume_pct),
-            16.0,
+        let tip_host = self.tooltip_host();
+
+        let item_h = self.inner_item_height();
+        let net_slot = glass_tooltip(
+            "btn-net",
+            div()
+                .h(px(item_h))
+                .px(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.fluent_glyph(network_glyph(self.sys_status.network), 16.0)),
+            |view| crate::taskbar::sys_controls::network_tooltip(&view.sys_status),
+            tip_host.clone(),
+            cx,
         );
-        let battery = self.sys_status.battery_pct.map(|pct| {
-            self.fluent_glyph(battery_glyph(pct, self.sys_status.charging), 16.0)
+        let vol_slot = glass_tooltip(
+            "btn-vol",
+            div()
+                .h(px(item_h))
+                .px(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.fluent_glyph(
+                    volume_glyph(self.sys_status.muted, self.sys_status.volume_pct),
+                    16.0,
+                )),
+            |view| crate::taskbar::sys_controls::volume_tooltip(&view.sys_status),
+            tip_host.clone(),
+            cx,
+        );
+        let battery_slot = self.sys_status.battery_pct.map(|pct| {
+            glass_tooltip(
+                "btn-battery",
+                div()
+                    .h(px(item_h))
+                    .px(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.fluent_glyph(battery_glyph(pct, self.sys_status.charging), 16.0)),
+                |view| crate::taskbar::sys_controls::battery_tooltip(&view.sys_status),
+                tip_host.clone(),
+                cx,
+            )
         });
 
-        let btn = div()
+        div()
             .id("btn-quick-settings")
-            .px(px(9.0))
+            .px(px(6.0))
             .h(px(self.inner_item_height()))
             .rounded(px(self.inner_item_radius()))
             .hover(move |s| s.bg(hover_bg))
@@ -108,11 +147,11 @@ impl IslandUiView {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
+            .gap(px(4.0))
             .flex_shrink_0()
-            .child(net)
-            .child(vol)
-            .children(battery)
+            .child(net_slot)
+            .child(vol_slot)
+            .children(battery_slot)
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_quick_settings();
             }))
@@ -144,14 +183,7 @@ impl IslandUiView {
                         cx.notify();
                     }
                 }
-            }));
-        glass_tooltip(
-            "btn-quick-settings",
-            btn,
-            |view| crate::taskbar::sys_controls::quick_settings_tooltip(&view.sys_status),
-            self.tooltip_host(),
-            cx,
-        )
+            }))
     }
 
     pub(super) fn render_clock_button(

@@ -47,6 +47,10 @@ const HIDE_GRACE_MS: u32 = 90;
 
 const PAD_X_LOGICAL: f32 = 12.0;
 const PAD_Y_LOGICAL: f32 = 7.0;
+const MULTI_PAD_X_LOGICAL: f32 = 14.0;
+const MULTI_PAD_Y_LOGICAL: f32 = 10.0;
+const LINE_GAP_LOGICAL: f32 = 2.0;
+const PARA_GAP_LOGICAL: f32 = 10.0;
 const MIN_HEIGHT_LOGICAL: f32 = 30.0;
 const GAP_ABOVE_BAR_LOGICAL: f32 = 8.0;
 const MONITOR_EDGE_LOGICAL: f32 = 8.0;
@@ -380,27 +384,71 @@ fn monitor_rect_for_anchor(anchor: &MenuAnchor) -> PhysRect {
     }
 }
 
-/// Computes the strictly button-centered physical content rect and centered text origin
-/// for a tooltip tag, clamped safely inside `monitor`.
-pub(crate) fn compute_tooltip_layout(
-    text_w: i32,
-    text_h: i32,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TipLine {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Computes the strictly button-centered physical content rect and line positions for
+/// either a single-line centered tag or a Win11-style left-aligned multiline tooltip.
+pub(crate) fn compute_multiline_tooltip_layout(
+    measured: &[(Option<String>, i32, i32)],
     button: PhysRect,
     bar_top: i32,
     monitor: PhysRect,
     scale: f32,
-) -> (PhysRect, i32, i32) {
+) -> (PhysRect, Vec<TipLine>) {
     let scale = scale.max(1.0);
-    let pad_x = (PAD_X_LOGICAL * scale).round() as i32;
-    let pad_y = (PAD_Y_LOGICAL * scale).round() as i32;
+    let is_multiline = measured.len() > 1;
+    let pad_x = ((if is_multiline {
+        MULTI_PAD_X_LOGICAL
+    } else {
+        PAD_X_LOGICAL
+    }) * scale)
+        .round() as i32;
+    let pad_y = ((if is_multiline {
+        MULTI_PAD_Y_LOGICAL
+    } else {
+        PAD_Y_LOGICAL
+    }) * scale)
+        .round() as i32;
+    let line_gap = (LINE_GAP_LOGICAL * scale).round() as i32;
+    let para_gap = (PARA_GAP_LOGICAL * scale).round() as i32;
     let min_h = (MIN_HEIGHT_LOGICAL * scale).round() as i32;
     let gap = (GAP_ABOVE_BAR_LOGICAL * scale).round() as i32;
     let edge = (MONITOR_EDGE_LOGICAL * scale).round() as i32;
 
+    let max_text_w = measured
+        .iter()
+        .filter_map(|(txt, w, _)| txt.as_ref().map(|_| *w))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let mut content_h = 0i32;
+    let mut prev_was_text = false;
+    let mut positioned = Vec::with_capacity(measured.len());
+
+    for (line, w, h) in measured {
+        if let Some(text) = line {
+            if prev_was_text {
+                content_h += line_gap;
+            }
+            positioned.push((text.clone(), *w, content_h));
+            content_h += (*h).max(1);
+            prev_was_text = true;
+        } else if prev_was_text {
+            content_h += para_gap;
+            prev_was_text = false;
+        }
+    }
+
     let max_w = ((monitor.width() - edge * 2).max(1))
         .min((MAX_WIDTH_LOGICAL * scale).round() as i32);
-    let w = (text_w.max(1) + pad_x * 2).min(max_w).max(1);
-    let h = (text_h.max(1) + pad_y * 2).max(min_h);
+    let w = (max_text_w + pad_x * 2).min(max_w).max(1);
+    let h = (content_h + pad_y * 2).max(min_h);
 
     let center_x = (button.left + button.right) / 2;
     let min_x = monitor.left + edge;
@@ -414,32 +462,53 @@ pub(crate) fn compute_tooltip_layout(
         right: left + w,
         bottom: top + h,
     };
-    let text_x = ((w - text_w) / 2).max(pad_x / 2);
-    let text_y = ((h - text_h) / 2).max(0);
-    (content, text_x, text_y)
+
+    let y_base = if is_multiline {
+        pad_y
+    } else {
+        ((h - content_h) / 2).max(0)
+    };
+    let lines = positioned
+        .into_iter()
+        .map(|(text, line_w, rel_y)| {
+            let x = if is_multiline {
+                pad_x
+            } else {
+                ((w - line_w) / 2).max(pad_x / 2)
+            };
+            TipLine {
+                text,
+                x,
+                y: y_base + rel_y,
+            }
+        })
+        .collect();
+
+    (content, lines)
 }
 
-fn rasterize_tooltip(
-    display_text: &str,
+fn rasterize_tooltip_lines(
+    lines: &[TipLine],
     width: i32,
     height: i32,
-    text_x: i32,
-    text_y: i32,
     look: &MenuLook,
     scale: f32,
 ) -> Vec<u32> {
     let len = (width.max(0) as usize).saturating_mul(height.max(0) as usize);
     let mut pixels = vec![0u32; len];
-    if len == 0 {
+    if len == 0 || lines.is_empty() {
         return pixels;
     }
 
-    let labels = [LabelPaint {
-        text: display_text.to_string(),
-        x: text_x as f32,
-        y: text_y as f32,
-        color: look.material.text,
-    }];
+    let labels: Vec<LabelPaint> = lines
+        .iter()
+        .map(|line| LabelPaint {
+            text: line.text.clone(),
+            x: line.x as f32,
+            y: line.y as f32,
+            color: look.material.text,
+        })
+        .collect();
 
     if look.material.text_shadow {
         let mut text_layer = vec![0u32; len];
@@ -468,20 +537,36 @@ fn rasterize_tooltip(
 fn publish_tooltip(state: &mut HostState, target: HoverTipTarget) {
     let scale = target.anchor.scale.max(1.0);
     let monitor = monitor_rect_for_anchor(&target.anchor);
-    let pad_x = (PAD_X_LOGICAL * scale).round() as i32;
+    let raw_lines: Vec<&str> = target.text.lines().collect();
+    let is_multiline = raw_lines.len() > 1;
+    let pad_x = ((if is_multiline {
+        MULTI_PAD_X_LOGICAL
+    } else {
+        PAD_X_LOGICAL
+    }) * scale)
+        .round() as i32;
     let edge = (MONITOR_EDGE_LOGICAL * scale).round() as i32;
     let max_text_w = (((monitor.width() - edge * 2).max(1))
         .min((MAX_WIDTH_LOGICAL * scale).round() as i32)
         - pad_x * 2)
         .max(24);
 
-    let fitted = text::fit_label_ellipsis(&target.text, max_text_w, &target.look.fonts, scale);
-    let (text_w, text_h) = text::text_size(&fitted, &target.look.fonts, scale)
-        .unwrap_or(((80.0 * scale).round() as i32, (16.0 * scale).round() as i32));
+    let fallback_line_h = (16.0 * scale).round() as i32;
+    let mut measured = Vec::with_capacity(raw_lines.len());
+    for raw in raw_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            measured.push((None, 0, 0));
+        } else {
+            let fitted = text::fit_label_ellipsis(trimmed, max_text_w, &target.look.fonts, scale);
+            let (tw, th) = text::text_size(&fitted, &target.look.fonts, scale)
+                .unwrap_or(((80.0 * scale).round() as i32, fallback_line_h));
+            measured.push((Some(fitted), tw, th));
+        }
+    }
 
-    let (content, text_x, text_y) = compute_tooltip_layout(
-        text_w,
-        text_h,
+    let (content, lines) = compute_multiline_tooltip_layout(
+        &measured,
         target.anchor.button,
         target.anchor.bar_top,
         monitor,
@@ -489,7 +574,7 @@ fn publish_tooltip(state: &mut HostState, target: HoverTipTarget) {
     );
     let width = content.width().max(1);
     let height = content.height().max(1);
-    let pixels = rasterize_tooltip(&fitted, width, height, text_x, text_y, &target.look, scale);
+    let pixels = rasterize_tooltip_lines(&lines, width, height, &target.look, scale);
 
     let pad = plate_outset_px(target.look.material, scale);
     let plate = inflate(content, pad);
@@ -521,7 +606,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tooltip_layout_centers_strictly_over_button_and_clamps_to_monitor_edges() {
+    fn tooltip_layout_centers_single_line_and_left_aligns_multiline_paragraphs() {
         let mon = PhysRect {
             left: 0,
             top: 0,
@@ -534,12 +619,14 @@ mod tests {
             right: 950,
             bottom: 1070,
         };
-        let (content, tx, ty) = compute_tooltip_layout(100, 16, mid_btn, 1020, mon, 1.0);
+        let single = [(Some("计算器".to_string()), 100, 16)];
+        let (content, lines) = compute_multiline_tooltip_layout(&single, mid_btn, 1020, mon, 1.0);
         // Button center is 925; tooltip center must be exactly 925.
         assert_eq!((content.left + content.right) / 2, 925);
         assert_eq!(content.bottom, 1020 - 8);
-        assert_eq!(tx, (content.width() - 100) / 2);
-        assert_eq!(ty, (content.height() - 16) / 2);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].x, (content.width() - 100) / 2);
+        assert_eq!(lines[0].y, (content.height() - 16) / 2);
 
         // Far-left Start button clamps safely at monitor.left + edge (8px).
         let left_btn = PhysRect {
@@ -548,17 +635,28 @@ mod tests {
             right: 52,
             bottom: 1070,
         };
-        let (left_content, _, _) = compute_tooltip_layout(140, 16, left_btn, 1020, mon, 1.0);
+        let wide = [(Some("长名称应用".to_string()), 140, 16)];
+        let (left_content, _) = compute_multiline_tooltip_layout(&wide, left_btn, 1020, mon, 1.0);
         assert_eq!(left_content.left, 8);
 
-        // Far-right Clock button clamps safely at monitor.right - edge (1912px).
+        // Far-right Clock multiline tooltip clamps at monitor.right - edge (1912px) and left-aligns.
         let right_btn = PhysRect {
             left: 1850,
             top: 1020,
             right: 1910,
             bottom: 1070,
         };
-        let (right_content, _, _) = compute_tooltip_layout(200, 16, right_btn, 1020, mon, 1.0);
+        let multi = [
+            (Some("2026年12月14日".to_string()), 110, 16),
+            (None, 0, 0),
+            (Some("周一 12:41 (本地时间)".to_string()), 160, 16),
+        ];
+        let (right_content, multi_lines) =
+            compute_multiline_tooltip_layout(&multi, right_btn, 1020, mon, 1.0);
         assert_eq!(right_content.right, 1912);
+        assert_eq!(multi_lines.len(), 2);
+        assert_eq!(multi_lines[0].x, multi_lines[1].x);
+        // Second paragraph sits below line 0 height (16) + paragraph gap (10)
+        assert_eq!(multi_lines[1].y - multi_lines[0].y, 26);
     }
 }

@@ -2,11 +2,22 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
-use windows::Win32::{
-    Media::Audio::{
-        Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+use windows::{
+    Win32::{
+        Foundation::PROPERTYKEY,
+        Media::Audio::{
+            Endpoints::IAudioEndpointVolume, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+            eConsole, eRender,
+        },
+        System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ},
     },
-    System::Com::{CLSCTX_ALL, CoCreateInstance},
+    core::GUID,
+};
+
+/// `PKEY_Device_FriendlyName` = `{A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14`
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xA45C254E_DF1C_4EFD_8020_67D146A850E0),
+    pid: 14,
 };
 
 static VOL_PCT: AtomicU8 = AtomicU8::new(50);
@@ -46,15 +57,17 @@ pub fn toggle_mute() {
     VOL_MUTED.store(!prev, Ordering::Relaxed);
 }
 
-fn endpoint_volume() -> Option<IAudioEndpointVolume> {
+fn default_render_device() -> Option<IMMDevice> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .ok()?;
-        device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+        enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()
     }
+}
+
+fn endpoint_volume() -> Option<IAudioEndpointVolume> {
+    let device = default_render_device()?;
+    unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok() }
 }
 
 pub(super) fn read_audio_status() -> Option<(u8, bool)> {
@@ -64,6 +77,14 @@ pub(super) fn read_audio_status() -> Option<(u8, bool)> {
         let muted = ep.GetMute().ok()?.as_bool();
         let pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
         Some((pct, muted))
+    }
+}
+
+pub(super) fn read_default_device_name() -> Option<String> {
+    let device = default_render_device()?;
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        crate::win32::com::read_prop_string(&store, &PKEY_DEVICE_FRIENDLY_NAME)
     }
 }
 

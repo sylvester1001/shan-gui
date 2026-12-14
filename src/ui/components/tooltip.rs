@@ -8,8 +8,8 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, div,
+    Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div,
 };
 
 use crate::{
@@ -63,7 +63,7 @@ pub(in crate::ui) fn glass_tooltip<V: 'static>(
     label: impl Fn(&V) -> String + 'static,
     host: TooltipHost,
     cx: &mut Context<V>,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let key = key.into();
     let wrap_id = SharedString::from(format!("glass-tip-{key}"));
     let own_bounds: Arc<Mutex<Option<Bounds<Pixels>>>> = Arc::new(Mutex::new(None));
@@ -119,7 +119,7 @@ pub(in crate::ui) fn glass_tooltip_text<V: 'static>(
     text: impl Into<String>,
     host: TooltipHost,
     cx: &mut Context<V>,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let text = text.into();
     glass_tooltip(key, trigger, move |_| text.clone(), host, cx)
 }
