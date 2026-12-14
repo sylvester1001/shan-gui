@@ -31,7 +31,7 @@ use windows::Win32::Graphics::DirectWrite::{
 
 pub(crate) use blur::composite_clear_text_layer_bgra;
 
-use self::blur::compose_shadowed_bgra;
+use self::blur::{compose_crisp_bgra, compose_shadowed_bgra};
 use crate::dwrite::{self, FontPair, LayoutOptions, correct_alpha, unpack_rgba};
 
 /// Logical font size matching GPUI `.text_xs()` (`0.75rem` at 16px root).
@@ -39,6 +39,8 @@ const DEFAULT_FONT_PX: f32 = 12.0;
 
 /// Logical padding around the text box so Gaussian tails decay smoothly to zero without clipping.
 const PAD_LOG: f32 = 6.0;
+/// Compact padding for shadowless crisp labels (just enough for subpixel glyph overhang).
+const CRISP_PAD_LOG: f32 = 1.0;
 
 /// Hard LRU cache ceiling for rasterized labels & utility glyphs (< ~2.5 MB worst-case at 4K).
 const MAX_CACHE_ENTRIES: usize = 64;
@@ -115,6 +117,9 @@ struct CacheKey {
     /// (e.g. tab pill fill or right-zone capsule). Used to compensate GPUI Windows's
     /// `DestBlendAlpha = ONE` blend state so anti-aliased glyph edges never over-darken.
     dst_alpha_u8: u8,
+    /// True in `Clear` mode (adds dual-layer Gaussian drop shadow); false in `Dark`/`Frost`
+    /// (pure DirectWrite 2D anti-aliased glyphs with zero blur overhead).
+    with_shadow: bool,
 }
 
 #[derive(Clone)]
@@ -266,6 +271,7 @@ pub(super) fn shadowed_label_element(
     align: TextAlign,
     intrinsic_width_log: Option<f32>,
     dst_alpha: f32,
+    with_shadow: bool,
 ) -> AnyElement {
     let text_str = text.to_string();
     let shrink_wrapped = intrinsic_width_log.is_some();
@@ -302,6 +308,7 @@ pub(super) fn shadowed_label_element(
                 align,
                 scale_x100: (scale * 100.0).round() as u16,
                 dst_alpha_u8,
+                with_shadow,
             };
 
             let (cached, evicted) = get_or_rasterize(key, scale);
@@ -387,6 +394,7 @@ fn get_or_rasterize(key: CacheKey, scale: f32) -> (Option<CachedLabel>, Vec<Arc<
         key.align,
         scale,
         key.dst_alpha_u8 as f32 / 255.0,
+        key.with_shadow,
     ) else {
         return (None, Vec::new());
     };
@@ -415,8 +423,9 @@ fn rasterize_shadowed_label(
     align: TextAlign,
     scale: f32,
     dst_alpha: f32,
+    with_shadow: bool,
 ) -> Result<CachedLabel> {
-    let pad_phys = (PAD_LOG * scale).ceil() as i32;
+    let pad_phys = ((if with_shadow { PAD_LOG } else { CRISP_PAD_LOG }) * scale).ceil() as i32;
     let size = font.font_px() * scale.max(1.0);
     let (content_w_phys, img_w, img_h, raw_mask, fg_mask) = dwrite::with_context(|draw| {
         let unclipped = max_w_phys == 0 && align != TextAlign::Center;
@@ -458,7 +467,11 @@ fn rasterize_shadowed_label(
         };
         let img_w = content_w + pad_phys * 2;
         let img_h = h_phys.max(1) + pad_phys * 2;
-        let mut raw_mask = vec![0.0f32; (img_w * img_h) as usize];
+        let mut raw_mask = if with_shadow {
+            vec![0.0f32; (img_w * img_h) as usize]
+        } else {
+            Vec::new()
+        };
         let mut fg_mask = vec![0.0f32; (img_w * img_h) as usize];
 
         let (r, g, b, a_col) = unpack_rgba(color);
@@ -494,7 +507,9 @@ fn rasterize_shadowed_label(
                         let raw_f = raw_u8 as f32 / 255.0;
                         let fg_f = correct_alpha(raw_f, r, g, b) * a_scale;
                         // Porter-Duff union for adjacent/overlapping glyph runs.
-                        raw_mask[idx] = raw_mask[idx] + raw_f * (1.0 - raw_mask[idx]);
+                        if with_shadow {
+                            raw_mask[idx] = raw_mask[idx] + raw_f * (1.0 - raw_mask[idx]);
+                        }
                         fg_mask[idx] = fg_mask[idx] + fg_f * (1.0 - fg_mask[idx]);
                     }
                 }
@@ -503,15 +518,19 @@ fn rasterize_shadowed_label(
         Ok((content_w, img_w, img_h, raw_mask, fg_mask))
     })?;
 
-    let bgra = compose_shadowed_bgra(
-        &raw_mask,
-        &fg_mask,
-        img_w as usize,
-        img_h as usize,
-        color,
-        scale,
-        dst_alpha,
-    );
+    let bgra = if with_shadow {
+        compose_shadowed_bgra(
+            &raw_mask,
+            &fg_mask,
+            img_w as usize,
+            img_h as usize,
+            color,
+            scale,
+            dst_alpha,
+        )
+    } else {
+        compose_crisp_bgra(&fg_mask, img_w as usize, img_h as usize, color, dst_alpha)
+    };
     let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(img_w as u32, img_h as u32, bgra)
         .context("shadow label buffer dimensions")?;
     let image = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
@@ -543,6 +562,7 @@ mod tests {
             align: TextAlign::Leading,
             scale_x100: 100,
             dst_alpha_u8: 0,
+            with_shadow: true,
         };
         let dummy_img = || {
             let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(2, 2, vec![0; 16]).unwrap();
@@ -580,6 +600,7 @@ mod tests {
             TextAlign::Leading,
             2.0,
             0.18,
+            true,
         )
         .expect("rasterize shadowed label");
         let bytes = label.image.as_bytes(0).expect("frame bytes");
@@ -599,6 +620,33 @@ mod tests {
             dark_shadow > 80,
             "expected smooth feathered dark Gaussian shadow pixels"
         );
+
+        // Shadowless crisp mode (Dark/Frost) produces identical white cores with zero dark halo.
+        let crisp = rasterize_shadowed_label(
+            "Grok Bot",
+            0xf8fafcff,
+            &font,
+            240,
+            36,
+            TextAlign::Leading,
+            2.0,
+            0.18,
+            false,
+        )
+        .expect("rasterize crisp label");
+        let crisp_bytes = crisp.image.as_bytes(0).expect("crisp bytes");
+        let mut crisp_white = 0usize;
+        let mut crisp_dark = 0usize;
+        for px in crisp_bytes.chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            if a >= 220 && r >= 220 && g >= 220 && b >= 220 {
+                crisp_white += 1;
+            } else if a >= 8 && r < 200 && g < 200 && b < 200 {
+                crisp_dark += 1;
+            }
+        }
+        assert_eq!(crisp_white, white_core, "shadowless core should match shadowed core");
+        assert_eq!(crisp_dark, 0, "shadowless mode must not emit dark shadow pixels");
     }
 
     #[test]
@@ -646,6 +694,7 @@ mod tests {
                     TextAlign::Trailing,
                     scale,
                     0.2,
+                    true,
                 )
                 .expect("unclipped inline label should rasterize");
                 assert!(

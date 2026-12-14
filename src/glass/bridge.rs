@@ -30,6 +30,18 @@ pub fn current_theme() -> GlassThemeKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlateSlot {
+    Primary = 0,
+    Secondary = 1,
+}
+
+impl PlateSlot {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupKind {
     Menu,
     Preview,
@@ -136,27 +148,46 @@ struct Bridge {
     hover_glow: Option<HoverGlowTarget>,
 }
 
-static BRIDGE: Mutex<Bridge> = Mutex::new(Bridge {
-    generation: 0,
-    show: None,
-    closing: false,
-    opacity: 0.0,
-    overlay_revision: 0,
-    overlay: None,
-    hover_glow: None,
-});
+const fn empty_bridge() -> Bridge {
+    Bridge {
+        generation: 0,
+        show: None,
+        closing: false,
+        opacity: 0.0,
+        overlay_revision: 0,
+        overlay: None,
+        hover_glow: None,
+    }
+}
+
+static PRIMARY_BRIDGE: Mutex<Bridge> = Mutex::new(empty_bridge());
+static SECONDARY_BRIDGE: Mutex<Bridge> = Mutex::new(empty_bridge());
+
+fn lock_slot(slot: PlateSlot) -> std::sync::MutexGuard<'static, Bridge> {
+    let target = match slot {
+        PlateSlot::Primary => &PRIMARY_BRIDGE,
+        PlateSlot::Secondary => &SECONDARY_BRIDGE,
+    };
+    target.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 fn lock() -> std::sync::MutexGuard<'static, Bridge> {
-    BRIDGE.lock().unwrap_or_else(|err| err.into_inner())
+    lock_slot(PlateSlot::Primary)
 }
 
 #[allow(dead_code)]
 pub fn publish_open(request: PlateRequest) -> u64 {
     let mut bridge = lock();
+    let switched_popup = bridge
+        .show
+        .is_some_and(|prev| prev.content_hwnd != request.content_hwnd || prev.kind != request.kind);
     bridge.generation = bridge.generation.wrapping_add(1).max(1);
     let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
+    if switched_popup {
+        bridge.opacity = 0.0;
+    }
     bridge.hover_glow = None;
     drop(bridge);
     signal_menu();
@@ -172,11 +203,27 @@ pub fn publish_open_with_overlay(
     height: i32,
     pixels: Vec<u32>,
 ) -> u64 {
-    let mut bridge = lock();
+    publish_open_with_overlay_for(PlateSlot::Primary, request, width, height, pixels)
+}
+
+pub fn publish_open_with_overlay_for(
+    slot: PlateSlot,
+    request: PlateRequest,
+    width: i32,
+    height: i32,
+    pixels: Vec<u32>,
+) -> u64 {
+    let mut bridge = lock_slot(slot);
+    let switched_popup = bridge
+        .show
+        .is_some_and(|prev| prev.content_hwnd != request.content_hwnd || prev.kind != request.kind);
     bridge.generation = bridge.generation.wrapping_add(1).max(1);
     let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
+    if switched_popup {
+        bridge.opacity = 0.0;
+    }
     bridge.hover_glow = None;
     if width > 0 && height > 0 {
         bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
@@ -214,10 +261,20 @@ pub fn publish_hover_glow(generation: u64, glow: Option<HoverGlowTarget>) {
 /// Publishes a full overlay bitmap only if `generation` is still the active menu.
 #[allow(dead_code)]
 pub fn publish_overlay_for(generation: u64, width: i32, height: i32, pixels: Vec<u32>) {
+    publish_overlay_in(PlateSlot::Primary, generation, width, height, pixels);
+}
+
+pub fn publish_overlay_in(
+    slot: PlateSlot,
+    generation: u64,
+    width: i32,
+    height: i32,
+    pixels: Vec<u32>,
+) {
     if generation == 0 || width <= 0 || height <= 0 {
         return;
     }
-    let mut bridge = lock();
+    let mut bridge = lock_slot(slot);
     if bridge.generation != generation || bridge.closing {
         return;
     }
@@ -236,7 +293,8 @@ pub fn publish_overlay_for(generation: u64, width: i32, height: i32, pixels: Vec
 
 /// Patches one or more full-width horizontal bands (`[y0..y1]`) into the active overlay in place,
 /// avoiding full-bitmap clones and allowing `GlassPlate` to sub-upload only the dirty bands.
-pub fn publish_overlay_bands(
+pub fn publish_overlay_bands_in(
+    slot: PlateSlot,
     generation: u64,
     width: i32,
     height: i32,
@@ -247,7 +305,7 @@ pub fn publish_overlay_bands(
     }
     let w = width as u32;
     let h = height as u32;
-    let mut bridge = lock();
+    let mut bridge = lock_slot(slot);
     if bridge.generation != generation || bridge.closing {
         return false;
     }
@@ -296,8 +354,17 @@ pub fn publish_overlay_bands(
 /// Returns `OverlayUpload::Full` when the texture must be initialized/resized or the full
 /// bitmap was replaced, and `OverlayUpload::Bands` when only incremental horizontal bands
 /// changed since the previous upload.
+#[allow(dead_code)]
 pub fn take_overlay_upload(force_full: bool, current_tex_size: (u32, u32)) -> Option<OverlayUpload> {
-    let mut bridge = lock();
+    take_overlay_upload_for(PlateSlot::Primary, force_full, current_tex_size)
+}
+
+pub fn take_overlay_upload_for(
+    slot: PlateSlot,
+    force_full: bool,
+    current_tex_size: (u32, u32),
+) -> Option<OverlayUpload> {
+    let mut bridge = lock_slot(slot);
     let overlay = bridge.overlay.as_mut()?;
     let need_full = force_full
         || current_tex_size != (overlay.width, overlay.height)
@@ -347,10 +414,14 @@ pub fn publish_close() {
 }
 
 pub fn publish_close_if_gen(generation: u64) {
+    publish_close_if_gen_in(PlateSlot::Primary, generation);
+}
+
+pub fn publish_close_if_gen_in(slot: PlateSlot, generation: u64) {
     if generation == 0 {
         return;
     }
-    let mut bridge = lock();
+    let mut bridge = lock_slot(slot);
     if bridge.generation == generation && !bridge.closing {
         bridge.closing = true;
         drop(bridge);
@@ -387,13 +458,16 @@ pub fn is_closing_for(generation: u64) -> bool {
     bridge.generation != generation || bridge.closing
 }
 
-#[allow(dead_code)]
 pub fn opacity() -> f32 {
     lock().opacity
 }
 
-pub fn set_opacity(opacity: f32) {
-    lock().opacity = opacity.clamp(0.0, 1.0);
+pub fn set_opacity_for(slot: PlateSlot, generation: u64, opacity: f32) {
+    let mut bridge = lock_slot(slot);
+    if generation != 0 && bridge.generation != generation {
+        return;
+    }
+    bridge.opacity = opacity.clamp(0.0, 1.0);
 }
 
 pub struct PlateSnapshot {
@@ -404,8 +478,13 @@ pub struct PlateSnapshot {
     pub hover_glow: Option<HoverGlowTarget>,
 }
 
+#[allow(dead_code)]
 pub fn snapshot() -> PlateSnapshot {
-    let bridge = lock();
+    snapshot_for(PlateSlot::Primary)
+}
+
+pub fn snapshot_for(slot: PlateSlot) -> PlateSnapshot {
+    let bridge = lock_slot(slot);
     PlateSnapshot {
         generation: bridge.generation,
         show: bridge.show,
@@ -497,8 +576,20 @@ mod tests {
         ));
 
         // Patch row 0 and row 2 separately before GPU reads -> both bands accumulate.
-        assert!(publish_overlay_bands(g, 2, 4, &[(0, 1, &[11, 12])]));
-        assert!(publish_overlay_bands(g, 2, 4, &[(2, 3, &[21, 22])]));
+        assert!(publish_overlay_bands_in(
+            PlateSlot::Primary,
+            g,
+            2,
+            4,
+            &[(0, 1, &[11, 12])]
+        ));
+        assert!(publish_overlay_bands_in(
+            PlateSlot::Primary,
+            g,
+            2,
+            4,
+            &[(2, 3, &[21, 22])]
+        ));
 
         match take_overlay_upload(false, (2, 4)).unwrap() {
             OverlayUpload::Bands { bands, .. } => {
@@ -528,5 +619,54 @@ mod tests {
             }
             other => panic!("expected full upload on force_full, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn primary_and_secondary_slots_are_independent() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let g_primary =
+            publish_open_with_overlay_for(PlateSlot::Primary, dummy_request(), 1, 1, vec![1]);
+        let g_secondary =
+            publish_open_with_overlay_for(PlateSlot::Secondary, dummy_request(), 1, 1, vec![2]);
+
+        assert!(!snapshot_for(PlateSlot::Primary).closing);
+        assert!(!snapshot_for(PlateSlot::Secondary).closing);
+
+        publish_close_if_gen_in(PlateSlot::Secondary, g_secondary);
+        assert!(snapshot_for(PlateSlot::Secondary).closing);
+        assert!(!snapshot_for(PlateSlot::Primary).closing);
+
+        publish_close_if_gen_in(PlateSlot::Primary, g_primary);
+        assert!(snapshot_for(PlateSlot::Primary).closing);
+    }
+
+    #[test]
+    fn popup_handoff_resets_opacity_and_rejects_stale_generation_writes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let mut tip = dummy_request();
+        tip.kind = PopupKind::Tooltip;
+        tip.content_hwnd = 0;
+        let g_tip = publish_open_with_overlay(tip, 1, 1, vec![1]);
+        set_opacity_for(PlateSlot::Primary, g_tip, 1.0);
+        assert!((opacity() - 1.0).abs() < 1e-6);
+
+        // Switching from Tooltip -> Preview resets opacity immediately so DWM thumbnails
+        // never flash at 100% before GlassPlate starts the preview fade-in.
+        let mut prev_a = dummy_request();
+        prev_a.kind = PopupKind::Preview;
+        prev_a.content_hwnd = 0x1234;
+        let g_prev_a = publish_open_with_overlay(prev_a, 1, 1, vec![2]);
+        assert!((opacity() - 0.0).abs() < 1e-6);
+
+        // A late concurrent render frame from the old tooltip generation must be ignored.
+        set_opacity_for(PlateSlot::Primary, g_tip, 1.0);
+        assert!((opacity() - 0.0).abs() < 1e-6);
+
+        // Active preview generation updates opacity normally, and Preview -> Preview keeps it.
+        set_opacity_for(PlateSlot::Primary, g_prev_a, 1.0);
+        assert!((opacity() - 1.0).abs() < 1e-6);
+        let g_prev_b = publish_open_with_overlay(prev_a, 1, 1, vec![3]);
+        assert!((opacity() - 1.0).abs() < 1e-6);
+        publish_close_if_gen(g_prev_b);
     }
 }

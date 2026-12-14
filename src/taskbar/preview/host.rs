@@ -371,7 +371,7 @@ pub(super) fn open_or_switch(state: &mut HostState, target: PreviewTarget, opene
         thumb.detach();
     }
 
-    let work = work_area(&target.anchor);
+    let work = target.anchor.clamp_work_x(work_area(&target.anchor));
     let Some(layout) = compute_layout(
         &source_sizes,
         target.anchor.button,
@@ -385,15 +385,13 @@ pub(super) fn open_or_switch(state: &mut HostState, target: PreviewTarget, opene
         return;
     };
 
-    let already_opaque = state
-        .active
-        .as_ref()
-        .is_some_and(|a| a.closing_since.is_none())
-        && bridge::opacity() >= 0.95;
-    let initial_alpha: u8 = if already_opaque {
-        255
-    } else {
-        (bridge::opacity() * 255.0).round().clamp(0.0, 255.0) as u8
+    // Only inherit plate opacity when switching between already-active previews; when
+    // opening fresh or handing off from a Tooltip/Menu, `GlassPlate` resets its fade clock
+    // to 0.0 so thumbnails must start invisible instead of flashing opaque for a frame.
+    let initial_alpha: u8 = match state.active.as_ref() {
+        Some(active) if active.closing_since.is_none() && bridge::opacity() >= 0.95 => 255,
+        Some(_) => (bridge::opacity() * 255.0).round().clamp(0.0, 255.0) as u8,
+        None => 0,
     };
 
     let content = layout.content;

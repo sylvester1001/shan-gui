@@ -163,9 +163,10 @@ impl IslandUiView {
             }))
         };
 
-        // System buttons keep bubbling right-click to the bar menu. App pins do not.
-        let trigger: AnyElement = if let PinnedAction::LaunchPin(app) = menu_action {
-            button
+        // Start button opens the Win+X quick-link menu; app pins open their app/jump-list menu;
+        // Search and Task View keep bubbling right-click to the bar settings menu.
+        let trigger: AnyElement = match menu_action {
+            PinnedAction::LaunchPin(app) => button
                 .on_mouse_up(
                     MouseButton::Right,
                     cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
@@ -173,9 +174,19 @@ impl IslandUiView {
                         view.open_track_menu(Some(app.clone()), &[], slot_key.as_ref(), ev.position);
                     }),
                 )
-                .into_any_element()
-        } else {
-            button.into_any_element()
+                .into_any_element(),
+            PinnedAction::StartMenu => button
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        crate::taskbar::preview::hide_now();
+                        let anchor = view.menu_anchor_for_point(ev.position);
+                        crate::taskbar::menu::request_start_context_menu(anchor, view.menu_look());
+                    }),
+                )
+                .into_any_element(),
+            PinnedAction::Search | PinnedAction::TaskView => button.into_any_element(),
         };
 
         glass_tooltip_text(tip_key, trigger, tip_label, self.tooltip_host(), cx).into_any_element()
@@ -383,12 +394,6 @@ impl IslandUiView {
         let radius = self.card_radius();
         let label_el = {
             let label_wrap = div().flex_1().min_w_0();
-            let label_wrap =
-                if self.resolved_glass_theme() == crate::theme::GlassThemeKind::Clear {
-                    label_wrap
-                } else {
-                    label_wrap.overflow_hidden()
-                };
             let pill_bg_rgba = if item.is_uac {
                 pal.uac_urgent_bg
             } else if is_active {

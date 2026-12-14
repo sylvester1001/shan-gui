@@ -51,6 +51,7 @@ use surface::{apply_menu_material, create_plate_window};
 use surface::grow_backing_size;
 
 pub struct GlassPlate {
+    slot: bridge::PlateSlot,
     logic: PlateLogic,
     hover_glow: HoverGlowAnim,
     telemetry: AnimTelemetry,
@@ -93,7 +94,16 @@ impl Drop for GlassPlate {
 
 impl GlassPlate {
     pub fn new() -> Self {
+        Self::new_for_slot(bridge::PlateSlot::Primary)
+    }
+
+    pub fn new_sub() -> Self {
+        Self::new_for_slot(bridge::PlateSlot::Secondary)
+    }
+
+    fn new_for_slot(slot: bridge::PlateSlot) -> Self {
         Self {
+            slot,
             logic: PlateLogic::new(),
             hover_glow: HoverGlowAnim::new(),
             telemetry: AnimTelemetry::new(),
@@ -191,7 +201,7 @@ impl GlassPlate {
     /// Single source of truth for whether `draw()` has all GPU and backdrop prerequisites
     /// needed to present a frame. Shared by `can_pace_vsync()` and `draw()`.
     fn ready_to_draw(&self, capture: &DesktopCapture) -> bool {
-        self.has_draw_surface() && capture.plate_sources().is_some()
+        self.has_draw_surface() && capture.plate_sources_for(self.slot).is_some()
     }
 
     /// True when the plate is actively animating and ready to present with `Present(1, 0)`
@@ -222,7 +232,7 @@ impl GlassPlate {
     /// Apply a new open/close from the menu thread; active spring motion steps right
     /// inside `draw()` (after any bar VSync wait) so frames never render stale `dt`.
     pub fn begin_frame(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
-        let snap = bridge::snapshot();
+        let snap = bridge::snapshot_for(self.slot);
         if snap.generation != self.logic.seen_generation
             || snap.closing
             || self.logic.phase.is_closing()
@@ -262,7 +272,7 @@ impl GlassPlate {
                     self.logic.fail_open();
                     self.telemetry.finish();
                     self.clear_prev_overlay();
-                    capture.set_plate_region(None);
+                    capture.set_plate_region_for(self.slot, None);
                 } else {
                     if was_new {
                         if let Some(hwnd) = self.hwnd {
@@ -270,7 +280,7 @@ impl GlassPlate {
                         }
                         capture.refresh_popup_exclusion();
                     }
-                    capture.set_plate_region(Some(plan.canvas_plate));
+                    capture.set_plate_region_for(self.slot, Some(plan.canvas_plate));
                     self.blur_dirty = true;
                     self.presents_in_gen = 0;
                     diag::trace("plate", || {
@@ -282,7 +292,7 @@ impl GlassPlate {
                             plan.canvas_plate.top,
                             plan.canvas_plate.right,
                             plan.canvas_plate.bottom,
-                            capture.plate_sources().is_some()
+                            capture.plate_sources_for(self.slot).is_some()
                         )
                     });
                 }
@@ -308,9 +318,11 @@ impl GlassPlate {
         if snap.overlay_revision != self.logic.seen_overlay_rev
             || (self.logic.phase.request().is_some() && self.overlay_tex.is_none())
         {
-            if let Some(upload) =
-                bridge::take_overlay_upload(self.overlay_tex.is_none(), self.overlay_size)
-            {
+            if let Some(upload) = bridge::take_overlay_upload_for(
+                self.slot,
+                self.overlay_tex.is_none(),
+                self.overlay_size,
+            ) {
                 self.logic.seen_overlay_rev = upload.revision();
                 if let Err(err) = self.upload_overlay(renderer, &upload) {
                     diag::trace("plate", || format!("overlay upload failed: {err:#}"));
@@ -321,7 +333,11 @@ impl GlassPlate {
             }
         }
 
-        bridge::set_opacity(self.logic.current_opacity());
+        bridge::set_opacity_for(
+            self.slot,
+            self.logic.seen_generation,
+            self.logic.current_content_opacity(),
+        );
         if self.logic.should_conceal() {
             self.conceal(renderer, capture);
         } else if self.logic.phase.is_pending_clear() {
@@ -347,8 +363,8 @@ impl GlassPlate {
         self.clear_prev_overlay();
         self.needs_comp_commit = false;
         self.pending_window_rect = None;
-        bridge::set_opacity(0.0);
-        capture.set_plate_region(None);
+        bridge::set_opacity_for(self.slot, self.logic.seen_generation, 0.0);
+        capture.set_plate_region_for(self.slot, None);
         let busy = if already_clear {
             false
         } else {
@@ -375,7 +391,7 @@ impl GlassPlate {
     ) -> Option<PresentStatus> {
         if !self.ready_to_draw(capture) {
             if self.has_draw_surface()
-                && capture.plate_sources().is_none()
+                && capture.plate_sources_for(self.slot).is_none()
                 && self.logged_no_src_gen != self.logic.seen_generation
             {
                 self.logged_no_src_gen = self.logic.seen_generation;
@@ -389,14 +405,16 @@ impl GlassPlate {
             return None;
         }
         let request = self.logic.phase.request()?;
-        let (sharp_tex, sharp_srv) = {
-            let (tex, srv) = capture.plate_sources()?;
-            (tex.clone(), srv.clone())
+        let (sharp_tex, sharp_srv, cap_rect) = {
+            let (tex, srv, cap_rect) = capture.plate_sources_for(self.slot)?;
+            (tex.clone(), srv.clone(), cap_rect)
         };
         let (plate_w, plate_h) = self.size;
+        let cap_w = cap_rect.width().max(1) as u32;
+        let cap_h = cap_rect.height().max(1) as u32;
         if let Some(blur) = self.blur.as_mut() {
-            if !blur.matches(plate_w, plate_h) {
-                if let Err(err) = blur.resize(plate_w, plate_h, capture.tex_format()) {
+            if !blur.matches(cap_w, cap_h) {
+                if let Err(err) = blur.resize(cap_w, cap_h, capture.tex_format()) {
                     log::warn!("menu plate blur resize failed: {err:?}");
                     return None;
                 }
@@ -406,8 +424,8 @@ impl GlassPlate {
             match DualKawaseBlur::new(
                 renderer.device.clone(),
                 renderer.context.clone(),
-                plate_w,
-                plate_h,
+                cap_w,
+                cap_h,
                 capture.tex_format(),
             ) {
                 Ok(blur) => {
@@ -435,7 +453,7 @@ impl GlassPlate {
         self.logic.step_motion();
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
         let opacity = frame.plate_opacity;
-        bridge::set_opacity(opacity);
+        bridge::set_opacity_for(self.slot, self.logic.seen_generation, frame.content_opacity);
         if opacity <= 0.001 && !self.needs_comp_commit {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
@@ -494,8 +512,11 @@ impl GlassPlate {
         let mut params = *base;
         params.opacity = opacity;
         params.win_size = [plate_w as f32, plate_h as f32];
-        params.cap_origin = [0.0, 0.0];
-        params.cap_size = [plate_w as f32, plate_h as f32];
+        params.cap_origin = [
+            (canvas_plate.left - cap_rect.left) as f32,
+            (canvas_plate.top - cap_rect.top) as f32,
+        ];
+        params.cap_size = [cap_w as f32, cap_h as f32];
         params.has_capture = 1.0;
         params.debug_view = 0;
         params.half_size = [frame.cur_box.hx.max(1.0), frame.cur_box.hy.max(1.0)];
@@ -807,5 +828,76 @@ mod tests {
 
         // Returning to a tiny menu never shrinks the high-water mark.
         assert_eq!(grow_backing_size(b3, (220, 180)), (640, 768));
+    }
+
+    #[test]
+    fn tooltip_to_preview_morphs_and_reveals_thumbnails_after_expansion() {
+        let mut logic = PlateLogic::new();
+        let tip_req = PlateRequest {
+            plate: PhysRect {
+                left: 80,
+                top: 960,
+                right: 180,
+                bottom: 1010,
+            },
+            content: PhysRect {
+                left: 96,
+                top: 970,
+                right: 164,
+                bottom: 1000,
+            },
+            corner_px: 11.0,
+            corner_power: 2.8,
+            scale: 1.0,
+            material: crate::theme::tooltip_material(crate::theme::GlassThemeKind::DarkSmoked),
+            content_hwnd: 0,
+            kind: bridge::PopupKind::Tooltip,
+            anchor: None,
+        };
+        let _ = logic.start_open(tip_req);
+        for _ in 0..40 {
+            logic.step_motion_dt(0.016);
+        }
+        assert!(logic.current_opacity() > 0.95);
+
+        let prev_req = PlateRequest {
+            plate: PhysRect {
+                left: 120,
+                top: 800,
+                right: 400,
+                bottom: 1012,
+            },
+            content: PhysRect {
+                left: 136,
+                top: 820,
+                right: 384,
+                bottom: 1000,
+            },
+            corner_px: 24.0,
+            corner_power: 2.8,
+            scale: 1.0,
+            material: crate::theme::menu_material(crate::theme::GlassThemeKind::DarkSmoked),
+            content_hwnd: 0x4242,
+            kind: bridge::PopupKind::Preview,
+            anchor: None,
+        };
+        let plan = logic.start_open(prev_req);
+        assert!(plan.keep_prev_overlay);
+        assert_eq!(logic.motion.mode, MotionMode::LiquidMorph);
+        // Glass stays opaque during morph while DWM thumbnails hold back at 0.0 initially.
+        assert!((logic.current_opacity() - 1.0).abs() < 1e-4);
+        assert!(logic.current_content_opacity() <= 0.001);
+
+        // After settling, thumbnails reach full opacity.
+        for _ in 0..40 {
+            logic.step_motion_dt(0.016);
+        }
+        assert!(!logic.motion.is_moving());
+        assert!((logic.current_content_opacity() - 1.0).abs() < 1e-4);
+
+        // Closing a morphed preview switches cleanly to FadeOnly instead of snapping closed.
+        logic.start_close();
+        assert_eq!(logic.motion.mode, MotionMode::FadeOnly);
+        assert!(!logic.should_conceal());
     }
 }

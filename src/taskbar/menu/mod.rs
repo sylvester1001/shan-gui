@@ -7,12 +7,14 @@ mod icon_worker;
 mod model;
 pub(crate) mod popup;
 mod render;
+mod start_menu;
 mod window_menu;
 
 pub use bar_menu::{
     mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions,
 };
 pub use crate::taskbar::popup::MenuAnchor;
+pub use start_menu::request_start_context_menu;
 pub use window_menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 
 pub(crate) fn is_open() -> bool {

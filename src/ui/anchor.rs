@@ -38,6 +38,8 @@ impl IslandUiView {
             .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
         MenuAnchor {
             button,
+            bar_left: origin_x,
+            bar_right: origin_x + self.bar_width_phys,
             bar_top: origin_y,
             scale: self.scale_factor.max(1.0),
         }
@@ -80,6 +82,8 @@ impl IslandUiView {
                 right: x + 1,
                 bottom: origin_y + bar_h,
             },
+            bar_left: origin_x,
+            bar_right: origin_x + self.bar_width_phys,
             bar_top: origin_y,
             scale,
         }
@@ -113,6 +117,8 @@ impl IslandUiView {
         let button = self.bounds_to_phys_at(bounds, origin_x, origin_y);
         let anchor = MenuAnchor {
             button,
+            bar_left: origin_x,
+            bar_right: origin_x + self.bar_width_phys,
             bar_top: origin_y,
             scale: self.scale_factor.max(1.0),
         };
@@ -141,6 +147,8 @@ impl IslandUiView {
             .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
         MenuAnchor {
             button,
+            bar_left: origin_x,
+            bar_right: origin_x + self.bar_width_phys,
             bar_top: origin_y,
             scale: self.scale_factor.max(1.0),
         }

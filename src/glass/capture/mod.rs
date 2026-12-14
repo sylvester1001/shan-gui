@@ -64,6 +64,15 @@ impl WgcFrameOutcome {
 }
 
 
+#[derive(Default)]
+struct PlateCaptureSlot {
+    region: Option<PhysRect>,
+    cap_rect: Option<PhysRect>,
+    tex: Option<ID3D11Texture2D>,
+    srv: Option<ID3D11ShaderResourceView>,
+    size: (u32, u32),
+}
+
 pub struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -85,10 +94,7 @@ pub struct DesktopCapture {
     /// How long WGC waits for a frame when none is queued. The glass loop
     /// shortens this while a popup fade is running so the clock can redraw.
     idle_wait_ms: u32,
-    plate_region: Option<PhysRect>,
-    plate_tex: Option<ID3D11Texture2D>,
-    plate_srv: Option<ID3D11ShaderResourceView>,
-    plate_size: (u32, u32),
+    plate_slots: [PlateCaptureSlot; 2],
     /// Compact bottom desktop strip kept synchronized with WGC dirty rects while `Live`
     /// so opening a right-click menu on a static desktop renders immediately without
     /// holding a full-monitor 4K WGC frame against DWM or showing stale backdrop pixels.
@@ -209,10 +215,7 @@ impl DesktopCapture {
             use_wgc,
             wgc,
             idle_wait_ms: 200,
-            plate_region: None,
-            plate_tex: None,
-            plate_srv: None,
-            plate_size: (0, 0),
+            plate_slots: [PlateCaptureSlot::default(), PlateCaptureSlot::default()],
             strip_cache_tex: None,
             strip_cache_origin_y: 0,
             strip_cache_size: (0, 0),
@@ -568,7 +571,7 @@ impl DesktopCapture {
             right: desc.Width as i32,
             bottom: (strip_origin_y + strip_h) as i32,
         };
-        let plate_local = self.plate_region.map(|r| PhysRect {
+        let plate_local = self.active_plate_union().map(|r| PhysRect {
             left: (r.left - self.mon_rect.left).max(0),
             top: (r.top - self.mon_rect.top).max(0),
             right: (r.right - self.mon_rect.left).clamp(0, desc.Width as i32),
@@ -604,8 +607,8 @@ impl DesktopCapture {
             self.plate_present_echo -= 1;
         }
         let bar_dirty = force_copy || bar_ext_dirty;
-        let plate_dirty =
-            plate_local.is_some() && (force_copy || self.plate_tex.is_none() || plate_ext_dirty);
+        let plate_dirty = plate_local.is_some()
+            && (force_copy || self.any_plate_missing_tex() || plate_ext_dirty);
         let strip_needs_full = force_copy
             || self.strip_cache_tex.is_none()
             || self.strip_cache_stale

@@ -7,12 +7,38 @@
 
 use crate::layout::PhysRect;
 
-/// Screen rect of the button that opened the menu, plus the bar top it must sit above.
+/// Screen rect of the button that opened the menu, plus the floating bar's horizontal
+/// span (`bar_left..bar_right`) and top edge (`bar_top`) so every popup sits one gap
+/// above the bar and aligns its left/right screen clamping with the bar's own padding.
 #[derive(Clone, Copy, Debug)]
 pub struct MenuAnchor {
     pub button: PhysRect,
+    pub bar_left: i32,
+    pub bar_right: i32,
     pub bar_top: i32,
     pub scale: f32,
+}
+
+impl MenuAnchor {
+    /// Intersects `work`'s horizontal bounds with the bar's own left/right screen edges so
+    /// menus, submenus, previews, and tooltips keep the exact same left/right screen padding
+    /// as the bar itself.
+    pub fn clamp_work_x(self, work: PhysRect) -> PhysRect {
+        if self.bar_right <= self.bar_left {
+            return work;
+        }
+        let left = work.left.max(self.bar_left);
+        let right = work.right.min(self.bar_right);
+        if right > left {
+            PhysRect {
+                left,
+                right,
+                ..work
+            }
+        } else {
+            work
+        }
+    }
 }
 
 /// Logical pixels between the bar's top edge and the menu's bottom edge.
@@ -143,5 +169,21 @@ mod tests {
         assert_eq!(gap_px(1.0), 8);
         assert_eq!(gap_px(1.5), 12);
         assert_eq!(gap_px(2.0), 16);
+    }
+
+    #[test]
+    fn clamp_work_x_aligns_popup_bounds_with_floating_bar_edges() {
+        let work = rect(0, 0, 3840, 2160);
+        let anchor = MenuAnchor {
+            button: rect(24, 2090, 84, 2144),
+            bar_left: 18,
+            bar_right: 3822,
+            bar_top: 2070,
+            scale: 1.5,
+        };
+        let clamped = anchor.clamp_work_x(work);
+        assert_eq!(clamped, rect(18, 0, 3822, 2160));
+        let placed = place_menu(anchor.button, 300, 400, clamped, anchor.bar_top, gap_px(1.5));
+        assert_eq!(placed.left, 18);
     }
 }

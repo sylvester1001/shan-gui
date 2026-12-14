@@ -13,7 +13,8 @@ pub(super) fn sync_overlay(state: &mut MenuState) {
     let expected = (state.width.max(1) as usize).saturating_mul(state.height.max(1) as usize);
     if state.content_pixels.len() != expected || state.pixels.len() != expected {
         init_layered_pixels(state);
-        bridge::publish_overlay_for(
+        bridge::publish_overlay_in(
+            state.plate_slot,
             state.generation,
             state.width,
             state.height,
@@ -60,8 +61,15 @@ pub(super) fn publish_dirty_bands(state: &MenuState, bands: &[(u32, u32)]) {
         }
     }
     if !slices.is_empty() {
-        if !bridge::publish_overlay_bands(state.generation, state.width, state.height, &slices) {
-            bridge::publish_overlay_for(
+        if !bridge::publish_overlay_bands_in(
+            state.plate_slot,
+            state.generation,
+            state.width,
+            state.height,
+            &slices,
+        ) {
+            bridge::publish_overlay_in(
+                state.plate_slot,
                 state.generation,
                 state.width,
                 state.height,
@@ -273,7 +281,15 @@ fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
             }
         }
         let text_x = state.pad_x + state.icon_gutter;
-        let max_w = (width - state.pad_x - text_x).max(1);
+        let trailing_gutter = if row.has_submenu() {
+            let icon_y = top + (state.row_h - icon_sz) / 2;
+            let chev_x = (width - state.pad_x - icon_sz).max(text_x);
+            vector_icons.push((chev_x, icon_y, MenuIcon::ChevronRight, color));
+            icon_sz + (8.0 * state.scale).round().max(1.0) as i32
+        } else {
+            0
+        };
+        let max_w = (width - state.pad_x - text_x - trailing_gutter).max(1);
         let text = fit_menu_label(&display_label(row), max_w, &state.fonts, state.scale);
         let y = top + (state.row_h - line_h).max(0) / 2;
         labels.push(LabelPaint {
@@ -442,6 +458,11 @@ fn draw_vector_menu_icon(
                     let slash = sd_seg(p, [-0.34, -0.34], [0.34, 0.34]);
                     head.min(neck1).min(neck2).min(collar).min(needle).min(slash)
                 }
+                MenuIcon::ChevronRight => {
+                    let top_leg = sd_seg(p, [-0.14, -0.26], [0.16, 0.0]);
+                    let bot_leg = sd_seg(p, [0.16, 0.0], [-0.14, 0.26]);
+                    top_leg.min(bot_leg)
+                }
                 MenuIcon::Bitmap(_) | MenuIcon::Pending(_) => 10.0,
             };
             let d_px = d_norm * s - stroke;
@@ -572,6 +593,7 @@ mod tests {
         let scale = 1.5f32;
         let measured = measure(&rows, &fonts, scale, spacing).expect("measure menu");
         let mut state = MenuState {
+            plate_slot: bridge::PlateSlot::Primary,
             rows,
             tops: measured.tops,
             row_h: measured.row_h,
