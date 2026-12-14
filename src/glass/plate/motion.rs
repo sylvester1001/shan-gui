@@ -173,6 +173,7 @@ fn eval_liquid_box(
     p: f32,
     along_y: bool,
     is_morph: bool,
+    plump_corners: bool,
     scale: f32,
 ) -> LiquidBox {
     let ease_axis = |leads: bool| -> f32 {
@@ -198,7 +199,9 @@ fn eval_liquid_box(
     let half = hx.min(hy);
     let far = p.clamp(0.0, 1.0);
     let own = lerp_f32(from.r.min(from.hx).min(from.hy), to.r.min(half), far);
-    let r = if is_morph {
+    let r = if !plump_corners {
+        own.min(half)
+    } else if is_morph {
         let bump = LIQUID_MORPH_ROUND_BUMP_LOGICAL * scale.max(1.0);
         let mid_plump = (far * std::f32::consts::PI).sin() * 0.85;
         lerp_f32(own, (own + bump).min(half), mid_plump).min(half)
@@ -219,6 +222,7 @@ pub(super) struct LiquidMotion {
     prev_content_box: Option<LiquidBox>,
     pub(super) canvas_plate: PhysRect,
     along_y: bool,
+    plump_corners: bool,
     move_dir: [f32; 2],
     spring: Spring1D,
     moving: bool,
@@ -247,6 +251,7 @@ impl LiquidMotion {
                 bottom: 1,
             },
             along_y: true,
+            plump_corners: true,
             move_dir: [0.0, -1.0],
             spring: Spring1D::settled(1.0),
             moving: false,
@@ -286,6 +291,7 @@ impl LiquidMotion {
         self.prev_content_box = None;
         self.canvas_plate = request.plate;
         self.along_y = true;
+        self.plump_corners = request.kind != bridge::PopupKind::Tooltip;
         self.move_dir = [0.0, -1.0];
         self.spring = Spring1D { x: 0.0, v: 0.0 };
         self.moving = true;
@@ -326,6 +332,7 @@ impl LiquidMotion {
         self.prev_content_box = Some(prev_content_box);
         self.canvas_plate = canvas;
         self.along_y = (dy.abs() + dh) >= (dx.abs() + dw);
+        self.plump_corners = request.kind != bridge::PopupKind::Tooltip;
         self.move_dir = [
             (dx / (90.0 * scale)).clamp(-1.0, 1.0),
             (dy / (70.0 * scale)).clamp(-1.0, 1.0),
@@ -344,6 +351,7 @@ impl LiquidMotion {
         self.prev_content_box = None;
         self.mode = MotionMode::LiquidClose;
         self.along_y = true;
+        self.plump_corners = request.kind != bridge::PopupKind::Tooltip;
         self.move_dir = [0.0, 1.0];
         self.spring = Spring1D { x: 0.0, v: 0.0 };
         self.moving = true;
@@ -379,6 +387,7 @@ impl LiquidMotion {
             self.spring.x,
             self.along_y,
             self.mode == MotionMode::LiquidMorph,
+            self.plump_corners,
             scale,
         );
     }
@@ -413,8 +422,9 @@ impl LiquidMotion {
             },
             MotionMode::LiquidOpen => {
                 let pc = self.spring.x.clamp(0.0, 1.0);
+                let is_tooltip = req.kind == bridge::PopupKind::Tooltip;
                 let plate_opacity = smoothstep_f32(0.0, 0.12, pc);
-                let energy = if self.moving {
+                let energy = if self.moving && !is_tooltip {
                     1.0 - smoothstep_f32(0.14, 0.88, pc)
                 } else {
                     0.0
@@ -424,18 +434,18 @@ impl LiquidMotion {
                 } else {
                     1.0
                 };
-                let new_blur_px = if self.moving {
+                let new_blur_px = if self.moving && !is_tooltip {
                     (1.0 - smoothstep_f32(0.12, 0.84, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
                 } else {
                     0.0
                 };
                 let new_scale = if self.moving {
-                    lerp_f32(0.76, 1.0, smoothstep_f32(0.0, 0.88, pc))
+                    lerp_f32(if is_tooltip { 0.92 } else { 0.76 }, 1.0, smoothstep_f32(0.0, 0.88, pc))
                 } else {
                     1.0
                 };
                 let ride_y = if self.moving {
-                    (1.0 - new_a) * 9.0 * scale
+                    (1.0 - new_a) * (if is_tooltip { 4.0 } else { 9.0 }) * scale
                 } else {
                     0.0
                 };
@@ -456,7 +466,8 @@ impl LiquidMotion {
             }
             MotionMode::LiquidMorph => {
                 let pc = self.spring.x.clamp(0.0, 1.0);
-                let energy = if self.moving {
+                let is_tooltip = req.kind == bridge::PopupKind::Tooltip;
+                let energy = if self.moving && !is_tooltip {
                     (pc * std::f32::consts::PI)
                         .sin()
                         .max((1.0 - smoothstep_f32(0.20, 0.88, pc)) * 0.85)
@@ -468,14 +479,22 @@ impl LiquidMotion {
                 } else {
                     0.0
                 };
-                let old_blur_px = (1.0 - old_a) * LIQUID_OLD_BLUR_LOGICAL * scale;
-                let old_scale = lerp_f32(1.0, 0.86, 1.0 - old_a);
+                let old_blur_px = if is_tooltip {
+                    0.0
+                } else {
+                    (1.0 - old_a) * LIQUID_OLD_BLUR_LOGICAL * scale
+                };
+                let old_scale = if is_tooltip {
+                    1.0
+                } else {
+                    lerp_f32(1.0, 0.86, 1.0 - old_a)
+                };
                 let old_box = self.prev_content_box.unwrap_or(self.from_box);
                 let old_offset_px = [
                     old_box.cx - old_box.hx - self.canvas_plate.left as f32
-                        + self.move_dir[0] * 8.0 * scale * (1.0 - old_a),
+                        + self.move_dir[0] * (if is_tooltip { 3.0 } else { 8.0 }) * scale * (1.0 - old_a),
                     old_box.cy - old_box.hy - self.canvas_plate.top as f32
-                        + self.move_dir[1] * 5.0 * scale * (1.0 - old_a),
+                        + self.move_dir[1] * (if is_tooltip { 2.0 } else { 5.0 }) * scale * (1.0 - old_a),
                 ];
 
                 let new_a = if self.moving {
@@ -483,23 +502,23 @@ impl LiquidMotion {
                 } else {
                     1.0
                 };
-                let new_blur_px = if self.moving {
+                let new_blur_px = if self.moving && !is_tooltip {
                     (1.0 - smoothstep_f32(0.18, 0.85, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
                 } else {
                     0.0
                 };
-                let new_scale = if self.moving {
+                let new_scale = if self.moving && !is_tooltip {
                     lerp_f32(0.84, 1.0, new_a)
                 } else {
                     1.0
                 };
                 let ride_x = if self.moving {
-                    -self.move_dir[0] * 9.0 * scale * (1.0 - new_a)
+                    -self.move_dir[0] * (if is_tooltip { 3.0 } else { 9.0 }) * scale * (1.0 - new_a)
                 } else {
                     0.0
                 };
                 let ride_y = if self.moving {
-                    -self.move_dir[1] * 6.0 * scale * (1.0 - new_a)
+                    -self.move_dir[1] * (if is_tooltip { 2.0 } else { 6.0 }) * scale * (1.0 - new_a)
                 } else {
                     0.0
                 };
@@ -521,7 +540,8 @@ impl LiquidMotion {
             }
             MotionMode::LiquidClose => {
                 let pc = self.spring.x.clamp(0.0, 1.0);
-                let energy = if self.moving {
+                let is_tooltip = req.kind == bridge::PopupKind::Tooltip;
+                let energy = if self.moving && !is_tooltip {
                     smoothstep_f32(0.0, 0.42, pc)
                 } else {
                     0.0
@@ -536,9 +556,17 @@ impl LiquidMotion {
                 } else {
                     0.0
                 };
-                let blur_px = (1.0 - out_a) * LIQUID_OLD_BLUR_LOGICAL * scale;
-                let new_scale = lerp_f32(1.0, 0.78, smoothstep_f32(0.0, 0.65, pc));
-                let ride_y = (1.0 - out_a) * 9.0 * scale;
+                let blur_px = if is_tooltip {
+                    0.0
+                } else {
+                    (1.0 - out_a) * LIQUID_OLD_BLUR_LOGICAL * scale
+                };
+                let new_scale = lerp_f32(
+                    1.0,
+                    if is_tooltip { 0.94 } else { 0.78 },
+                    smoothstep_f32(0.0, 0.65, pc),
+                );
+                let ride_y = (1.0 - out_a) * (if is_tooltip { 4.0 } else { 9.0 }) * scale;
                 MotionFrame {
                     cur_box: self.cur_box,
                     plate_opacity,

@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod anchor;
+mod components;
 mod drag_input;
 mod drag_motion;
 mod focus;
@@ -200,6 +201,22 @@ impl IslandUiView {
             self.resolved_glass_theme(),
         )
     }
+
+    pub(in crate::ui) fn tooltip_host(&self) -> components::tooltip::TooltipHost {
+        let cfg = self.config_watcher.config();
+        components::tooltip::TooltipHost {
+            ui_hwnd_raw: self.ui_hwnd_raw,
+            bar_left_phys: self.bar_left_phys,
+            bar_top_phys: self.bar_top_phys,
+            scale_factor: self.scale_factor,
+            look: crate::theme::tooltip_look(
+                cfg.font_preset,
+                cfg.cjk_font_weight,
+                self.resolved_glass_theme(),
+            ),
+            suppressed: self.is_dragging(),
+        }
+    }
 }
 
 impl Render for IslandUiView {
@@ -304,6 +321,7 @@ impl Render for IslandUiView {
             .child(self.render_utility_button(
                 "btn-tray-overflow",
                 self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
+                |_| "显示隐藏的图标".to_string(),
                 |view, _, _| {
                     crate::taskbar::shell::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
@@ -321,6 +339,7 @@ impl Render for IslandUiView {
                     text_shadow::TextAlign::Leading,
                     (pal.right_capsule_bg & 0xff) as f32 / 255.0,
                 ),
+                |view| crate::taskbar::sys_controls::ime_tooltip(&view.sys_status),
                 |_, _, _| {
                     toggle_ime();
                 },

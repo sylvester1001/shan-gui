@@ -136,6 +136,9 @@ impl GlassPlate {
                 );
             }
             let target = insert_after(request.content_hwnd);
+            if !need_topmost && target == HWND_TOPMOST {
+                return;
+            }
             // Skip redundant cross-thread Z-order calls when the plate already sits
             // immediately beneath `content_hwnd`.
             if !need_topmost && target != HWND_TOPMOST {

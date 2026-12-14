@@ -33,6 +33,7 @@ pub fn current_theme() -> GlassThemeKind {
 pub enum PopupKind {
     Menu,
     Preview,
+    Tooltip,
 }
 
 #[derive(Clone, Copy, Debug)]

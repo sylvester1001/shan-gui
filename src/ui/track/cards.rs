@@ -18,7 +18,9 @@ use crate::{
         pinned::{PinnedAction, PinnedItem, execute_pinned_action},
         tasks::{TaskAppGroup, TaskWindowItem, bundled_icon, load_picture, search_icon_png},
     },
-    ui::{IslandUiView, SlotKey, typography::Typography},
+    ui::{
+        IslandUiView, SlotKey, components::tooltip::glass_tooltip_text, typography::Typography,
+    },
 };
 
 impl IslandUiView {
@@ -78,6 +80,7 @@ impl IslandUiView {
         let action = item.action.clone();
         let menu_action = action.clone();
         let tip_label = item.label.clone();
+        let tip_key = item.id.clone();
         let elem_id = SharedString::new(item.id.clone());
 
         let icon_el: AnyElement = if let Some(render_img) = &item.icon {
@@ -151,40 +154,31 @@ impl IslandUiView {
             return button.into_any_element();
         }
 
-        let button = button.on_hover(cx.listener(move |view, hovered, _, _| {
-            if *hovered {
-                if view.is_dragging() {
-                    return;
-                }
-                crate::taskbar::preview::hide_now();
-            }
-            hover_tip::set_hovered(*hovered, &tip_label, view.bar_top_phys);
-        }));
         let button = if gesture {
             button
         } else {
             let action = action.clone();
             button.on_click(cx.listener(move |_, _, _, _| {
-                hover_tip::hide_now();
                 execute_pinned_action(&action);
             }))
         };
 
         // System buttons keep bubbling right-click to the bar menu. App pins do not.
-        if let PinnedAction::LaunchPin(app) = menu_action {
+        let trigger: AnyElement = if let PinnedAction::LaunchPin(app) = menu_action {
             button
                 .on_mouse_up(
                     MouseButton::Right,
                     cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                         cx.stop_propagation();
-                        hover_tip::hide_now();
                         view.open_track_menu(Some(app.clone()), &[], slot_key.as_ref(), ev.position);
                     }),
                 )
                 .into_any_element()
         } else {
             button.into_any_element()
-        }
+        };
+
+        glass_tooltip_text(tip_key, trigger, tip_label, self.tooltip_host(), cx).into_any_element()
     }
 
     pub(in crate::ui) fn render_app_icon(
