@@ -94,14 +94,15 @@ pub struct BarGlassOverride {
 pub const fn bar_glass_override(kind: GlassThemeKind) -> BarGlassOverride {
     match kind {
         GlassThemeKind::DarkSmoked => BarGlassOverride {
-            // iOS-style deep obsidian smoked glass: rich saturation + crisp bright rim + dark depth.
-            tint: Some([0.05, 0.065, 0.095, 0.44]),
-            saturation: Some(1.38),
-            brightness: Some(-0.04),
-            blur_min: 2.6,
-            rim_intensity_mul: 1.08,
-            sheen_mul: 0.70,
-            legibility_mode: -1.0,
+            // Crystal-clear obsidian glass: pure black optical absorption (no gray haze)
+            // with Clear-equivalent sharpness, rich saturation, and crisp rim speculars.
+            tint: Some([0.0, 0.0, 0.0, 0.4]),
+            saturation: Some(1.45),
+            brightness: Some(0.0),
+            blur_min: 0.0,
+            rim_intensity_mul: 1.35,
+            sheen_mul: 0.05,
+            legibility_mode: 0.0,
         },
         GlassThemeKind::Frost => BarGlassOverride {
             // Crystal-clear Frost Liquid Glass: matches Clear sharpness with cool refractive clarity.
@@ -339,22 +340,27 @@ pub fn frost_menu() -> Material {
     }
 }
 
-/// iOS-style deep smoked obsidian glass menu with crisp snow-white text.
+/// Crystal-clear obsidian glass menu & hover preview sharing the exact `DarkSmoked`
+/// optical palette with the main bar.
 pub fn dark_smoked_menu() -> Material {
+    let ov = bar_glass_override(GlassThemeKind::DarkSmoked);
+    const BASE_BLUR_RADIUS: f32 = 1.2;
+    const BASE_RIM_INTENSITY: f32 = 0.45;
+    const BASE_SHEEN_ALPHA: f32 = 0.05;
     Material {
-        tint: [0.05, 0.065, 0.095, 0.46],
-        blur_radius: 5.0,
-        saturation: 1.38,
-        brightness: -0.04,
+        tint: ov.tint.unwrap_or([0.0, 0.0, 0.0, 0.4]),
+        blur_radius: BASE_BLUR_RADIUS.max(ov.blur_min),
+        saturation: ov.saturation.unwrap_or(1.45),
+        brightness: ov.brightness.unwrap_or(0.0),
         rim_width: 1.25,
-        rim_intensity: 0.50,
+        rim_intensity: BASE_RIM_INTENSITY * ov.rim_intensity_mul,
         spec_power: 3.0,
         refraction_px: 20.0,
         bezel_height: 18.0,
         lens_ior: 1.52,
         lens_depth: 50.0,
         ca: 0.04,
-        sharp_mix: 0.22,
+        sharp_mix: 0.45,
         style_clear: 0.18,
         inner_glow: 0.13,
         text: TEXT_PRIMARY_LIGHT_INK,
@@ -362,12 +368,12 @@ pub fn dark_smoked_menu() -> Material {
         text_disabled: dim(TEXT_SECONDARY_LIGHT_INK),
         separator: 0xffffff22,
         hover_fill: 0xffffff24,
-        legibility_mode: -1.0,
+        legibility_mode: ov.legibility_mode,
         text_shadow: false,
         shadow_sigma: 13.0,
         shadow_alpha: 0.11,
         shadow_offset_y: 4.0,
-        sheen: 0.04,
+        sheen: BASE_SHEEN_ALPHA * ov.sheen_mul,
         noise: 0.004,
         light_dir: [-0.62, -0.78],
     }
@@ -481,13 +487,17 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_frost_menus_use_opposing_ink_and_legibility_polarity() {
+    fn dark_and_frost_menus_use_opposing_ink_and_shared_bar_optics() {
         let clear = menu_material(GlassThemeKind::Clear);
         let dark = menu_material(GlassThemeKind::DarkSmoked);
+        let dark_bar = bar_glass_override(GlassThemeKind::DarkSmoked);
         let frost = menu_material(GlassThemeKind::Frost);
         assert_eq!(clear.legibility_mode, 0.0);
         assert!(clear.text_shadow);
-        assert!(dark.legibility_mode < 0.0);
+        assert_eq!(dark.tint, dark_bar.tint.unwrap());
+        assert_eq!(dark.saturation, dark_bar.saturation.unwrap());
+        assert_eq!(dark.brightness, dark_bar.brightness.unwrap());
+        assert_eq!(dark.legibility_mode, dark_bar.legibility_mode);
         assert!(!dark.text_shadow);
         assert!(frost.legibility_mode > 0.0);
         assert!(!frost.text_shadow);
