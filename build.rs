@@ -127,6 +127,30 @@ mod win_shaders {
                 "ps_5_0",
                 "fx_flock_ps.dxbc",
             ),
+            (
+                "shaders/glass_controls.hlsl",
+                "VSMain",
+                "vs_5_0",
+                "glass_controls_vs.dxbc",
+            ),
+            (
+                "shaders/glass_controls.hlsl",
+                "PSMain",
+                "ps_5_0",
+                "glass_controls_ps.dxbc",
+            ),
+            (
+                "shaders/glass_controls.hlsl",
+                "VSBlit",
+                "vs_5_0",
+                "ui_blit_vs.dxbc",
+            ),
+            (
+                "shaders/glass_controls.hlsl",
+                "PSBlit",
+                "ps_5_0",
+                "ui_blit_ps.dxbc",
+            ),
         ];
 
         let mut registered = std::collections::HashSet::new();

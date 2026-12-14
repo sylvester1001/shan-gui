@@ -29,6 +29,12 @@ pub const FX_GLASS_WAVE_PS_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/fx_glass_wave_ps.dxbc"));
 pub const FX_FLOCK_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fx_flock_vs.dxbc"));
 pub const FX_FLOCK_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fx_flock_ps.dxbc"));
+pub const GLASS_CONTROLS_VS_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/glass_controls_vs.dxbc"));
+pub const GLASS_CONTROLS_PS_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/glass_controls_ps.dxbc"));
+pub const UI_BLIT_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui_blit_vs.dxbc"));
+pub const UI_BLIT_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui_blit_ps.dxbc"));
 
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 
@@ -216,6 +222,10 @@ mod tests {
             ("fx_glass_wave_ps", FX_GLASS_WAVE_PS_DXBC),
             ("fx_flock_vs", FX_FLOCK_VS_DXBC),
             ("fx_flock_ps", FX_FLOCK_PS_DXBC),
+            ("glass_controls_vs", GLASS_CONTROLS_VS_DXBC),
+            ("glass_controls_ps", GLASS_CONTROLS_PS_DXBC),
+            ("ui_blit_vs", UI_BLIT_VS_DXBC),
+            ("ui_blit_ps", UI_BLIT_PS_DXBC),
         ];
         for &(name, bytes) in blobs {
             assert!(

@@ -10,6 +10,7 @@ mod dwrite;
 mod fonts;
 mod fs_watch;
 mod glass;
+mod glass_ui;
 mod layout;
 mod paths;
 mod taskbar;
