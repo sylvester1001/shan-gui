@@ -336,7 +336,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
     let mut last_theme = bridge::current_theme();
 
-    let mut params_watcher = ParamsWatcher::new("glass_params.toml");
+    let mut params_watcher = ParamsWatcher::new(crate::paths::glass_params_path());
     let mut cb = build_glass_cb(
         glass_rect,
         bar_rect,
