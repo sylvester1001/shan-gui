@@ -394,12 +394,6 @@ impl IslandUiView {
         let radius = self.card_radius();
         let label_el = {
             let label_wrap = div().flex_1().min_w_0();
-            let label_wrap =
-                if self.resolved_glass_theme() == crate::theme::GlassThemeKind::Clear {
-                    label_wrap
-                } else {
-                    label_wrap.overflow_hidden()
-                };
             let pill_bg_rgba = if item.is_uac {
                 pal.uac_urgent_bg
             } else if is_active {

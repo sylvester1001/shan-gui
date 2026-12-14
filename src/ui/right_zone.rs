@@ -3,7 +3,7 @@
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, font, px, rgba,
+    Styled, Window, div, px, rgba,
 };
 
 use super::IslandUiView;
@@ -22,32 +22,24 @@ impl IslandUiView {
     pub(super) fn fluent_glyph(&self, glyph: char, size: f32) -> AnyElement {
         let pal = self.ui_palette();
         let text = SharedString::from(glyph.to_string());
-        if self.resolved_glass_theme() == GlassThemeKind::Clear {
-            let spec = ShadowFontSpec::with_size(
-                "Segoe Fluent Icons".to_string(),
-                400,
-                "Segoe Fluent Icons".to_string(),
-                400,
-                size,
-            );
-            return text_shadow::shadowed_label_element(
-                text,
-                pal.text_primary,
-                spec,
-                size,
-                TextAlign::Center,
-                Some(size),
-                (pal.right_capsule_bg & 0xff) as f32 / 255.0,
-            );
-        }
-        div()
-            .font(font("Segoe Fluent Icons"))
-            .text_size(px(size))
-            .line_height(px(size))
-            .text_color(rgba(pal.text_primary))
-            .flex_shrink_0()
-            .child(text)
-            .into_any_element()
+        let with_shadow = self.resolved_glass_theme() == GlassThemeKind::Clear;
+        let spec = ShadowFontSpec::with_size(
+            "Segoe Fluent Icons".to_string(),
+            400,
+            "Segoe Fluent Icons".to_string(),
+            400,
+            size,
+        );
+        text_shadow::shadowed_label_element(
+            text,
+            pal.text_primary,
+            spec,
+            size,
+            TextAlign::Center,
+            Some(size),
+            (pal.right_capsule_bg & 0xff) as f32 / 255.0,
+            with_shadow,
+        )
     }
 
     pub(super) fn render_utility_button(
@@ -198,13 +190,6 @@ impl IslandUiView {
         let time_text = SharedString::from(self.sys_status.time_text.clone());
         let date_text = SharedString::from(self.sys_status.date_text.clone());
 
-        let date_color = if self.resolved_glass_theme() == GlassThemeKind::Clear {
-            // Keep date 100% opaque white in Clear so it never blends with its dark shadow into gray.
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-
         let capsule_alpha = (pal.right_capsule_bg & 0xff) as f32 / 255.0;
 
         let btn = div()
@@ -231,7 +216,7 @@ impl IslandUiView {
             ))
             .child(self.crisp_inline_label_weighted(
                 date_text,
-                date_color,
+                pal.text_primary,
                 typo,
                 Some(font_weight),
                 14.0,

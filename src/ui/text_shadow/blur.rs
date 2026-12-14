@@ -77,6 +77,48 @@ pub(super) fn compose_shadowed_bgra(
     out
 }
 
+/// Composite crisp foreground text WITHOUT any drop shadow, returning straight-alpha BGRA bytes
+/// suitable for GPUI's `RenderImage` sprite atlas (`Dark` / `Frost` themes).
+///
+/// Uses the exact same DirectWrite coverage mask and GPUI additive-alpha compensation as
+/// `compose_shadowed_bgra` so all themes share identical font family, weight, and 2D anti-aliasing
+/// with zero Gaussian blur cost and zero dark-fringe bleeding in transparent pixels.
+pub(super) fn compose_crisp_bgra(
+    fg_mask: &[f32],
+    w: usize,
+    h: usize,
+    color: u32,
+    dst_alpha: f32,
+) -> Vec<u8> {
+    let (fg_r_u, fg_g_u, fg_b_u, _) = unpack_rgba(color);
+    let fg_r = fg_r_u as f32 / 255.0;
+    let fg_g = fg_g_u as f32 / 255.0;
+    let fg_b = fg_b_u as f32 / 255.0;
+    let inv_dst_a = (1.0 - dst_alpha.clamp(0.0, 0.95)).max(0.05);
+
+    let mut out = vec![0u8; w * h * 4];
+    for idx in 0..(w * h) {
+        let fa = fg_mask[idx].clamp(0.0, 1.0);
+        let dst = idx * 4;
+        if fa <= 1e-4 {
+            // Keep foreground RGB in fully transparent pixels so linear atlas filtering never
+            // bleeds a dark fringe around white text.
+            out[dst] = fg_b_u as u8;
+            out[dst + 1] = fg_g_u as u8;
+            out[dst + 2] = fg_r_u as u8;
+            out[dst + 3] = 0;
+        } else {
+            let (r, g, b, a) =
+                compensate_gpui_additive_alpha(fg_r, fg_g, fg_b, fa, 0.0, inv_dst_a);
+            out[dst] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[dst + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[dst + 2] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[dst + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
 /// Composites our shared Clear-mode dual-layer separable Gaussian text shadow and
 /// crisp premultiplied `text_layer` onto `dst` (premultiplied BGRA `u32` buffer).
 /// Used by floating `Clear` glass menus so menu typography matches the `Clear` bar
