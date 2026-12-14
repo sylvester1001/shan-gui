@@ -197,6 +197,36 @@ impl PlateLogic {
                     keep_prev_overlay: false,
                 }
             }
+            bridge::PopupKind::Tooltip => {
+                self.clock = FadeClock::idle();
+                self.clock.retarget(1.0, std::time::Duration::ZERO);
+                let target_box = LiquidBox::from_content(request.content, request.corner_px);
+                let max_dist_px = LIQUID_MORPH_MAX_DIST_LOGICAL * request.scale.max(1.0);
+                let can_morph = prev_req.is_some_and(|prev| {
+                    matches!(prev.kind, bridge::PopupKind::Tooltip | bridge::PopupKind::Preview)
+                }) && prev_opacity > 0.15
+                    && prev_live_box.is_some_and(|pb| (target_box.cx - pb.cx).abs() <= max_dist_px);
+
+                if can_morph {
+                    let prev_req = prev_req.unwrap();
+                    let prev_box = prev_live_box.unwrap();
+                    let prev_content_box =
+                        LiquidBox::from_content(prev_req.content, prev_req.corner_px);
+                    let canvas_plate =
+                        self.motion
+                            .start_morph(prev_box, prev_content_box, prev_plate, &request);
+                    OpenPlan {
+                        canvas_plate,
+                        keep_prev_overlay: true,
+                    }
+                } else {
+                    let canvas_plate = self.motion.start_open_fresh(&request);
+                    OpenPlan {
+                        canvas_plate,
+                        keep_prev_overlay: false,
+                    }
+                }
+            }
             bridge::PopupKind::Menu => {
                 self.clock = FadeClock::idle();
                 self.clock.retarget(1.0, std::time::Duration::ZERO);
@@ -242,7 +272,11 @@ impl PlateLogic {
                 request,
                 last_drawn_opacity,
             };
-            if request.kind == bridge::PopupKind::Menu && self.motion.is_liquid() {
+            if matches!(
+                request.kind,
+                bridge::PopupKind::Menu | bridge::PopupKind::Tooltip
+            ) && self.motion.is_liquid()
+            {
                 self.motion.start_close(&request);
             } else {
                 self.clock.retarget(0.0, DEFAULT_FADE);

@@ -219,10 +219,27 @@ pub fn menu_look(preset: UiFontPreset, cjk_weight: u16, kind: GlassThemeKind) ->
     }
 }
 
+pub fn tooltip_look(preset: UiFontPreset, cjk_weight: u16, kind: GlassThemeKind) -> MenuLook {
+    MenuLook {
+        material: tooltip_material(kind),
+        fonts: menu_fonts(preset, cjk_weight),
+        corners: tooltip_corners(),
+        spacing: menu_spacing(),
+    }
+}
+
 /// One squircle for the bar and matching surfaces.
 pub fn corners() -> CornerShape {
     CornerShape {
         radius: 18.0,
+        power: 2.8,
+    }
+}
+
+/// Compact rounded squircle for floating Liquid Glass hover tooltip tags (not full pill).
+pub fn tooltip_corners() -> CornerShape {
+    CornerShape {
+        radius: 11.0,
         power: 2.8,
     }
 }
@@ -269,6 +286,19 @@ pub fn menu_material(kind: GlassThemeKind) -> Material {
         GlassThemeKind::Frost => frost_menu(),
         GlassThemeKind::Clear => clear_light_ink_menu(),
     }
+}
+
+/// Compact Liquid Glass material for hover tooltip tags. Inherits the exact optical
+/// palette (tint, blur, saturation, brightness, legibility, text ink/shadow) from
+/// `menu_material(kind)` and narrows only the rim refraction geometry to fit a ~32px tag.
+pub fn tooltip_material(kind: GlassThemeKind) -> Material {
+    let mut m = menu_material(kind);
+    m.refraction_px = 9.0;
+    m.bezel_height = 10.0;
+    m.lens_depth = 22.0;
+    m.shadow_sigma = 9.0;
+    m.shadow_offset_y = 3.0;
+    m
 }
 
 /// Crystal-clear Liquid Glass menu matching the `Clear` bar: zero backdrop darkening
@@ -504,5 +534,22 @@ mod tests {
         assert_eq!(dark.text, TEXT_PRIMARY_LIGHT_INK);
         assert_eq!(frost.text, TEXT_PRIMARY_DARK_INK);
         assert_ne!(dark.hover_fill, frost.hover_fill);
+
+        for kind in [
+            GlassThemeKind::Clear,
+            GlassThemeKind::DarkSmoked,
+            GlassThemeKind::Frost,
+        ] {
+            let menu = menu_material(kind);
+            let tip = tooltip_material(kind);
+            assert_eq!(tip.tint, menu.tint);
+            assert_eq!(tip.blur_radius, menu.blur_radius);
+            assert_eq!(tip.saturation, menu.saturation);
+            assert_eq!(tip.brightness, menu.brightness);
+            assert_eq!(tip.legibility_mode, menu.legibility_mode);
+            assert_eq!(tip.text, menu.text);
+            assert_eq!(tip.text_shadow, menu.text_shadow);
+            assert!(tip.refraction_px < menu.refraction_px);
+        }
     }
 }
