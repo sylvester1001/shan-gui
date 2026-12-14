@@ -105,6 +105,16 @@ fn save_orig_rect_once(hwnd_raw: isize, orig: RECT) {
     }
 }
 
+/// Drops cached flyout HWNDs and stale saved-rect entries after Explorer restarts so
+/// newly spawned Start/Quick Settings hosts are rediscovered cleanly.
+pub(crate) fn clear_cached_flyouts() {
+    CACHED_START_HWND.store(0, Ordering::Release);
+    CACHED_QUICK_SETTINGS_HWND.store(0, Ordering::Release);
+    if let Ok(mut guard) = saved_rects().lock() {
+        guard.retain(|item| unsafe { IsWindow(Some(HWND(item.hwnd_raw as *mut _))).as_bool() });
+    }
+}
+
 fn find_shell_flyout_windows() -> Vec<(HWND, String, String, String, RECT, bool)> {
     let mut out = Vec::new();
     let mut cur = HWND::default();

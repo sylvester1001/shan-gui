@@ -40,6 +40,11 @@ fn main() {
     attach_parent_console_if_logging();
     env_logger::init();
 
+    if std::env::args().any(|arg| arg == "--restore-taskbar") {
+        taskbar::shell::restore::run_cli_restore_taskbar();
+        return;
+    }
+
     if std::env::args().any(|arg| arg == "--broker") {
         if let Err(err) = broker::run_broker_process() {
             log::error!("[broker] stopped: {err}");
@@ -49,6 +54,10 @@ fn main() {
     }
 
     enable_per_monitor_dpi_v2();
+
+    // Heal any leftover native-taskbar takeover from a previous hard exit before reading
+    // desktop geometry so work area and display metrics start from a clean baseline.
+    taskbar::shell::restore::restore_if_stale_owner_exited();
 
     let bar_config = BarConfig::load_or_init(paths::config_file_path());
     let bar_layout = BarLayout::from_config(&bar_config);
