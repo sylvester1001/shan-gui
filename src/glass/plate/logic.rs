@@ -114,6 +114,17 @@ impl PlateLogic {
         }
     }
 
+    pub(super) fn current_content_opacity(&self) -> f32 {
+        let Some(req) = self.phase.request() else {
+            return 0.0;
+        };
+        if self.motion.is_liquid() {
+            self.motion.eval_frame(&req, self.clock.value()).content_opacity
+        } else {
+            self.clock.value()
+        }
+    }
+
     pub(super) fn step_motion(&mut self) {
         if let Some(req) = self.phase.request() {
             self.motion.step(req.scale);
@@ -186,15 +197,38 @@ impl PlateLogic {
 
         match request.kind {
             bridge::PopupKind::Preview => {
-                // Keep hover preview on its existing fast fade/slide path in this iteration.
-                let canvas_plate = self.motion.start_fade_only(&request);
-                if switched_popup {
+                let target_box = LiquidBox::from_content(request.content, request.corner_px);
+                let max_dist_px = LIQUID_MORPH_MAX_DIST_LOGICAL * request.scale.max(1.0);
+                let can_morph_from_tip =
+                    prev_req.is_some_and(|prev| prev.kind == bridge::PopupKind::Tooltip)
+                        && prev_opacity > 0.15
+                        && prev_live_box
+                            .is_some_and(|pb| (target_box.cx - pb.cx).abs() <= max_dist_px);
+
+                if can_morph_from_tip {
                     self.clock = FadeClock::idle();
-                }
-                self.clock.retarget(1.0, DEFAULT_FADE);
-                OpenPlan {
-                    canvas_plate,
-                    keep_prev_overlay: false,
+                    self.clock.retarget(1.0, std::time::Duration::ZERO);
+                    let prev_req = prev_req.unwrap();
+                    let prev_box = prev_live_box.unwrap();
+                    let prev_content_box =
+                        LiquidBox::from_content(prev_req.content, prev_req.corner_px);
+                    let canvas_plate =
+                        self.motion
+                            .start_morph(prev_box, prev_content_box, prev_plate, &request);
+                    OpenPlan {
+                        canvas_plate,
+                        keep_prev_overlay: true,
+                    }
+                } else {
+                    let canvas_plate = self.motion.start_fade_only(&request);
+                    if switched_popup {
+                        self.clock = FadeClock::idle();
+                    }
+                    self.clock.retarget(1.0, DEFAULT_FADE);
+                    OpenPlan {
+                        canvas_plate,
+                        keep_prev_overlay: false,
+                    }
                 }
             }
             bridge::PopupKind::Tooltip => {
@@ -279,6 +313,9 @@ impl PlateLogic {
             {
                 self.motion.start_close(&request);
             } else {
+                if self.motion.is_liquid() {
+                    self.motion.switch_to_fade_only();
+                }
                 self.clock.retarget(0.0, DEFAULT_FADE);
             }
         }

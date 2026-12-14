@@ -155,6 +155,10 @@ pub(super) enum MotionMode {
 pub(super) struct MotionFrame {
     pub(super) cur_box: LiquidBox,
     pub(super) plate_opacity: f32,
+    /// Opacity exposed to external child carriers (such as live DWM preview thumbnails):
+    /// holds back during `Tooltip -> Preview` glass expansion so thumbnails never protrude
+    /// outside the growing glass capsule, then fades in smoothly once enclosed.
+    pub(super) content_opacity: f32,
     pub(super) new_opacity: f32,
     pub(super) new_blur_px: f32,
     pub(super) new_scale: f32,
@@ -281,6 +285,15 @@ impl LiquidMotion {
         self.canvas_plate
     }
 
+    /// Transitions a settled or mid-morph preview back to `FadeOnly` while preserving its
+    /// current `canvas_plate` and `cur_box` so closing fades out in place without snapping.
+    pub(super) fn switch_to_fade_only(&mut self) {
+        self.mode = MotionMode::FadeOnly;
+        self.prev_content_box = None;
+        self.spring = Spring1D::settled(1.0);
+        self.moving = false;
+    }
+
     pub(super) fn start_open_fresh(&mut self, request: &PlateRequest) -> PhysRect {
         let target = LiquidBox::from_content(request.content, request.corner_px);
         let seed = LiquidBox::anchor_seed(request.anchor, target, request.plate, request.scale);
@@ -332,7 +345,7 @@ impl LiquidMotion {
         self.prev_content_box = Some(prev_content_box);
         self.canvas_plate = canvas;
         self.along_y = (dy.abs() + dh) >= (dx.abs() + dw);
-        self.plump_corners = request.kind != bridge::PopupKind::Tooltip;
+        self.plump_corners = request.kind == bridge::PopupKind::Menu;
         self.move_dir = [
             (dx / (90.0 * scale)).clamp(-1.0, 1.0),
             (dy / (70.0 * scale)).clamp(-1.0, 1.0),
@@ -407,8 +420,9 @@ impl LiquidMotion {
         ];
         match self.mode {
             MotionMode::FadeOnly => MotionFrame {
-                cur_box: LiquidBox::from_content(req.content, req.corner_px),
+                cur_box: self.cur_box,
                 plate_opacity: fade_opacity,
+                content_opacity: fade_opacity,
                 new_opacity: fade_opacity,
                 new_blur_px: 0.0,
                 new_scale: 1.0,
@@ -452,6 +466,7 @@ impl LiquidMotion {
                 MotionFrame {
                     cur_box: self.cur_box,
                     plate_opacity,
+                    content_opacity: plate_opacity,
                     new_opacity: new_a,
                     new_blur_px,
                     new_scale,
@@ -466,8 +481,9 @@ impl LiquidMotion {
             }
             MotionMode::LiquidMorph => {
                 let pc = self.spring.x.clamp(0.0, 1.0);
-                let is_tooltip = req.kind == bridge::PopupKind::Tooltip;
-                let energy = if self.moving && !is_tooltip {
+                let clean_hover =
+                    matches!(req.kind, bridge::PopupKind::Tooltip | bridge::PopupKind::Preview);
+                let energy = if self.moving && !clean_hover {
                     (pc * std::f32::consts::PI)
                         .sin()
                         .max((1.0 - smoothstep_f32(0.20, 0.88, pc)) * 0.85)
@@ -479,12 +495,12 @@ impl LiquidMotion {
                 } else {
                     0.0
                 };
-                let old_blur_px = if is_tooltip {
+                let old_blur_px = if clean_hover {
                     0.0
                 } else {
                     (1.0 - old_a) * LIQUID_OLD_BLUR_LOGICAL * scale
                 };
-                let old_scale = if is_tooltip {
+                let old_scale = if clean_hover {
                     1.0
                 } else {
                     lerp_f32(1.0, 0.86, 1.0 - old_a)
@@ -492,9 +508,9 @@ impl LiquidMotion {
                 let old_box = self.prev_content_box.unwrap_or(self.from_box);
                 let old_offset_px = [
                     old_box.cx - old_box.hx - self.canvas_plate.left as f32
-                        + self.move_dir[0] * (if is_tooltip { 3.0 } else { 8.0 }) * scale * (1.0 - old_a),
+                        + self.move_dir[0] * (if clean_hover { 3.0 } else { 8.0 }) * scale * (1.0 - old_a),
                     old_box.cy - old_box.hy - self.canvas_plate.top as f32
-                        + self.move_dir[1] * (if is_tooltip { 2.0 } else { 5.0 }) * scale * (1.0 - old_a),
+                        + self.move_dir[1] * (if clean_hover { 2.0 } else { 5.0 }) * scale * (1.0 - old_a),
                 ];
 
                 let new_a = if self.moving {
@@ -502,30 +518,36 @@ impl LiquidMotion {
                 } else {
                     1.0
                 };
-                let new_blur_px = if self.moving && !is_tooltip {
+                let new_blur_px = if self.moving && !clean_hover {
                     (1.0 - smoothstep_f32(0.18, 0.85, pc)) * LIQUID_CONTENT_BLUR_LOGICAL * scale
                 } else {
                     0.0
                 };
-                let new_scale = if self.moving && !is_tooltip {
+                let new_scale = if self.moving && !clean_hover {
                     lerp_f32(0.84, 1.0, new_a)
                 } else {
                     1.0
                 };
                 let ride_x = if self.moving {
-                    -self.move_dir[0] * (if is_tooltip { 3.0 } else { 9.0 }) * scale * (1.0 - new_a)
+                    -self.move_dir[0] * (if clean_hover { 3.0 } else { 9.0 }) * scale * (1.0 - new_a)
                 } else {
                     0.0
                 };
                 let ride_y = if self.moving {
-                    -self.move_dir[1] * (if is_tooltip { 2.0 } else { 6.0 }) * scale * (1.0 - new_a)
+                    -self.move_dir[1] * (if clean_hover { 2.0 } else { 6.0 }) * scale * (1.0 - new_a)
                 } else {
                     0.0
+                };
+                let content_opacity = if req.kind == bridge::PopupKind::Preview && self.moving {
+                    smoothstep_f32(0.58, 0.96, pc)
+                } else {
+                    1.0
                 };
 
                 MotionFrame {
                     cur_box: self.cur_box,
                     plate_opacity: 1.0,
+                    content_opacity,
                     new_opacity: new_a,
                     new_blur_px,
                     new_scale,
@@ -570,6 +592,7 @@ impl LiquidMotion {
                 MotionFrame {
                     cur_box: self.cur_box,
                     plate_opacity,
+                    content_opacity: plate_opacity,
                     new_opacity: out_a,
                     new_blur_px: blur_px,
                     new_scale,

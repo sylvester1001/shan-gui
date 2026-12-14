@@ -336,7 +336,7 @@ impl GlassPlate {
         bridge::set_opacity_for(
             self.slot,
             self.logic.seen_generation,
-            self.logic.current_opacity(),
+            self.logic.current_content_opacity(),
         );
         if self.logic.should_conceal() {
             self.conceal(renderer, capture);
@@ -451,7 +451,7 @@ impl GlassPlate {
         self.logic.step_motion();
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
         let opacity = frame.plate_opacity;
-        bridge::set_opacity_for(self.slot, self.logic.seen_generation, opacity);
+        bridge::set_opacity_for(self.slot, self.logic.seen_generation, frame.content_opacity);
         if opacity <= 0.001 && !self.needs_comp_commit {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
@@ -823,5 +823,76 @@ mod tests {
 
         // Returning to a tiny menu never shrinks the high-water mark.
         assert_eq!(grow_backing_size(b3, (220, 180)), (640, 768));
+    }
+
+    #[test]
+    fn tooltip_to_preview_morphs_and_reveals_thumbnails_after_expansion() {
+        let mut logic = PlateLogic::new();
+        let tip_req = PlateRequest {
+            plate: PhysRect {
+                left: 80,
+                top: 960,
+                right: 180,
+                bottom: 1010,
+            },
+            content: PhysRect {
+                left: 96,
+                top: 970,
+                right: 164,
+                bottom: 1000,
+            },
+            corner_px: 11.0,
+            corner_power: 2.8,
+            scale: 1.0,
+            material: crate::theme::tooltip_material(crate::theme::GlassThemeKind::DarkSmoked),
+            content_hwnd: 0,
+            kind: bridge::PopupKind::Tooltip,
+            anchor: None,
+        };
+        let _ = logic.start_open(tip_req);
+        for _ in 0..40 {
+            logic.step_motion_dt(0.016);
+        }
+        assert!(logic.current_opacity() > 0.95);
+
+        let prev_req = PlateRequest {
+            plate: PhysRect {
+                left: 120,
+                top: 800,
+                right: 400,
+                bottom: 1012,
+            },
+            content: PhysRect {
+                left: 136,
+                top: 820,
+                right: 384,
+                bottom: 1000,
+            },
+            corner_px: 24.0,
+            corner_power: 2.8,
+            scale: 1.0,
+            material: crate::theme::menu_material(crate::theme::GlassThemeKind::DarkSmoked),
+            content_hwnd: 0x4242,
+            kind: bridge::PopupKind::Preview,
+            anchor: None,
+        };
+        let plan = logic.start_open(prev_req);
+        assert!(plan.keep_prev_overlay);
+        assert_eq!(logic.motion.mode, MotionMode::LiquidMorph);
+        // Glass stays opaque during morph while DWM thumbnails hold back at 0.0 initially.
+        assert!((logic.current_opacity() - 1.0).abs() < 1e-4);
+        assert!(logic.current_content_opacity() <= 0.001);
+
+        // After settling, thumbnails reach full opacity.
+        for _ in 0..40 {
+            logic.step_motion_dt(0.016);
+        }
+        assert!(!logic.motion.is_moving());
+        assert!((logic.current_content_opacity() - 1.0).abs() < 1e-4);
+
+        // Closing a morphed preview switches cleanly to FadeOnly instead of snapping closed.
+        logic.start_close();
+        assert_eq!(logic.motion.mode, MotionMode::FadeOnly);
+        assert!(!logic.should_conceal());
     }
 }
