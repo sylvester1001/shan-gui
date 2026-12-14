@@ -178,10 +178,16 @@ fn lock() -> std::sync::MutexGuard<'static, Bridge> {
 #[allow(dead_code)]
 pub fn publish_open(request: PlateRequest) -> u64 {
     let mut bridge = lock();
+    let switched_popup = bridge
+        .show
+        .is_some_and(|prev| prev.content_hwnd != request.content_hwnd || prev.kind != request.kind);
     bridge.generation = bridge.generation.wrapping_add(1).max(1);
     let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
+    if switched_popup {
+        bridge.opacity = 0.0;
+    }
     bridge.hover_glow = None;
     drop(bridge);
     signal_menu();
@@ -208,10 +214,16 @@ pub fn publish_open_with_overlay_for(
     pixels: Vec<u32>,
 ) -> u64 {
     let mut bridge = lock_slot(slot);
+    let switched_popup = bridge
+        .show
+        .is_some_and(|prev| prev.content_hwnd != request.content_hwnd || prev.kind != request.kind);
     bridge.generation = bridge.generation.wrapping_add(1).max(1);
     let generation = bridge.generation;
     bridge.show = Some(request);
     bridge.closing = false;
+    if switched_popup {
+        bridge.opacity = 0.0;
+    }
     bridge.hover_glow = None;
     if width > 0 && height > 0 {
         bridge.overlay_revision = bridge.overlay_revision.wrapping_add(1);
@@ -446,18 +458,16 @@ pub fn is_closing_for(generation: u64) -> bool {
     bridge.generation != generation || bridge.closing
 }
 
-#[allow(dead_code)]
 pub fn opacity() -> f32 {
     lock().opacity
 }
 
-#[allow(dead_code)]
-pub fn set_opacity(opacity: f32) {
-    set_opacity_for(PlateSlot::Primary, opacity);
-}
-
-pub fn set_opacity_for(slot: PlateSlot, opacity: f32) {
-    lock_slot(slot).opacity = opacity.clamp(0.0, 1.0);
+pub fn set_opacity_for(slot: PlateSlot, generation: u64, opacity: f32) {
+    let mut bridge = lock_slot(slot);
+    if generation != 0 && bridge.generation != generation {
+        return;
+    }
+    bridge.opacity = opacity.clamp(0.0, 1.0);
 }
 
 pub struct PlateSnapshot {
@@ -628,5 +638,35 @@ mod tests {
 
         publish_close_if_gen_in(PlateSlot::Primary, g_primary);
         assert!(snapshot_for(PlateSlot::Primary).closing);
+    }
+
+    #[test]
+    fn popup_handoff_resets_opacity_and_rejects_stale_generation_writes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let mut tip = dummy_request();
+        tip.kind = PopupKind::Tooltip;
+        tip.content_hwnd = 0;
+        let g_tip = publish_open_with_overlay(tip, 1, 1, vec![1]);
+        set_opacity_for(PlateSlot::Primary, g_tip, 1.0);
+        assert!((opacity() - 1.0).abs() < 1e-6);
+
+        // Switching from Tooltip -> Preview resets opacity immediately so DWM thumbnails
+        // never flash at 100% before GlassPlate starts the preview fade-in.
+        let mut prev_a = dummy_request();
+        prev_a.kind = PopupKind::Preview;
+        prev_a.content_hwnd = 0x1234;
+        let g_prev_a = publish_open_with_overlay(prev_a, 1, 1, vec![2]);
+        assert!((opacity() - 0.0).abs() < 1e-6);
+
+        // A late concurrent render frame from the old tooltip generation must be ignored.
+        set_opacity_for(PlateSlot::Primary, g_tip, 1.0);
+        assert!((opacity() - 0.0).abs() < 1e-6);
+
+        // Active preview generation updates opacity normally, and Preview -> Preview keeps it.
+        set_opacity_for(PlateSlot::Primary, g_prev_a, 1.0);
+        assert!((opacity() - 1.0).abs() < 1e-6);
+        let g_prev_b = publish_open_with_overlay(prev_a, 1, 1, vec![3]);
+        assert!((opacity() - 1.0).abs() < 1e-6);
+        publish_close_if_gen(g_prev_b);
     }
 }

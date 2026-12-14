@@ -333,7 +333,11 @@ impl GlassPlate {
             }
         }
 
-        bridge::set_opacity_for(self.slot, self.logic.current_opacity());
+        bridge::set_opacity_for(
+            self.slot,
+            self.logic.seen_generation,
+            self.logic.current_opacity(),
+        );
         if self.logic.should_conceal() {
             self.conceal(renderer, capture);
         } else if self.logic.phase.is_pending_clear() {
@@ -359,7 +363,7 @@ impl GlassPlate {
         self.clear_prev_overlay();
         self.needs_comp_commit = false;
         self.pending_window_rect = None;
-        bridge::set_opacity_for(self.slot, 0.0);
+        bridge::set_opacity_for(self.slot, self.logic.seen_generation, 0.0);
         capture.set_plate_region_for(self.slot, None);
         let busy = if already_clear {
             false
@@ -447,7 +451,7 @@ impl GlassPlate {
         self.logic.step_motion();
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
         let opacity = frame.plate_opacity;
-        bridge::set_opacity_for(self.slot, opacity);
+        bridge::set_opacity_for(self.slot, self.logic.seen_generation, opacity);
         if opacity <= 0.001 && !self.needs_comp_commit {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
