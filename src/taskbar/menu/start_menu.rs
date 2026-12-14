@@ -6,10 +6,12 @@ use std::process::Command;
 
 use windows::{
     Win32::{
-        System::Power::SetSuspendState,
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Power::SetSuspendState,
+        },
         UI::{
-            Input::KeyboardAndMouse::{VK_D, VK_LWIN},
-            Shell::ShellExecuteW,
+            Shell::{IShellDispatch4, Shell, ShellExecuteW},
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
@@ -19,10 +21,7 @@ use windows::{
 use super::host;
 use super::model::GlassRow;
 use crate::{
-    taskbar::{
-        pinned::{send_key_chord, trigger_search},
-        popup::MenuAnchor,
-    },
+    taskbar::{pinned::trigger_search, popup::MenuAnchor},
     theme::MenuLook,
     win32::{com::ComGuard, wstr::encode_wide},
 };
@@ -121,7 +120,7 @@ fn dispatch_start_command(cmd: usize) {
             "explorer.exe",
             Some("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
         ),
-        CMD_DESKTOP => send_key_chord(&[VK_LWIN, VK_D]),
+        CMD_DESKTOP => toggle_desktop(),
         CMD_POWER_SIGN_OUT => run_hidden_shutdown(&["/l"]),
         CMD_POWER_SLEEP => unsafe {
             let _ = SetSuspendState(false, false, false);
@@ -162,6 +161,22 @@ fn open_terminal(elevated: bool) {
     let verb = if elevated { w!("runas") } else { w!("open") };
     if !shell_execute(verb, "wt.exe", None) {
         let _ = shell_execute(verb, "powershell.exe", None);
+    }
+}
+
+fn toggle_desktop() {
+    let _com = ComGuard::sta();
+    unsafe {
+        match CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_INPROC_SERVER) {
+            Ok(shell) => {
+                if let Err(err) = shell.ToggleDesktop() {
+                    log::warn!("[start_menu] IShellDispatch4::ToggleDesktop failed: {err:?}");
+                }
+            }
+            Err(err) => {
+                log::warn!("[start_menu] CoCreateInstance(IShellDispatch4) failed: {err:?}");
+            }
+        }
     }
 }
 
