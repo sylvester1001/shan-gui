@@ -28,19 +28,27 @@ pub fn enumerate_taskbar_windows(
 ) -> Vec<TaskWindowItem> {
     let self_pid = unsafe { GetCurrentProcessId() };
     let fg = unsafe { GetForegroundWindow() };
-    let fg_is_own =
-        !fg.is_invalid() && ((fg.0 as isize) == self_ui_hwnd_raw || is_own_process_window(fg));
+    let fg_is_own_app = !fg.is_invalid()
+        && is_own_process_window(fg)
+        && ((unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32) & WS_EX_APPWINDOW.0) != 0;
+    let fg_is_own_chrome = !fg.is_invalid()
+        && !fg_is_own_app
+        && ((fg.0 as isize) == self_ui_hwnd_raw || is_own_process_window(fg));
 
-    if !fg.is_invalid() && !fg_is_own {
+    if !fg.is_invalid() && !fg_is_own_chrome {
         set_last_external_fg(fg.0 as isize);
     }
 
-    // Keep the last external foreground window highlighted while focus sits on our
+    // Keep the last external (or own app) foreground window highlighted while focus sits on our
     // own taskbar UI or any of its popup/glass menus so opening or switching menus
     // never flickers the active tab's highlight and indicator bar.
-    let last = if fg_is_own { last_external_fg() } else { 0 };
+    let last = if fg_is_own_chrome {
+        last_external_fg()
+    } else {
+        0
+    };
     let last_valid = last != 0 && unsafe { IsWindow(Some(HWND(last as *mut _))) }.as_bool();
-    let active_hwnd_raw = resolve_active_hwnd(fg.0 as isize, fg_is_own, last, last_valid);
+    let active_hwnd_raw = resolve_active_hwnd(fg.0 as isize, fg_is_own_chrome, last, last_valid);
 
     struct CollectCtx {
         self_pid: u32,
@@ -116,14 +124,14 @@ fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
             return false;
         }
 
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == self_pid {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || (ex_style & WS_EX_NOACTIVATE.0) != 0 {
             return false;
         }
 
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == self_pid && (ex_style & WS_EX_APPWINDOW.0) == 0 {
             return false;
         }
 
