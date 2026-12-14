@@ -21,6 +21,7 @@ pub(super) enum MenuIcon {
     Restore,
     Maximize,
     Minimize,
+    ChevronRight,
 }
 
 #[derive(Clone)]
@@ -31,6 +32,7 @@ pub(super) struct GlassRow {
     pub checked: bool,
     pub separator: bool,
     pub header: bool,
+    pub submenu: bool,
     pub icon: Option<MenuIcon>,
 }
 
@@ -43,6 +45,20 @@ impl GlassRow {
             checked,
             separator: false,
             header: false,
+            submenu: false,
+            icon: None,
+        }
+    }
+
+    pub(super) fn submenu_item(id: usize, label: impl Into<String>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            enabled: true,
+            checked: false,
+            separator: false,
+            header: false,
+            submenu: true,
             icon: None,
         }
     }
@@ -61,6 +77,7 @@ impl GlassRow {
             checked,
             separator: false,
             header: false,
+            submenu: false,
             icon,
         }
     }
@@ -73,6 +90,7 @@ impl GlassRow {
             checked: false,
             separator: false,
             header: true,
+            submenu: false,
             icon: None,
         }
     }
@@ -85,6 +103,7 @@ impl GlassRow {
             checked: false,
             separator: true,
             header: false,
+            submenu: false,
             icon: None,
         }
     }
@@ -216,10 +235,15 @@ pub(super) fn measure(
             continue;
         }
         let (width, _) = text::text_size(&display_label(row), fonts, scale)?;
+        let trailing = if row.submenu {
+            icon_sz + (12.0 * scale).round().max(1.0) as i32
+        } else {
+            0
+        };
         let row_need = if row.header {
             width
         } else {
-            width + icon_gutter
+            width + icon_gutter + trailing
         };
         max_text = max_text.max(row_need);
     }
