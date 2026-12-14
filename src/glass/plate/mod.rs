@@ -369,6 +369,8 @@ impl GlassPlate {
         renderer: &D3DGlassRenderer,
         capture: &DesktopCapture,
         base: &GlassParamsCb,
+        glass_params: &super::params::GlassParams,
+        theme_kind: crate::theme::GlassThemeKind,
         backdrop_updated: bool,
     ) -> Option<PresentStatus> {
         if !self.ready_to_draw(capture) {
@@ -458,7 +460,8 @@ impl GlassPlate {
             }
             return status;
         }
-        let radius = (request.material.blur_radius * request.scale.max(1.0)).max(1.0);
+        let material = glass_params.resolve_menu_material(theme_kind, &request.material);
+        let radius = (material.blur_radius * request.scale.max(1.0)).max(1.0);
         if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
             self.blur_dirty = true;
         }
@@ -508,7 +511,7 @@ impl GlassPlate {
         ];
         params._pad0 = [0.0, 0.0];
         params.dpi_scale = request.scale;
-        apply_menu_material(&mut params, &request.material, request.scale);
+        apply_menu_material(&mut params, &material, request.scale);
         if frame.motion_energy > 0.001 {
             // Subtly thicken the glass shell into a luminous liquid droplet mid-flight,
             // then relax back to the crisp resting material as it settles.

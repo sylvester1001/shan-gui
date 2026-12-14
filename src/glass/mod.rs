@@ -123,7 +123,7 @@ fn apply_params_to_cb(
     has_capture: bool,
     theme_kind: crate::theme::GlassThemeKind,
 ) {
-    let ov = crate::theme::bar_glass_override(theme_kind);
+    let ov = p.resolve_bar_override(theme_kind);
     cb.has_capture = if has_capture { 1.0 } else { 0.0 };
     cb.debug_view = p.debug_view;
     cb.bezel = p.bezel * scale;
@@ -171,7 +171,7 @@ fn render_backdrop_pass(
     sync_interval: u32,
     fx: Option<(&mut fx::ClickFxEngine, fx::FxSpace, Instant)>,
 ) -> Option<PresentStatus> {
-    let ov = crate::theme::bar_glass_override(theme_kind);
+    let ov = params.resolve_bar_override(theme_kind);
     if run_blur {
         if let Some((tex, srv, fmt)) = src {
             let blur_r = params.blur_radius.max(ov.blur_min) * scale;
@@ -606,11 +606,19 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
 
         let plate_backdrop_updated = cap.plate_updated || plate_refreshed;
+        let plate_style_updated = (params_changed || theme_changed) && menu_plate.visible();
         let mut plate_present_status: Option<PresentStatus> = None;
-        if menu_fading || plate_backdrop_updated || menu_plate.needs_redraw() {
+        if menu_fading || plate_backdrop_updated || plate_style_updated || menu_plate.needs_redraw()
+        {
             diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
-            plate_present_status =
-                menu_plate.draw(&renderer, &capture, &cb, plate_backdrop_updated);
+            plate_present_status = menu_plate.draw(
+                &renderer,
+                &capture,
+                &cb,
+                params_watcher.params(),
+                theme_kind,
+                plate_backdrop_updated,
+            );
             if plate_present_status.is_some() {
                 capture.note_plate_present();
             }
