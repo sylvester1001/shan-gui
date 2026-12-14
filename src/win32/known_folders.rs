@@ -45,7 +45,6 @@ pub(crate) fn roaming_app_data_dir() -> Option<PathBuf> {
 }
 
 /// Returns `%LOCALAPPDATA%` (`FOLDERID_LocalAppData`).
-#[allow(dead_code)]
 pub(crate) fn local_app_data_dir() -> Option<PathBuf> {
     known_folder_path(&FOLDERID_LocalAppData)
 }

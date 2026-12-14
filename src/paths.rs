@@ -18,6 +18,7 @@ const CONFIG_DIR_ENV: &str = "SHAN_GUI_CONFIG_DIR";
 const LOCAL_DATA_DIR_ENV: &str = "SHAN_GUI_LOCAL_DATA_DIR";
 const CONFIG_FILE_NAME: &str = "config.toml";
 const GLASS_PARAMS_FILE_NAME: &str = "glass_params.toml";
+const TAKEOVER_STATE_FILE_NAME: &str = "takeover_state.toml";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -61,7 +62,6 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Directory storing machine-local runtime data (`%LOCALAPPDATA%\ShanGui`).
-#[allow(dead_code)]
 pub fn local_data_dir() -> PathBuf {
     #[cfg(windows)]
     let known = crate::win32::known_folders::local_app_data_dir();
@@ -83,6 +83,11 @@ pub fn config_file_path() -> PathBuf {
 /// Path to the optional advanced glass parameter override (`%APPDATA%\ShanGui\glass_params.toml`).
 pub fn glass_params_path() -> PathBuf {
     config_dir().join(GLASS_PARAMS_FILE_NAME)
+}
+
+/// Path to the persisted native-taskbar takeover record (`%LOCALAPPDATA%\ShanGui\takeover_state.toml`).
+pub fn takeover_state_path() -> PathBuf {
+    local_data_dir().join(TAKEOVER_STATE_FILE_NAME)
 }
 
 #[cfg(windows)]

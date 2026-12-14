@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::{
@@ -8,21 +9,26 @@ use windows::{
         UI::WindowsAndMessaging::{
             EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes,
             GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA,
-            SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA,
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW, SetLayeredWindowAttributes,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETTINGCHANGE,
-            WS_EX_LAYERED, WS_EX_TRANSPARENT,
+            SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WM_SETTINGCHANGE,
         },
     },
     core::{BOOL, w},
 };
 
+use super::restore::{
+    self, TAKEOVER_TRAY_EXSTYLE_MASK, TakeoverState, apply_workarea_quiet, clear_state,
+    compute_added_ex_style, current_process_identity, primary_monitor_rect, resolve_safe_workarea,
+    restore_system_tray_window, restore_tray_style, restore_workarea_and_broadcast, save_state,
+    tray_window_rect,
+};
 use crate::layout::PhysRect;
 
+static TRAY_STATE_LOCK: Mutex<()> = Mutex::new(());
 static LAST_RENOTIFY_TICK: AtomicU64 = AtomicU64::new(0);
-static ORIG_TRAY_EXSTYLE_VALID: AtomicBool = AtomicBool::new(false);
-static ORIG_TRAY_EXSTYLE: AtomicIsize = AtomicIsize::new(0);
+static LAST_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static ADDED_TRAY_EXSTYLE: AtomicU32 = AtomicU32::new(0);
 
 static TAKEOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GUARD_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -74,6 +80,10 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
 }
 
 pub fn takeover_bottom_taskbar(target_workarea: PhysRect) {
+    // Always heal any stale takeover record from a previously hard-exited ShanGui
+    // before sampling the native work area (even if takeover is disabled for this run).
+    restore::restore_if_stale_owner_exited();
+
     if std::env::var_os("SHAN_GUI_NO_SHELL_TAKEOVER").is_some() {
         return;
     }
@@ -104,16 +114,42 @@ pub fn takeover_bottom_taskbar(target_workarea: PhysRect) {
             }
         }
 
-        hide_native_taskbar_windows();
+        let _ = hide_native_taskbar_windows();
         apply_workarea_quiet(target_workarea);
         TAKEOVER_ACTIVE.store(true, Ordering::Release);
     }
+
+    persist_current_takeover_state();
 
     // Asynchronously notify existing non-tray windows once so maximized apps adjust.
     spawn_workarea_notify("takeover");
     super::flyout::lift_start_menu_if_needed(target_workarea.bottom);
 
     spawn_takeover_guard_thread();
+}
+
+fn saved_orig_workarea() -> Option<PhysRect> {
+    ORIG_WA_VALID.load(Ordering::Acquire).then(|| PhysRect {
+        left: ORIG_WA_L.load(Ordering::Relaxed),
+        top: ORIG_WA_T.load(Ordering::Relaxed),
+        right: ORIG_WA_R.load(Ordering::Relaxed),
+        bottom: ORIG_WA_B.load(Ordering::Relaxed),
+    })
+}
+
+fn persist_current_takeover_state() {
+    let Some(orig_wa) = saved_orig_workarea() else {
+        return;
+    };
+    let (owner_pid, owner_start_time_100ns) = current_process_identity();
+    let state = TakeoverState {
+        owner_pid,
+        owner_start_time_100ns,
+        tray_hwnd: LAST_TRAY_HWND.load(Ordering::Acquire),
+        added_ex_style: ADDED_TRAY_EXSTYLE.load(Ordering::Acquire),
+        orig_workarea: orig_wa.into(),
+    };
+    save_state(&state);
 }
 
 /// Bottom edge of our reserved work area (== bar top minus gap) while takeover is active.
@@ -187,7 +223,7 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
     }
 
     unsafe {
-        hide_native_taskbar_windows();
+        let _ = hide_native_taskbar_windows();
 
         let mut cur = RECT::default();
         if SystemParametersInfoW(
@@ -238,51 +274,39 @@ pub fn restore_native_taskbar() {
 
     super::flyout::restore_start_menu_position();
 
-    unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() {
-                let _ = SetLayeredWindowAttributes(tray, COLORREF(0), 255, LWA_ALPHA);
-                if ORIG_TRAY_EXSTYLE_VALID.swap(false, Ordering::AcqRel) {
-                    SetWindowLongPtrW(tray, GWL_EXSTYLE, ORIG_TRAY_EXSTYLE.load(Ordering::Relaxed));
-                } else {
-                    let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-                    let cleaned = cur_ex & !(WS_EX_TRANSPARENT.0 as isize);
-                    SetWindowLongPtrW(tray, GWL_EXSTYLE, cleaned);
-                }
-                let _ = SetWindowPos(
-                    tray,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-                let _ = ShowWindow(tray, SW_SHOWNA);
-            }
-        }
-        if let Ok(sys_tray) = FindWindowW(w!("System_TrayWnd"), None) {
-            if !sys_tray.is_invalid() {
-                let _ = ShowWindow(sys_tray, SW_SHOWNA);
-            }
-        }
+    let _guard = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tracked_tray = LAST_TRAY_HWND.swap(0, Ordering::AcqRel);
+    let added_bits = ADDED_TRAY_EXSTYLE.swap(0, Ordering::AcqRel);
 
-        if ORIG_WA_VALID.load(Ordering::Acquire) {
-            let orig = PhysRect {
-                left: ORIG_WA_L.load(Ordering::Relaxed),
-                top: ORIG_WA_T.load(Ordering::Relaxed),
-                right: ORIG_WA_R.load(Ordering::Relaxed),
-                bottom: ORIG_WA_B.load(Ordering::Relaxed),
+    unsafe {
+        let current_tray = FindWindowW(w!("Shell_TrayWnd"), None)
+            .ok()
+            .filter(|h| !h.is_invalid());
+        if let Some(tray) = current_tray {
+            if tracked_tray == 0 || tray.0 as isize == tracked_tray {
+                restore_tray_style(tray, added_bits, false);
+            } else {
+                log::info!(
+                    "Shell_TrayWnd changed before restore ({:#x} -> {:#x}); leaving new Explorer tray untouched",
+                    tracked_tray,
+                    tray.0 as isize
+                );
+            }
+        }
+        restore_system_tray_window(false);
+
+        if let Some(orig) = saved_orig_workarea() {
+            let safe_wa = match primary_monitor_rect() {
+                Some(mon) => {
+                    resolve_safe_workarea(orig, mon, current_tray.and_then(tray_window_rect))
+                }
+                None => orig,
             };
-            apply_workarea_quiet(orig);
-            let _ = SendNotifyMessageW(
-                HWND(-1isize as *mut _), // HWND_BROADCAST
-                WM_SETTINGCHANGE,
-                WPARAM(SPI_SETWORKAREA.0 as usize),
-                LPARAM(0),
-            );
+            restore_workarea_and_broadcast(safe_wa);
         }
     }
+
+    clear_state();
 }
 
 /// Immediately re-asserts `Shell_TrayWnd` transparency when returning from fullscreen so
@@ -291,27 +315,36 @@ pub fn ensure_tray_hidden_on_resume() {
     if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    unsafe {
-        hide_native_taskbar_windows();
+    let tray_changed = unsafe { hide_native_taskbar_windows() };
+    if tray_changed {
+        persist_current_takeover_state();
     }
 }
 
 /// Option A tray-probe experiment: keep `Shell_TrayWnd` logically visible (`SW_SHOWNA`) with
 /// `WS_EX_LAYERED` (alpha=0) + `WS_EX_TRANSPARENT` so clicks pass through while UIA keeps
 /// the Windows 11 XAML system tray tree alive.
-unsafe fn hide_native_taskbar_windows() {
+///
+/// Returns `true` when `Shell_TrayWnd` is a newly observed HWND (initial takeover or
+/// Explorer restart), after recording its exact `ADDED_TRAY_EXSTYLE` bits before mutation.
+unsafe fn hide_native_taskbar_windows() -> bool {
+    let _guard = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tray_changed = false;
+
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !tray.is_invalid() {
+                let raw = tray.0 as isize;
                 let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-                let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
-                if (cur_ex & (WS_EX_TRANSPARENT.0 as isize)) == 0
-                    && ORIG_TRAY_EXSTYLE_VALID
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    ORIG_TRAY_EXSTYLE.store(cur_ex, Ordering::Relaxed);
+                let mask = TAKEOVER_TRAY_EXSTYLE_MASK as isize;
+                let prev = LAST_TRAY_HWND.load(Ordering::Acquire);
+                if prev != raw {
+                    let added = compute_added_ex_style(cur_ex);
+                    ADDED_TRAY_EXSTYLE.store(added, Ordering::Release);
+                    LAST_TRAY_HWND.store(raw, Ordering::Release);
+                    tray_changed = true;
                 }
+
                 let mut alpha: u8 = 255;
                 let got_alpha =
                     GetLayeredWindowAttributes(tray, None, Some(&mut alpha), None).is_ok();
@@ -319,7 +352,8 @@ unsafe fn hide_native_taskbar_windows() {
                     SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | mask);
                     let lwa = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
                     log::info!(
-                        "Applied transparent Option A to Shell_TrayWnd (ex=0x{:X} -> 0x{:X}, lwa={:?})",
+                        "Applied transparent Option A to Shell_TrayWnd (hwnd={:#x}, ex=0x{:X} -> 0x{:X}, lwa={:?})",
+                        raw,
                         cur_ex,
                         cur_ex | mask,
                         lwa
@@ -336,26 +370,8 @@ unsafe fn hide_native_taskbar_windows() {
             }
         }
     }
-}
 
-/// Updates the kernel desktop work-area rectangle without synchronous `SPIF_SENDCHANGE`.
-/// Avoiding `HWND_BROADCAST` prevents both UI/OS input hangs and `Shell_TrayWnd` from
-/// immediately resetting `SPI_SETWORKAREA` back to the native 48px taskbar height.
-unsafe fn apply_workarea_quiet(area: PhysRect) {
-    let mut rc = RECT {
-        left: area.left,
-        top: area.top,
-        right: area.right,
-        bottom: area.bottom,
-    };
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut rc as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
+    tray_changed
 }
 
 struct NotifyStats {
