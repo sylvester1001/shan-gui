@@ -47,7 +47,7 @@ impl UiRect {
     }
 }
 
-/// Crisp DirectWrite static label painted once into Pass 2a (`bg_overlay`).
+/// Crisp DirectWrite static label painted once into Pass 2a (`bg_overlay`) or Pass 4 (`fg_overlay`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiLabelPaint {
     pub text: String,
@@ -57,6 +57,18 @@ pub struct UiLabelPaint {
     pub cjk_weight: i32,
     pub color: u32,
     pub centered: bool,
+}
+
+/// GPU-scaled label quad sampled from static `fg_overlay` so button text swells and rebounds
+/// in 1:1 144Hz lockstep with the glass capsule at 0ms CPU cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassLabelQuad {
+    /// Destination top-left `(x, y)` in physical plate pixels.
+    pub dest_origin: [f32; 2],
+    /// Destination `(width, height)` in physical plate pixels.
+    pub dest_size: [f32; 2],
+    /// Source UV `(u0, v0, du, dv)` inside `fg_overlay`.
+    pub uv_rect: [f32; 4],
 }
 
 #[cfg(test)]

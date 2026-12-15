@@ -1,21 +1,21 @@
-// Liquid Glass UI controls shader (Apple iOS 26 Toggle optics).
+// Liquid Glass UI controls shader (Apple iOS 26 Toggle + Button optics).
 //
 // - `kind == 3`: Smooth Apple capsule track drawn into `window_rt`.
-// - `kind == 1`: Toggle knob / clear water droplet:
-//     * Approved Apple smooth capsule outer silhouette (`sdCapsuleRaw`)
-//     * Interior 0.76x perspective shrink (`+0.31 * p`) tapering smoothly to 1:1 at the outer wall
-//       so the track shrinks inside for depth AND flares seamlessly into the curved wall where it
-//       enters/exits the droplet (matching Apple's left / mid / right reference frames)
-//     * Hair-thin outer meniscus inward refraction (`-n * bend`) catching the 1dp track rim
-//     * ZERO interior highlight, ZERO white bleed, ZERO blur — pure unaltered track color inside
+// - `kind == 1`: Approved Apple Toggle knob / clear water droplet (untouched).
+// - `kind == 0`: Apple iOS 26 Liquid Glass pill & circular button:
+//     * Approved `evalCapsule` silhouette (`hw == hh` for circular window buttons)
+//     * Subtle curved bevel refraction (`0..4dp`), crystal-clear interior
+//     * Cursor-reactive desktop hover shimmer + luminous press radiance wave from click point
+//     * Razor-thin 1.25dp sculpted bevel rim + soft contact shadow
+// - `VSBlit` / `PSBlit`: static overlay blit + GPU-scaled per-button text quads (`uv_rect`).
 
 struct GlassControlGpu {
     float4 rect;        // (cx, cy, half_w, half_h) physical px
-    float4 tint;        // kind=3: inactive track rgba
-    float4 frost_color; // kind=1: (r,g,b,frost)   kind=3: active track rgba
-    float4 optics;      // kind=1: (_, _, lip_bend_px, shrink)   kind=3: (_, fill_frac, full_crossfade, _)
-    float4 highlights;  // (rim_intensity, _, shadow_alpha, shadow_offset_y)
-    float4 meta;        // (kind, _, press, _)
+    float4 tint;        // kind=0: glass tint rgba; kind=3: inactive track rgba
+    float4 frost_color; // kind=0: (press_x, press_y, glow, is_accent); kind=1: (r,g,b,frost); kind=3: active track rgba
+    float4 optics;      // kind=0: (bevel_px, refract_px, _, _); kind=1: (_, _, lip_bend_px, shrink); kind=3: (_, fill_frac, full_crossfade, _)
+    float4 highlights;  // (rim_intensity, press_glow, shadow_alpha, shadow_offset_y)
+    float4 meta;        // (kind: 0=button, 1=toggle_droplet, 3=track; hover; press; extra)
 };
 
 cbuffer ControlsGlobal : register(b0) {
@@ -25,6 +25,7 @@ cbuffer ControlsGlobal : register(b0) {
     uint control_count;
     float is_light_surface;
     float _pad0;
+    float4 uv_rect; // For VSBlit: (u0, v0, du, dv) sub-rect in overlay texture
 };
 
 Texture2D<float4> window_rt : register(t0);
@@ -65,18 +66,11 @@ float3 sampleRt(float2 px_pos) {
     return window_rt.SampleLevel(samp_clamp, uv, 0).rgb;
 }
 
-// Physical lens mapping matching Apple's 3 Toggle frames (OFF / MID / ON):
-// 1. Center (`t < 0.56`): `p * (1 + shrink)` minifies the track inside to ~0.76x for 3D depth,
-//    opening wide crystal-clear background channels above/below and on the overhanging end.
-// 2. Curved inner wall (`t = 0.56..1.0`): `eff_shrink` tapers smoothly back to 0 at the rim so
-//    wherever the droplet crosses the track, the track flares smoothly outward to meet the rim 1:1.
-// 3. Outermost meniscus (`depth < 2.6dp`): subtle inward Snell bend wraps a crisp ~1dp refracted
-//    track-colored lip along the top & bottom glass edge right above the track.
 float2 dropletSamplePx(float2 center, float2 p, float2 half_size, float lip_bend_px, float shrink) {
     float3 e = evalCapsule(p, half_size);
     float depth = max(-e.x, 0.0);
     float hh = max(min(half_size.x, half_size.y), 1.0);
-    float t = saturate(1.0 - depth / hh); // 0 at spine -> 1 at outer boundary
+    float t = saturate(1.0 - depth / hh);
 
     float wall_t = smoothstep(0.56, 1.0, t);
     float eff_shrink = shrink * (1.0 - wall_t);
@@ -133,6 +127,133 @@ float4 shadeTrack(GlassControlGpu c, float2 p, float2 half_size) {
     return float4(col.rgb * a, a);
 }
 
+// Convex squircle height curve ported 1:1 from `shaders/glass.hlsl`.
+float squircleProf(float t) {
+    float u = clamp(1.0 - t, 0.0, 1.0);
+    float u4 = u * u * u * u;
+    return pow(max(1.0 - u4, 0.0), 0.25);
+}
+
+// Mini taskbar bar (`shaders/glass.hlsl` 1:1 optical pipeline) on our smooth `evalCapsule` shape:
+// zero drop shadow, zero fake emboss rings — pure physical 3D convex dome Snell refraction,
+// diagonal `spec_power = 3.0` catchlights, smooth Fresnel inner glow, plus press radiance wave.
+float4 shadeButton(GlassControlGpu c, float2 p, float2 half_size, float2 px_pos) {
+    float3 e = evalCapsule(p, half_size);
+    float d = e.x;
+    float2 outward = e.yz;
+    float cov = saturate(0.5 - d);
+
+    if (cov <= 0.001) {
+        discard;
+    }
+
+    // 1. Depth inside boundary & normalized bezel parameter t in [0, 1] (exact `glass.hlsl`)
+    float depth = max(-d, 0.0);
+    float bezel_safe = max(c.optics.x, 1.0);
+    float bezel_height = max(c.optics.y, 1.0);
+    float thickness = c.optics.z;
+    float ca = c.optics.w;
+    float t = saturate(depth / bezel_safe);
+
+    // 2. Convex squircle height derivative dz/d(depth) (exact `glass.hlsl`)
+    float dzdd = 0.0;
+    if (depth < bezel_safe) {
+        const float eps_d = 0.25;
+        float d0 = max(depth - eps_d, 0.0);
+        float d1 = min(depth + eps_d, bezel_safe);
+        float dz = bezel_height * (squircleProf(d1 / bezel_safe) - squircleProf(d0 / bezel_safe));
+        dzdd = clamp(dz / max(d1 - d0, 1e-4), 0.0, 8.0);
+    }
+
+    // 3. True 3D surface normal & Snell refraction (exact `glass.hlsl`, ior = 1.5)
+    float3 n3 = normalize(float3(outward * dzdd, 1.0));
+    float3 R = refract(float3(0.0, 0.0, -1.0), n3, 1.0 / 1.5);
+    float rz = max(abs(R.z), 0.15);
+    float2 offset = (R.xy / rz) * thickness;
+
+    float max_refract = max(min(min(half_size.x, half_size.y) * 0.78, bezel_safe * 1.6), 1.0);
+    float off_len = length(offset);
+    if (off_len > 1e-4) {
+        float capped_len = max_refract * tanh(off_len / max_refract);
+        offset *= (capped_len / off_len);
+    }
+
+    // 4. Chromatic dispersion & sharp optical sampling from `window_rt`
+    float ca_scale = ca * (1.0 - t);
+    float3 col;
+    if (ca_scale <= 0.001) {
+        col = sampleRt(px_pos + offset);
+    } else {
+        float r_ch = sampleRt(px_pos + offset * (1.0 + ca_scale)).r;
+        float g_ch = sampleRt(px_pos + offset).g;
+        float b_ch = sampleRt(px_pos + offset * (1.0 - ca_scale)).b;
+        col = float3(r_ch, g_ch, b_ch);
+    }
+
+    // 5. Saturation, subtle brightness & tint (exact `glass.hlsl` grading)
+    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    col = saturate(lerp(float3(luma, luma, luma), col, 1.25) + 0.01);
+    col = lerp(col, c.tint.rgb, saturate(c.tint.a));
+
+    // Top soft sheen (exact `glass.hlsl` lines 300-303)
+    float y_frac = saturate((p.y + half_size.y) / max(half_size.y * 2.0, 1.0));
+    float cur_sheen = 0.05 * (1.0 - smoothstep(0.0, 0.75, y_frac));
+    col = lerp(col, float3(1.0, 1.0, 1.0), cur_sheen);
+
+    // 6. Interactive hover shimmer + press luminous radiance wave from click point
+    float hover = saturate(c.meta.y);
+    float2 press_origin = c.frost_color.xy;
+    float glow = saturate(c.frost_color.z);
+    float is_accent = saturate(c.frost_color.w);
+
+    if (hover > 0.001) {
+        float r_h = length(px_pos - cursor_px) / max(max(half_size.x, half_size.y) * 1.4, 20.0);
+        float spot = exp(-r_h * r_h * 1.8) * hover;
+        col = saturate(col + float3(0.92, 0.96, 1.0) * (spot * 0.11));
+    }
+
+    if (glow > 0.001) {
+        float max_span = max(length(half_size) * 1.45, 20.0);
+        float dist_norm = length(px_pos - press_origin) / max_span;
+        float wave = smoothstep(glow * 1.55 + 0.18, glow * 1.55 - 0.55, dist_norm);
+        float g_eff = glow * wave;
+        if (is_accent > 0.5) {
+            float3 lit_jewel = saturate(col * 1.24 + float3(0.16, 0.22, 0.28));
+            col = lerp(col, lit_jewel, g_eff * 0.72);
+        } else if (is_light_surface > 0.5) {
+            col = lerp(col, float3(0.78, 0.88, 1.0), g_eff * 0.52);
+        } else {
+            col = saturate(col + float3(0.22, 0.28, 0.36) * (g_eff * 0.78));
+        }
+    }
+
+    // 7. Diagonal specular rim & 3D Fresnel inner glow (exact `glass.hlsl` lines 186-205!)
+    float2 L = float2(-0.7071, -0.7071);
+    float ndotl = dot(outward, L);
+    float rim_width = max(1.35 * dpi_scale, 1.0);
+    float rim_band = 1.0 - smoothstep(0.0, rim_width, depth);
+    float glow_band = 1.0 - smoothstep(0.0, max(5.0 * dpi_scale, 1.0), depth);
+    float fresnel = pow(1.0 - saturate(n3.z), 3.0);
+
+    float dir_hierarchy = (ndotl >= 0.0) ? 1.0 : 0.48;
+    float spec_dir = pow(abs(ndotl), 3.0) * dir_hierarchy;
+    float rim_intensity = c.highlights.x * (1.0 + 0.25 * glow);
+    float inner_glow = 0.13 * (1.0 + 0.35 * glow);
+
+    float rim_spec = rim_band * (0.12 + 0.88 * spec_dir) * rim_intensity;
+    float fresnel_glow = max(fresnel * 0.85, glow_band * 0.45) * (0.28 + 0.72 * spec_dir) * inner_glow;
+
+    // Bright-surface subtle contour (exact `glass.hlsl` lines 313-316)
+    float outer_contour = 1.0 - smoothstep(0.0, 2.0 * dpi_scale, depth);
+    float white_bg = smoothstep(0.48, 0.92, luma);
+    col *= (1.0 - white_bg * outer_contour * 0.12);
+
+    float spec_damp = 1.0 - 0.30 * smoothstep(0.68, 1.0, luma);
+    col = saturate(col + float3(1.0, 1.0, 1.0) * ((rim_spec + fresnel_glow) * spec_damp));
+
+    return float4(col * cov, cov);
+}
+
 float4 PSMain(VSOut i) : SV_Target {
     GlassControlGpu c = controls_buf[i.idx];
     float2 center = c.rect.xy;
@@ -142,12 +263,15 @@ float4 PSMain(VSOut i) : SV_Target {
     if (c.meta.x >= 2.5) {
         return shadeTrack(c, p, half_size);
     }
+    if (c.meta.x < 0.5) {
+        return shadeButton(c, p, half_size, i.px);
+    }
 
+    // Approved Toggle droplet (`kind == 1.0`) — unchanged.
     float3 e = evalCapsule(p, half_size);
     float d = e.x;
     float cov = saturate(0.5 - d);
 
-    // Soft drop shadow strictly outside the droplet.
     float sh_a = c.highlights.z;
     float sh_y = c.highlights.w;
     float sigma = max(4.2 * dpi_scale, sh_y * 1.5);
@@ -170,8 +294,6 @@ float4 PSMain(VSOut i) : SV_Target {
     float hh = max(min(half_size.x, half_size.y), 1.0);
     float t = saturate(1.0 - depth / hh);
 
-    // 4x rotated-grid supersampling across the curved wall (`t > 0.50`) for silky edges;
-    // 1-tap exact sampling in the flat center (`t <= 0.50`). ZERO blur, ZERO brightening!
     float3 glass;
     if (t > 0.50 && clear_amt > 0.01) {
         glass = 0.25 * (
@@ -183,16 +305,12 @@ float4 PSMain(VSOut i) : SV_Target {
         glass = sampleRt(dropletSamplePx(center, p, half_size, lip_bend_px, shrink));
     }
 
-    // Subtle dark/neutral refractive edge contour ONLY on the outer ~1.3dp glass boundary
-    // (as measured in Apple's screenshots: slight darkening at the grazing rim, NEVER additive
-    // white glow that makes blue look brighter inside than outside!).
     float rim_outer = 1.0 - smoothstep(0.0, 1.3 * dpi_scale, depth);
     float wall_shade = smoothstep(0.68, 0.98, t) * 0.07 * clear_amt;
     glass *= (1.0 - wall_shade);
     if (is_light_surface > 0.5) {
         glass = lerp(glass, float3(0.52, 0.54, 0.58), rim_outer * 0.55 * clear_amt);
     } else {
-        // Dark surface: subtle cool-gray glass edge contour without brightening saturated blue.
         float blue_dom = saturate(glass.b - glass.r);
         float3 dark_rim_col = lerp(float3(0.55, 0.58, 0.64), glass * 0.72, blue_dom);
         glass = lerp(glass, dark_rim_col, rim_outer * 0.50 * clear_amt);
@@ -204,7 +322,8 @@ float4 PSMain(VSOut i) : SV_Target {
 }
 
 // -----------------------------------------------------------------------------
-// Static overlay blit. `cursor_px` = origin, (`dpi_scale`, `is_light_surface`) = size.
+// Static overlay blit (`VSBlit` / `PSBlit`) supporting UV sub-rect cropping for
+// GPU-scaled button text quads (`cursor_px` = dest_origin, `(dpi_scale, is_light_surface)` = dest_size).
 // -----------------------------------------------------------------------------
 
 struct BlitVSOut {
@@ -226,7 +345,7 @@ BlitVSOut VSBlit(uint vid : SV_VertexID) {
     float2 ndc = (px_pos / max(win_size, float2(1.0, 1.0))) * 2.0 - 1.0;
     ndc.y = -ndc.y;
     o.pos = float4(ndc, 0.0, 1.0);
-    o.uv = uv;
+    o.uv = uv_rect.xy + uv * uv_rect.zw;
     return o;
 }
 

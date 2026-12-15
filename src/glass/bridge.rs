@@ -54,6 +54,7 @@ pub struct SettingsSurfaceFrame {
     pub animating: bool,
     pub tracks: Vec<crate::glass_ui::primitive::GlassControlGpu>,
     pub controls: Vec<crate::glass_ui::primitive::GlassControlGpu>,
+    pub fg_quads: Vec<crate::glass_ui::primitive::GlassLabelQuad>,
 }
 
 #[derive(Clone)]

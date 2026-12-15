@@ -79,6 +79,7 @@ struct ControlsGlobalCb {
     control_count: u32,
     is_light_surface: f32,
     _pad0: f32,
+    uv_rect: [f32; 4],
 }
 
 struct ControlsPipeline {
@@ -205,6 +206,17 @@ impl ControlsPipeline {
             Ok((vs, ps)) => {
                 self.ctrl_vs = vs;
                 self.ctrl_ps = ps;
+                if let Ok((bvs, bps)) = shaders::compile_vs_ps_dynamic(
+                    device,
+                    CONTROLS_SHADER_PATH,
+                    &src,
+                    "VSBlit",
+                    "PSBlit",
+                    "ui_blit",
+                ) {
+                    self.blit_vs = bvs;
+                    self.blit_ps = bps;
+                }
                 log::info!("[settings_glass] hot-reloaded {CONTROLS_SHADER_PATH}");
                 true
             }
@@ -241,6 +253,7 @@ pub struct SettingsGlass {
     pipeline: Option<ControlsPipeline>,
     blur: Option<DualKawaseBlur>,
     bg_overlay: Option<OverlayTex>,
+    fg_overlay: Option<OverlayTex>,
     size: (u32, u32),
     dirty: bool,
     blur_dirty: bool,
@@ -275,6 +288,7 @@ impl SettingsGlass {
             pipeline: None,
             blur: None,
             bg_overlay: None,
+            fg_overlay: None,
             size: (0, 0),
             dirty: false,
             blur_dirty: true,
@@ -374,6 +388,7 @@ impl SettingsGlass {
             self._comp_target = None;
             self._comp_visual = None;
             self.bg_overlay = None;
+            self.fg_overlay = None;
             capture.refresh_popup_exclusion();
         }
 
@@ -450,6 +465,7 @@ impl SettingsGlass {
         self.glass_cb = None;
         self.blur = None;
         self.bg_overlay = None;
+        self.fg_overlay = None;
         self.size = (0, 0);
         self.active_meta = None;
         self.last_plate = None;
@@ -621,7 +637,7 @@ impl SettingsGlass {
             .last_step
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.033))
             .unwrap_or(1.0 / 144.0);
-        let Some((frame, bg_bmp)) = step_settings_for_glass(dt, theme_kind) else {
+        let Some((frame, bg_bmp, fg_bmp)) = step_settings_for_glass(dt, theme_kind) else {
             self.teardown(renderer, capture);
             return None;
         };
@@ -636,6 +652,11 @@ impl SettingsGlass {
         if let Some(bg) = bg_bmp {
             if let Err(err) = upload_overlay_tex(&renderer.device, &renderer.context, &mut self.bg_overlay, &bg) {
                 log::warn!("[settings_glass] bg upload failed: {err:#}");
+            }
+        }
+        if let Some(fg) = fg_bmp {
+            if let Err(err) = upload_overlay_tex(&renderer.device, &renderer.context, &mut self.fg_overlay, &fg) {
+                log::warn!("[settings_glass] fg upload failed: {err:#}");
             }
         }
 
@@ -819,6 +840,8 @@ impl SettingsGlass {
                     plate_w as f32,
                     plate_h as f32,
                     content_origin,
+                    [bg.size.0 as f32, bg.size.1 as f32],
+                    [0.0, 0.0, 1.0, 1.0],
                     bg,
                 );
             }
@@ -858,6 +881,23 @@ impl SettingsGlass {
                     is_light_surface,
                     &frame.controls,
                 );
+            }
+
+            // === PASS 4: GPU-scaled button text quads sampled from static `fg_overlay` -> `swap_chain` ===
+            if let Some(fg) = self.fg_overlay.as_ref() {
+                for quad in &frame.fg_quads {
+                    blit_overlay(
+                        ctx,
+                        pipe,
+                        &renderer.sampler_clamp,
+                        plate_w as f32,
+                        plate_h as f32,
+                        quad.dest_origin,
+                        quad.dest_size,
+                        quad.uv_rect,
+                        fg,
+                    );
+                }
             }
 
             let hr = swap_chain.Present(sync_interval, DXGI_PRESENT(0));
@@ -916,6 +956,7 @@ unsafe fn draw_controls_batch(
             control_count: count as u32,
             is_light_surface,
             _pad0: 0.0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
         };
         let mut cb_map = D3D11_MAPPED_SUBRESOURCE::default();
         if ctx
@@ -947,22 +988,26 @@ unsafe fn draw_controls_batch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn blit_overlay(
     ctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     pipe: &ControlsPipeline,
     sampler: &windows::Win32::Graphics::Direct3D11::ID3D11SamplerState,
     plate_w: f32,
     plate_h: f32,
-    origin: [f32; 2],
+    dest_origin: [f32; 2],
+    dest_size: [f32; 2],
+    uv_rect: [f32; 4],
     overlay: &OverlayTex,
 ) {
     let cb = ControlsGlobalCb {
         win_size: [plate_w, plate_h],
-        cursor_px: origin,
-        dpi_scale: overlay.size.0 as f32,
+        cursor_px: dest_origin,
+        dpi_scale: dest_size[0],
         control_count: 0,
-        is_light_surface: overlay.size.1 as f32,
+        is_light_surface: dest_size[1],
         _pad0: 0.0,
+        uv_rect,
     };
     unsafe {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
