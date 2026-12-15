@@ -251,7 +251,7 @@ impl IslandUiView {
                     presses.push(press);
                     if floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
-                            items.push(render_drag_spacer(true, centered, card_height));
+                            items.push(render_drag_spacer(vis.base_width, true, card_height));
                             applied_offsets.push(0.0);
                             let card = self.render_pinned_button_anim(
                                 &item,
@@ -292,7 +292,7 @@ impl IslandUiView {
                     presses.push(press);
                     if floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
-                            items.push(render_drag_spacer(true, centered, card_height));
+                            items.push(render_drag_spacer(vis.base_width, true, card_height));
                             applied_offsets.push(0.0);
                             let card = self
                                 .render_group_button(
@@ -338,7 +338,7 @@ impl IslandUiView {
                     presses.push(press);
                     if floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
-                            items.push(render_drag_spacer(false, centered, card_height));
+                            items.push(render_drag_spacer(vis.base_width, false, card_height));
                             applied_offsets.push(0.0);
                             let card = self
                                 .render_window_button(

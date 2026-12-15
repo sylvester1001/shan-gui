@@ -90,13 +90,11 @@ pub(super) fn render_floating_drag_shell(
         .into_any_element()
 }
 
-pub(super) fn render_drag_spacer(is_square: bool, centered: bool, card_height: f32) -> AnyElement {
+pub(super) fn render_drag_spacer(width: f32, is_square: bool, card_height: f32) -> AnyElement {
     let base = if is_square {
         div().w(px(card_height)).flex_shrink_0()
-    } else if centered {
-        div().w(px(164.0)).min_w(px(88.0)).flex_shrink()
     } else {
-        div().min_w(px(96.0)).max_w(px(200.0)).flex_1()
+        div().w(px(width.max(72.0))).min_w(px(72.0)).flex_shrink()
     };
     base.h(px(card_height)).into_any_element()
 }

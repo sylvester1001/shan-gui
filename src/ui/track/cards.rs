@@ -23,6 +23,21 @@ use crate::{
     },
 };
 
+const TASK_CARD_MIN_W: f32 = 72.0;
+const TASK_CARD_MAX_W_LEFT: f32 = 200.0;
+const TASK_CARD_MAX_W_CENTERED: f32 = 164.0;
+/// Horizontal non-text chrome inside a task card: 2px border + 24px padding + 24px icon + 9px gap + 2px cushion.
+const TASK_CARD_CHROME_W: f32 = 61.0;
+
+fn adaptive_task_card_width(text_w: f32, centered: bool) -> f32 {
+    let max_w = if centered {
+        TASK_CARD_MAX_W_CENTERED
+    } else {
+        TASK_CARD_MAX_W_LEFT
+    };
+    (TASK_CARD_CHROME_W + text_w.max(0.0)).clamp(TASK_CARD_MIN_W, max_w)
+}
+
 impl IslandUiView {
     pub(crate) fn start_logo(&self) -> impl IntoElement {
         let ink = rgba(self.ui_palette().text_primary);
@@ -362,18 +377,20 @@ impl IslandUiView {
         let icon_el = self.render_app_icon(&item.icon, &item.title, 24.0);
         let sized = if is_floating {
             div().id(("win-item", hwnd_raw as usize)).size_full()
-        } else if centered {
-            div()
-                .id(("win-item", hwnd_raw as usize))
-                .w(px(164.0))
-                .min_w(px(88.0))
-                .flex_shrink()
         } else {
+            let max_w = if centered {
+                TASK_CARD_MAX_W_CENTERED
+            } else {
+                TASK_CARD_MAX_W_LEFT
+            };
+            let natural_w =
+                adaptive_task_card_width(self.measure_label_width(&item.title, typo), centered);
             div()
                 .id(("win-item", hwnd_raw as usize))
-                .min_w(px(96.0))
-                .max_w(px(200.0))
-                .flex_1()
+                .w(px(natural_w))
+                .min_w(px(TASK_CARD_MIN_W))
+                .max_w(px(max_w))
+                .flex_shrink()
         };
 
         let styled = if item.is_uac {

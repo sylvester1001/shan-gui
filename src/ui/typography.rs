@@ -47,6 +47,11 @@ impl IslandUiView {
         )
     }
 
+    pub(super) fn measure_label_width(&self, text: &str, typo: &Typography) -> f32 {
+        let spec = Self::shadow_font_spec(typo, None);
+        text_shadow::measure_logical_width(text, &spec, self.scale_factor)
+    }
+
     pub(super) fn crisp_label(
         &self,
         text: SharedString,
