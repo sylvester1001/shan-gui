@@ -72,7 +72,6 @@ const BTN_CLOSE: usize = 1;
 const BTN_THEME_SYSTEM: usize = 10;
 const BTN_THEME_CLEAR: usize = 11;
 const BTN_THEME_DARK: usize = 12;
-const BTN_THEME_FROST: usize = 13;
 const BTN_OPEN_CONFIG_DIR: usize = 20;
 const BTN_RESET_DEFAULTS: usize = 21;
 const BTN_OPEN_GITHUB: usize = 22;
@@ -166,7 +165,6 @@ impl SettingsModel {
                 BTN_THEME_SYSTEM => Some(ThemeMode::System),
                 BTN_THEME_CLEAR => Some(ThemeMode::Clear),
                 BTN_THEME_DARK => Some(ThemeMode::Dark),
-                BTN_THEME_FROST => Some(ThemeMode::Frost),
                 _ => None,
             };
             if let Some(mode) = target {
@@ -400,10 +398,10 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
             GlassButtonTone::Neutral
         }
     };
-    // 4 equal-width theme buttons aligned to `[MARGIN_X .. CONTENT_W - MARGIN_X]` (`412dp`):
-    // 4 * 95.5 + 3 * 10.0 = 412.0dp
-    let btn_w = 95.5;
+    // 3 equal-width theme buttons aligned to `[MARGIN_X .. CONTENT_W - MARGIN_X]` (`412dp`)
+    // (`ThemeMode::Frost` intentionally hidden from Settings until its frost optics are polished).
     let gap = 10.0;
+    let btn_w = (CONTENT_W_LOGICAL - MARGIN_X * 2.0 - gap * 2.0) / 3.0;
     let y_theme = 100.0;
     let y_actions = 330.0;
 
@@ -415,7 +413,7 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
             "×",
             GlassButtonTone::WindowClose,
         ),
-        // Section 1: 4-way Liquid Glass theme selector
+        // Section 1: 3-way Liquid Glass theme selector
         GlassButton::new(
             BTN_THEME_SYSTEM,
             UiRect::new(MARGIN_X, y_theme, btn_w, 32.0),
@@ -433,12 +431,6 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
             UiRect::new(MARGIN_X + (btn_w + gap) * 2.0, y_theme, btn_w, 32.0),
             "暗黑",
             theme_tone(ThemeMode::Dark),
-        ),
-        GlassButton::new(
-            BTN_THEME_FROST,
-            UiRect::new(MARGIN_X + (btn_w + gap) * 3.0, y_theme, btn_w, 32.0),
-            "磨砂",
-            theme_tone(ThemeMode::Frost),
         ),
         // Section 3: Practical config actions
         GlassButton::new(
@@ -1008,7 +1000,6 @@ unsafe extern "system" fn window_wndproc(
                         BTN_THEME_SYSTEM => m.apply_theme(ThemeMode::System),
                         BTN_THEME_CLEAR => m.apply_theme(ThemeMode::Clear),
                         BTN_THEME_DARK => m.apply_theme(ThemeMode::Dark),
-                        BTN_THEME_FROST => m.apply_theme(ThemeMode::Frost),
                         BTN_OPEN_CONFIG_DIR => open_dir = true,
                         BTN_RESET_DEFAULTS => m.reset_defaults(),
                         BTN_OPEN_GITHUB => open_github = true,
