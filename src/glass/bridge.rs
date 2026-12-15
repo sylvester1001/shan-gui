@@ -33,7 +33,6 @@ pub fn current_theme() -> GlassThemeKind {
 pub enum PlateSlot {
     Primary = 0,
     Secondary = 1,
-    Settings = 2,
 }
 
 impl PlateSlot {
@@ -48,7 +47,6 @@ pub struct SettingsSurfaceFrame {
     pub content: PhysRect,
     pub plate: PhysRect,
     pub corner_logical: f32,
-    pub blur_logical: f32,
     pub scale: f32,
     pub cursor_px: [f32; 2],
     pub animating: bool,
@@ -190,7 +188,7 @@ static SECONDARY_BRIDGE: Mutex<Bridge> = Mutex::new(empty_bridge());
 fn lock_slot(slot: PlateSlot) -> std::sync::MutexGuard<'static, Bridge> {
     let target = match slot {
         PlateSlot::Primary => &PRIMARY_BRIDGE,
-        PlateSlot::Secondary | PlateSlot::Settings => &SECONDARY_BRIDGE,
+        PlateSlot::Secondary => &SECONDARY_BRIDGE,
     };
     target.lock().unwrap_or_else(|err| err.into_inner())
 }

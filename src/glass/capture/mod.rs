@@ -94,7 +94,7 @@ pub struct DesktopCapture {
     /// How long WGC waits for a frame when none is queued. The glass loop
     /// shortens this while a popup fade is running so the clock can redraw.
     idle_wait_ms: u32,
-    plate_slots: [PlateCaptureSlot; 3],
+    plate_slots: [PlateCaptureSlot; 2],
     /// Compact bottom desktop strip kept synchronized with WGC dirty rects while `Live`
     /// so opening a right-click menu on a static desktop renders immediately without
     /// holding a full-monitor 4K WGC frame against DWM or showing stale backdrop pixels.
@@ -215,11 +215,7 @@ impl DesktopCapture {
             use_wgc,
             wgc,
             idle_wait_ms: 200,
-            plate_slots: [
-                PlateCaptureSlot::default(),
-                PlateCaptureSlot::default(),
-                PlateCaptureSlot::default(),
-            ],
+            plate_slots: [PlateCaptureSlot::default(), PlateCaptureSlot::default()],
             strip_cache_tex: None,
             strip_cache_origin_y: 0,
             strip_cache_size: (0, 0),

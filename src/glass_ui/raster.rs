@@ -1,44 +1,48 @@
-//! Minimal CPU premultiplied-BGRA helpers for static `bg_overlay` (rasterized once on open/theme change).
+//! Minimal CPU premultiplied-BGRA helpers for static `bg_overlay` / `fg_overlay`
+//! (rasterized once on open or theme change; 0ms CPU during animation).
 
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
 };
 
-use super::primitive::{UiLabelPaint, UiRect};
+use super::primitive::UiLabelPaint;
 use crate::{
     config::UiFontPreset,
     dwrite::{self, FontPair, LayoutOptions, correct_alpha, unpack_rgba},
     fonts::resolve_font_spec,
-    taskbar::popup::canvas::{fill_squircle, over_rounded},
+    taskbar::popup::canvas::over_rounded,
 };
 
-/// Paints a translucent rounded card into `pixels` (premultiplied BGRA).
-pub fn paint_card(
+/// Paints a crisp 1px hairline horizontal divider into `pixels` (premultiplied BGRA).
+pub fn paint_divider(
     pixels: &mut [u32],
     width: i32,
     height: i32,
-    rect: UiRect,
-    corner_dp: f32,
-    fill_rgba: u32,
+    x0_dp: f32,
+    x1_dp: f32,
+    y_dp: f32,
+    rgba: u32,
     scale: f32,
 ) {
-    let l = (rect.x * scale).round() as i32;
-    let t = (rect.y * scale).round() as i32;
-    let r = ((rect.x + rect.w) * scale).round() as i32;
-    let b = ((rect.y + rect.h) * scale).round() as i32;
-    fill_squircle(
-        pixels,
-        width,
-        height,
-        l,
-        t,
-        r,
-        b,
-        corner_dp * scale,
-        2.45,
-        fill_rgba,
-        over_rounded,
-    );
+    let x0 = (x0_dp * scale).round().clamp(0.0, width as f32) as i32;
+    let x1 = (x1_dp * scale).round().clamp(0.0, width as f32) as i32;
+    let y = (y_dp * scale).round() as i32;
+    if y < 0 || y >= height || x0 >= x1 {
+        return;
+    }
+    let (r, g, b, a) = unpack_rgba(rgba);
+    if a == 0 {
+        return;
+    }
+    let pr = r * a / 255;
+    let pg = g * a / 255;
+    let pb = b * a / 255;
+    let src = pb | (pg << 8) | (pr << 16) | (a << 24);
+    let row_off = (y * width) as usize;
+    for x in x0..x1 {
+        let idx = row_off + x as usize;
+        pixels[idx] = over_rounded(src, pixels[idx]);
+    }
 }
 
 /// Paints DirectWrite `NATURAL_SYMMETRIC` crisp static labels (Google Sans + MiSans) into `pixels`.

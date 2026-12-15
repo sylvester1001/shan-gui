@@ -12,13 +12,13 @@ use std::time::Instant;
 use super::primitive::{GlassControlGpu, UiRect};
 use super::spring::{Spring1D, lerp_f32};
 
-pub const TOGGLE_TRACK_W: f32 = 63.0;
-pub const TOGGLE_TRACK_H: f32 = 28.0;
+pub const TOGGLE_TRACK_W: f32 = 48.0;
+pub const TOGGLE_TRACK_H: f32 = 22.0;
 const TRACK_PAD: f32 = 2.0;
-const KNOB_W: f32 = 37.0;
-const KNOB_H: f32 = 24.0;
-const KNOB_TRAVEL: f32 = TOGGLE_TRACK_W - KNOB_W - TRACK_PAD * 2.0; // 22.0
-const LENS_SCALE: f32 = 1.62;
+const KNOB_W: f32 = 28.0;
+const KNOB_H: f32 = 18.0;
+const KNOB_TRAVEL: f32 = TOGGLE_TRACK_W - KNOB_W - TRACK_PAD * 2.0; // 16.0
+const LENS_SCALE: f32 = 1.56;
 const MAX_STRETCH: f32 = 0.045;
 const DRAG_THRESHOLD_PX: f32 = 3.0;
 const FLICK_SPEED_PX_PER_MS: f32 = 0.11;
@@ -56,6 +56,16 @@ impl GlassToggle {
             drag_start_pos: init,
             drag_target: init,
             samples: Vec::with_capacity(8),
+        }
+    }
+
+    pub fn set_checked_animated(&mut self, checked: bool) -> bool {
+        if self.checked != checked {
+            self.checked = checked;
+            self.crossing = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -238,19 +248,19 @@ impl GlassToggle {
             + (self.rect.x + TRACK_PAD + KNOB_W * 0.5 + pos_t * KNOB_TRAVEL) * scale;
         let cy = origin_phys.1 + self.rect.cy() * scale;
 
-        // Clear droplet optics (`shaders/glass_controls.hlsl`):
-        // - `optics.z` = outermost ~2.5dp meniscus inward bend (`6.8dp`)
+        // Clear droplet optics (`shaders/glass_controls.hlsl`), scaled proportionally for `48×22`:
+        // - `optics.z` = outermost meniscus inward bend (`5.3dp`)
         // - `optics.w` = interior 0.76x perspective shrink (`0.31`)
         GlassControlGpu {
             rect: [cx, cy, hw, hh],
             tint: [0.0, 0.0, 0.0, 0.0],
             frost_color: [1.0, 1.0, 1.0, frost],
-            optics: [0.0, 0.0, 6.8 * scale, 0.31],
+            optics: [0.0, 0.0, 5.3 * scale, 0.31],
             highlights: [
                 1.0,
                 0.0,
                 lerp_f32(0.16, 0.24, clear),
-                lerp_f32(1.5, 4.2, clear) * scale,
+                lerp_f32(1.2, 3.6, clear) * scale,
             ],
             meta: [1.0, 0.0, clear, 0.0],
         }

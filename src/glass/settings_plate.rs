@@ -1,14 +1,15 @@
-//! Single-HWND 3-pass D3D11 + DirectComposition Liquid Glass renderer for the Settings window.
+//! Single-HWND 4-pass D3D11 + DirectComposition renderer for the Settings window.
 //!
 //! Renders directly onto the Settings window's own `HWND` with a DXGI waitable swap chain
 //! (`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, `SetMaximumFrameLatency(1)`):
-//! - Pass 1:  `shaders/glass.hlsl` + `DualKawaseBlur` -> offscreen `window_rt`
-//! - Pass 2a: static `bg_overlay` (rasterized ONCE on open/theme change) -> `window_rt`
-//! - Pass 2b: GPU pill tracks (`shaders/glass_controls.hlsl`, `kind=3`) -> `window_rt`
-//! - Pass 3:  real 3D convex-dome Snell-refracting Liquid Glass controls (`kind=1`) reading
-//!            `window_rt` 1:1 razor-sharp -> `swap_chain`
+//! - Pass 1:  Pure solid Apple canvas (`kind=4` Obsidian Dark / Alabaster Light + 1px rim + shadow) -> `window_rt`
+//! - Pass 2a: Static typography & 1px hairlines (`bg_overlay`, rasterized once on open/theme) -> `window_rt`
+//! - Pass 2b: GPU Toggle tracks (`kind=3`) -> `window_rt`
+//! - Pass 3:  Real GPU Liquid Glass Buttons (`kind=0`) & Toggle droplets (`kind=1`) reading `window_rt` -> `swap_chain`
+//! - Pass 4:  GPU-scaled DirectWrite button labels (`fg_overlay`) -> `swap_chain`
 //!
-//! Allocates GPU resources strictly on demand when opened and tears everything down on close.
+//! Zero WGC desktop capture dependency and zero Kawase blur overhead -> 0ms instant open and
+//! zero drag latency while keeping true 144Hz Liquid Glass interactive controls.
 
 use std::time::Instant;
 
@@ -51,16 +52,13 @@ use windows::{
 use crate::{
     fs_watch::FileMtimeWatcher,
     glass::{
-        blur::DualKawaseBlur,
-        bridge::{PlateSlot, SettingsOverlayBitmap},
-        capture::DesktopCapture,
-        d3d::{D3DGlassRenderer, GlassParamsCb, PresentStatus},
-        params::GlassParams,
+        bridge::SettingsOverlayBitmap,
+        d3d::{D3DGlassRenderer, PresentStatus},
         shaders,
     },
     glass_ui::primitive::GlassControlGpu,
     layout::PhysRect,
-    theme::{GlassThemeKind, Material},
+    theme::GlassThemeKind,
     ui::settings::{SettingsMeta, clear_settings_if_dead, peek_settings_meta, step_settings_for_glass},
 };
 
@@ -247,17 +245,13 @@ pub struct SettingsGlass {
     window_rt_tex: Option<ID3D11Texture2D>,
     window_rt_rtv: Option<ID3D11RenderTargetView>,
     window_rt_srv: Option<ID3D11ShaderResourceView>,
-    glass_cb: Option<ID3D11Buffer>,
     _comp_target: Option<IDCompositionTarget>,
     _comp_visual: Option<IDCompositionVisual>,
     pipeline: Option<ControlsPipeline>,
-    blur: Option<DualKawaseBlur>,
     bg_overlay: Option<OverlayTex>,
     fg_overlay: Option<OverlayTex>,
     size: (u32, u32),
     dirty: bool,
-    blur_dirty: bool,
-    last_blur_radius: f32,
     hidden_for_minimize: bool,
     last_step: Option<Instant>,
 }
@@ -282,17 +276,13 @@ impl SettingsGlass {
             window_rt_tex: None,
             window_rt_rtv: None,
             window_rt_srv: None,
-            glass_cb: None,
             _comp_target: None,
             _comp_visual: None,
             pipeline: None,
-            blur: None,
             bg_overlay: None,
             fg_overlay: None,
             size: (0, 0),
             dirty: false,
-            blur_dirty: true,
-            last_blur_radius: -1.0,
             hidden_for_minimize: false,
             last_step: None,
         }
@@ -330,22 +320,21 @@ impl SettingsGlass {
         self.visible() && (self.dirty || self.is_animating())
     }
 
-    fn ready_to_draw(&self, capture: &DesktopCapture) -> bool {
+    fn ready_to_draw(&self) -> bool {
         self.visible()
             && self.swap_chain.is_some()
             && self.swap_rtv.is_some()
             && self.window_rt_rtv.is_some()
             && self.window_rt_srv.is_some()
             && self.pipeline.is_some()
-            && capture.plate_sources_for(PlateSlot::Settings).is_some()
     }
 
-    pub fn can_pace_vsync(&self, capture: &DesktopCapture) -> bool {
-        self.is_animating() && self.ready_to_draw(capture)
+    pub fn can_pace_vsync(&self) -> bool {
+        self.is_animating() && self.ready_to_draw()
     }
 
-    pub fn has_ready_render(&self, capture: &DesktopCapture) -> bool {
-        self.needs_redraw() && self.ready_to_draw(capture)
+    pub fn has_ready_render(&self) -> bool {
+        self.needs_redraw() && self.ready_to_draw()
     }
 
     pub fn poll_hot_reload(&mut self, renderer: &D3DGlassRenderer) -> bool {
@@ -360,10 +349,9 @@ impl SettingsGlass {
         }
     }
 
-    pub fn begin_frame(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
-        let meta = peek_settings_meta();
-        let Some(meta) = meta else {
-            self.teardown(renderer, capture);
+    pub fn begin_frame(&mut self, renderer: &D3DGlassRenderer) {
+        let Some(meta) = peek_settings_meta() else {
+            self.teardown(renderer);
             return;
         };
 
@@ -371,7 +359,7 @@ impl SettingsGlass {
         let alive = meta.hwnd_raw != 0 && unsafe { IsWindow(Some(hwnd)).as_bool() };
         if !alive {
             clear_settings_if_dead(meta.hwnd_raw);
-            self.teardown(renderer, capture);
+            self.teardown(renderer);
             return;
         }
 
@@ -380,16 +368,11 @@ impl SettingsGlass {
         let hwnd_changed = self.bound_hwnd != meta.hwnd_raw;
 
         if hwnd_changed {
-            if self.bound_hwnd != 0 {
-                crate::bar_windows::unregister_bar_hwnd(self.bound_hwnd);
-            }
-            crate::bar_windows::register_bar_hwnd(meta.hwnd_raw);
             self.bound_hwnd = meta.hwnd_raw;
             self._comp_target = None;
             self._comp_visual = None;
             self.bg_overlay = None;
             self.fg_overlay = None;
-            capture.refresh_popup_exclusion();
         }
 
         if self.pipeline.is_none() {
@@ -397,7 +380,7 @@ impl SettingsGlass {
                 Ok(p) => self.pipeline = Some(p),
                 Err(err) => {
                     log::warn!("[settings_glass] pipeline init failed: {err:#}");
-                    self.teardown(renderer, capture);
+                    self.teardown(renderer);
                     return;
                 }
             }
@@ -406,30 +389,23 @@ impl SettingsGlass {
         if hwnd_changed || self.size != (width, height) || self.swap_chain.is_none() {
             if let Err(err) = self.rebuild_surfaces(renderer, hwnd, width, height) {
                 log::warn!("[settings_glass] rebuild_surfaces failed: {err:#}");
-                self.teardown(renderer, capture);
+                self.teardown(renderer);
                 return;
             }
             self.size = (width, height);
-            self.blur_dirty = true;
             self.dirty = true;
         }
 
         let minimized = unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() };
         if minimized != self.hidden_for_minimize {
             self.hidden_for_minimize = minimized;
-            if minimized {
-                capture.set_plate_region_for(PlateSlot::Settings, None);
-            } else {
-                capture.set_plate_region_for(PlateSlot::Settings, Some(meta.plate));
+            if !minimized {
                 self.dirty = true;
-                self.blur_dirty = true;
             }
         }
 
         if !self.hidden_for_minimize && self.last_plate != Some(meta.plate) {
             self.last_plate = Some(meta.plate);
-            capture.set_plate_region_for(PlateSlot::Settings, Some(meta.plate));
-            self.blur_dirty = true;
             self.dirty = true;
         }
 
@@ -442,11 +418,10 @@ impl SettingsGlass {
         self.active_meta = Some(meta);
     }
 
-    pub fn teardown(&mut self, renderer: &D3DGlassRenderer, capture: &mut DesktopCapture) {
+    pub fn teardown(&mut self, renderer: &D3DGlassRenderer) {
         if self.bound_hwnd == 0 && self.active_meta.is_none() {
             return;
         }
-        capture.set_plate_region_for(PlateSlot::Settings, None);
         if let Some(visual) = self._comp_visual.as_ref() {
             unsafe {
                 let _ = visual.SetContent(None);
@@ -462,24 +437,15 @@ impl SettingsGlass {
         self.window_rt_srv = None;
         self.window_rt_rtv = None;
         self.window_rt_tex = None;
-        self.glass_cb = None;
-        self.blur = None;
         self.bg_overlay = None;
         self.fg_overlay = None;
         self.size = (0, 0);
         self.active_meta = None;
         self.last_plate = None;
+        self.bound_hwnd = 0;
         self.dirty = false;
-        self.blur_dirty = true;
-        self.last_blur_radius = -1.0;
         self.hidden_for_minimize = false;
         self.last_step = None;
-
-        if self.bound_hwnd != 0 {
-            crate::bar_windows::unregister_bar_hwnd(self.bound_hwnd);
-            self.bound_hwnd = 0;
-            capture.refresh_popup_exclusion();
-        }
     }
 
     fn rebuild_surfaces(
@@ -586,21 +552,6 @@ impl SettingsGlass {
                 comp.Commit()?;
             }
 
-            if self.glass_cb.is_none() {
-                let cb_desc = D3D11_BUFFER_DESC {
-                    ByteWidth: std::mem::size_of::<GlassParamsCb>() as u32,
-                    Usage: D3D11_USAGE_DYNAMIC,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                    ..Default::default()
-                };
-                let mut cb = None;
-                device
-                    .CreateBuffer(&cb_desc, None, Some(&mut cb))
-                    .context("settings glass cb")?;
-                self.glass_cb = cb;
-            }
-
             self.swap_chain = Some(swap_chain);
             self.swap_back = Some(swap_back);
             self.swap_rtv = swap_rtv;
@@ -615,13 +566,9 @@ impl SettingsGlass {
     pub fn draw(
         &mut self,
         renderer: &D3DGlassRenderer,
-        capture: &mut DesktopCapture,
-        base: &GlassParamsCb,
-        glass_params: &GlassParams,
         theme_kind: GlassThemeKind,
-        backdrop_updated: bool,
     ) -> Option<PresentStatus> {
-        if !self.ready_to_draw(capture) {
+        if !self.ready_to_draw() {
             return None;
         }
 
@@ -631,14 +578,14 @@ impl SettingsGlass {
             return None;
         }
 
-        // Step Toggle springs right after hardware VSync so every presented frame has exact dt.
+        // Step springs right after hardware VSync so every presented frame has exact dt.
         let now = Instant::now();
         let dt = self
             .last_step
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.033))
             .unwrap_or(1.0 / 144.0);
         let Some((frame, bg_bmp, fg_bmp)) = step_settings_for_glass(dt, theme_kind) else {
-            self.teardown(renderer, capture);
+            self.teardown(renderer);
             return None;
         };
         let was_animating = self.active_meta.is_some_and(|m| m.animating);
@@ -650,128 +597,51 @@ impl SettingsGlass {
         let sync_interval = if was_animating || frame.animating { 1 } else { 0 };
 
         if let Some(bg) = bg_bmp {
-            if let Err(err) = upload_overlay_tex(&renderer.device, &renderer.context, &mut self.bg_overlay, &bg) {
+            if let Err(err) =
+                upload_overlay_tex(&renderer.device, &renderer.context, &mut self.bg_overlay, &bg)
+            {
                 log::warn!("[settings_glass] bg upload failed: {err:#}");
             }
         }
         if let Some(fg) = fg_bmp {
-            if let Err(err) = upload_overlay_tex(&renderer.device, &renderer.context, &mut self.fg_overlay, &fg) {
+            if let Err(err) =
+                upload_overlay_tex(&renderer.device, &renderer.context, &mut self.fg_overlay, &fg)
+            {
                 log::warn!("[settings_glass] fg upload failed: {err:#}");
             }
         }
 
-        let (sharp_tex, sharp_srv, cap_rect) = {
-            let (tex, srv, r) = capture.plate_sources_for(PlateSlot::Settings)?;
-            (tex.clone(), srv.clone(), r)
-        };
         let (plate_w, plate_h) = self.size;
-        let cap_w = cap_rect.width().max(1) as u32;
-        let cap_h = cap_rect.height().max(1) as u32;
-
-        if let Some(blur) = self.blur.as_mut() {
-            if !blur.matches(cap_w, cap_h) {
-                if blur.resize(cap_w, cap_h, capture.tex_format()).is_err() {
-                    return None;
-                }
-                self.blur_dirty = true;
-            }
-        } else {
-            match DualKawaseBlur::new(
-                renderer.device.clone(),
-                renderer.context.clone(),
-                cap_w,
-                cap_h,
-                capture.tex_format(),
-            ) {
-                Ok(b) => {
-                    self.blur = Some(b);
-                    self.blur_dirty = true;
-                }
-                Err(err) => {
-                    log::warn!("[settings_glass] blur init failed: {err:?}");
-                    return None;
-                }
-            }
-        }
-
-        let material = settings_window_material(glass_params, theme_kind, frame.blur_logical);
-        let radius = (material.blur_radius * frame.scale.max(1.0)).max(2.0);
-        if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
-            self.blur_dirty = true;
-        }
-        let blur_srv = {
-            let blur = self.blur.as_mut()?;
-            if self.blur_dirty {
-                if let Err(err) = blur.run(
-                    &sharp_tex,
-                    &sharp_srv,
-                    capture.tex_format(),
-                    &renderer.sampler_clamp,
-                    &renderer.blend_state,
-                    radius,
-                ) {
-                    log::warn!("[settings_glass] blur run failed: {err:?}");
-                } else {
-                    self.blur_dirty = false;
-                    self.last_blur_radius = radius;
-                }
-            }
-            blur.output_srv().clone()
-        };
-
         let scale = frame.scale.max(1.0);
+        let is_light = theme_kind.uses_dark_ink();
+        let is_light_surface = if is_light { 1.0 } else { 0.0 };
+
         let content_cx =
             (frame.content.left + frame.content.right) as f32 * 0.5 - frame.plate.left as f32;
         let content_cy =
             (frame.content.top + frame.content.bottom) as f32 * 0.5 - frame.plate.top as f32;
-
-        let mut params = *base;
-        params.opacity = 1.0;
-        params.win_size = [plate_w as f32, plate_h as f32];
-        params.cap_origin = [
-            (frame.plate.left - cap_rect.left) as f32,
-            (frame.plate.top - cap_rect.top) as f32,
-        ];
-        params.cap_size = [cap_w as f32, cap_h as f32];
-        params.has_capture = 1.0;
-        params.debug_view = 0;
-        params.half_size = [
-            frame.content.width() as f32 * 0.5,
-            frame.content.height() as f32 * 0.5,
-        ];
-        params.corner_radius = (frame.corner_logical * scale)
-            .min(params.half_size[0])
-            .min(params.half_size[1])
+        let content_hw = (frame.content.width() as f32 * 0.5).max(1.0);
+        let content_hh = (frame.content.height() as f32 * 0.5).max(1.0);
+        let corner_px = (frame.corner_logical * scale)
+            .min(content_hw)
+            .min(content_hh)
             .max(1.0);
-        params.corner_power = 2.45;
-        params.center_offset = [
-            content_cx - plate_w as f32 * 0.5,
-            content_cy - plate_h as f32 * 0.5,
-        ];
-        params._pad0 = [0.0, 0.0];
-        params.dpi_scale = scale;
-        params.bezel = (material.refraction_px * scale).max(1.0);
-        params.bezel_height = (material.bezel_height * scale).max(1.0);
-        params.ior = material.lens_ior;
-        params.thickness = material.lens_depth * scale;
-        params.lens_sign = 1.0;
-        params.ca = material.ca;
-        params.sharp_mix = material.sharp_mix;
-        params.saturation = material.saturation;
-        params.brightness = material.brightness;
-        params.tint = material.tint;
-        params.light_dir = material.light_dir;
-        params.rim_width = (material.rim_width * scale).max(1.0);
-        params.spec_power = material.spec_power;
-        params.rim_intensity = material.rim_intensity;
-        params.inner_glow = material.inner_glow;
-        params.shadow_sigma = material.shadow_sigma * scale;
-        params.shadow_alpha = material.shadow_alpha;
-        params.shadow_offset_y = material.shadow_offset_y * scale;
-        params.sheen_alpha = material.sheen;
-        params.style_clear = material.style_clear;
-        params.noise = material.noise;
-        params.legibility_mode = material.legibility_mode;
+
+        // Pure solid Apple surface (Obsidian Dark `#161618` / Alabaster Light `#F8F8FA`)
+        // with crisp 1px outer border and soft floating shadow.
+        let (canvas_rgb, border_rgba, shadow_alpha, shadow_off_y) = if is_light {
+            ([0.973, 0.973, 0.980, 1.0], [0.0, 0.0, 0.0, 0.08], 0.16, 6.0)
+        } else {
+            ([0.086, 0.086, 0.094, 1.0], [1.0, 1.0, 1.0, 0.10], 0.34, 8.0)
+        };
+        let canvas_item = [GlassControlGpu {
+            rect: [content_cx, content_cy, content_hw, content_hh],
+            tint: canvas_rgb,
+            frost_color: border_rgba,
+            optics: [corner_px, 2.45, 16.0 * scale, 0.0],
+            highlights: [0.0, 0.0, shadow_alpha, shadow_off_y * scale],
+            meta: [4.0, 0.0, 0.0, 0.0],
+        }];
 
         let (swap_chain, swap_back, swap_rtv) = (
             self.swap_chain.as_ref()?,
@@ -783,7 +653,6 @@ impl SettingsGlass {
             self.window_rt_rtv.as_ref()?,
             self.window_rt_srv.as_ref()?,
         );
-        let glass_cb = self.glass_cb.as_ref()?;
         let pipe = self.pipeline.as_ref()?;
         let ctx = &renderer.context;
 
@@ -799,39 +668,28 @@ impl SettingsGlass {
             (frame.content.left - frame.plate.left) as f32,
             (frame.content.top - frame.plate.top) as f32,
         ];
-        let is_light_surface = if theme_kind.uses_dark_ink() { 1.0 } else { 0.0 };
 
         unsafe {
-            // === PASS 1: Frosted Liquid Glass window backdrop -> `window_rt` ===
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if ctx
-                .Map(glass_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .is_err()
-            {
-                return None;
-            }
-            std::ptr::copy_nonoverlapping(
-                &params as *const GlassParamsCb,
-                mapped.pData as *mut GlassParamsCb,
-                1,
-            );
-            ctx.Unmap(glass_cb, 0);
-
+            // === PASS 1: Pure solid Apple squircle canvas + outer shadow -> `window_rt` ===
             ctx.ClearRenderTargetView(window_rt_rtv, &[0.0, 0.0, 0.0, 0.0]);
             ctx.OMSetRenderTargets(Some(&[Some(window_rt_rtv.clone())]), None);
-            ctx.OMSetBlendState(&renderer.blend_state, None, 0xFFFF_FFFF);
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None);
-            ctx.VSSetShader(&renderer.vs, None);
-            ctx.PSSetShader(&renderer.ps, None);
-            ctx.PSSetConstantBuffers(0, Some(&[Some(glass_cb.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv), Some(blur_srv)]));
-            ctx.PSSetSamplers(0, Some(&[Some(renderer.sampler_clamp.clone())]));
-            ctx.Draw(3, 0);
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            draw_controls_batch(
+                ctx,
+                pipe,
+                &renderer.sampler_clamp,
+                None,
+                plate_w as f32,
+                plate_h as f32,
+                frame.cursor_px,
+                scale,
+                is_light_surface,
+                &canvas_item,
+            );
 
-            // === PASS 2a: Static background card & labels -> `window_rt` ===
+            // === PASS 2a: Static typography & 1px hairlines -> `window_rt` ===
             if let Some(bg) = self.bg_overlay.as_ref() {
                 blit_overlay(
                     ctx,
@@ -846,7 +704,7 @@ impl SettingsGlass {
                 );
             }
 
-            // === PASS 2b: GPU pill tracks -> `window_rt` (0ms CPU, refracted by Pass 3!) ===
+            // === PASS 2b: GPU Toggle tracks -> `window_rt` (refracted by Pass 3!) ===
             if !frame.tracks.is_empty() {
                 draw_controls_batch(
                     ctx,
@@ -867,7 +725,7 @@ impl SettingsGlass {
             ctx.CopyResource(swap_back, window_rt_tex);
             ctx.OMSetRenderTargets(Some(&[Some(swap_rtv.clone())]), None);
 
-            // === PASS 3: Real 3D convex-dome Snell-refracting Liquid Glass controls -> `swap_chain` ===
+            // === PASS 3: Liquid Glass Buttons & Toggle droplets -> `swap_chain` ===
             if !frame.controls.is_empty() {
                 draw_controls_batch(
                     ctx,
@@ -883,7 +741,7 @@ impl SettingsGlass {
                 );
             }
 
-            // === PASS 4: GPU-scaled button text quads sampled from static `fg_overlay` -> `swap_chain` ===
+            // === PASS 4: GPU-scaled button text quads -> `swap_chain` ===
             if let Some(fg) = self.fg_overlay.as_ref() {
                 for quad in &frame.fg_quads {
                     blit_overlay(
@@ -1100,43 +958,4 @@ fn upload_overlay_tex(
         });
     }
     Ok(())
-}
-
-fn settings_window_material(
-    glass_params: &GlassParams,
-    theme_kind: GlassThemeKind,
-    blur_logical: f32,
-) -> Material {
-    let base = crate::theme::menu_material(theme_kind);
-    let mut m = glass_params.resolve_menu_material(theme_kind, &base);
-    m.blur_radius = blur_logical.clamp(6.0, 32.0);
-    m.refraction_px = 14.0;
-    m.bezel_height = 14.0;
-    m.lens_depth = 34.0;
-    m.sharp_mix = 0.14;
-    m.ca = 0.03;
-    m.shadow_sigma = 14.0;
-    m.shadow_alpha = 0.24;
-    m.shadow_offset_y = 6.0;
-    match theme_kind {
-        GlassThemeKind::DarkSmoked => {
-            m.tint = [0.03, 0.04, 0.06, 0.38];
-            m.rim_intensity = 0.56;
-            m.sheen = 0.05;
-            m.saturation = 1.38;
-        }
-        GlassThemeKind::Frost => {
-            m.tint = [0.95, 0.97, 1.0, 0.52];
-            m.rim_intensity = 0.60;
-            m.sheen = 0.14;
-            m.saturation = 1.25;
-        }
-        GlassThemeKind::Clear => {
-            m.tint = [0.08, 0.11, 0.16, 0.28];
-            m.rim_intensity = 0.58;
-            m.sheen = 0.10;
-            m.saturation = 1.35;
-        }
-    }
-    m
 }

@@ -26,16 +26,6 @@ pub fn register_bar_hwnd(hwnd_raw: isize) {
     }
 }
 
-/// Removes a closed/temporary window (such as the Settings window) from capture exclusion.
-#[cfg(windows)]
-pub fn unregister_bar_hwnd(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    let mut hwnds = BAR_HWNDS.lock().unwrap_or_else(|err| err.into_inner());
-    hwnds.retain(|&raw| raw != hwnd_raw);
-}
-
 #[cfg(windows)]
 pub fn bar_hwnds() -> Vec<HWND> {
     let hwnds = BAR_HWNDS.lock().unwrap_or_else(|err| err.into_inner());

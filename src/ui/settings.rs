@@ -1,11 +1,13 @@
-//! Single-HWND native Win32 + D3D11 Liquid Glass component test window (Toggle + Button).
+//! Single-HWND native Win32 + D3D11 Settings window for ShanGui (山鬼).
 //!
-//! Zero `WM_TIMER`, zero per-frame CPU rasterization:
-//! - `glass-settings-host` thread handles Win32 input & window dragging only (~5µs per event).
-//! - The D3D11 glass thread calls [`step_settings_for_glass`] right after hardware VSync
-//!   `wait_for_frame()`, stepping all Toggle + Button springs at true monitor refresh rate
-//!   and rendering GPU tracks (Pass 2b), Liquid Glass controls (Pass 3), and GPU-scaled button
-//!   text quads (Pass 4) with 0ms CPU overhead during interaction.
+//! Design principles:
+//! - Pure solid Apple canvas (Obsidian Dark `#161618` / Alabaster Light `#F8F8FA`), zero muddy
+//!   frosted blur, zero WGC capture lag, zero nested cards.
+//! - Crisp 8dp layout grid with generous breathing room, 1px hairline row dividers, large
+//!   top-left `设置` header, single circular Liquid Glass close button `×`, compact `48×22`
+//!   Liquid Glass Toggles, and mini-bar Liquid Glass Buttons.
+//! - Live two-way binding to `config.toml` (theme, Search button, Task View button, Open Config
+//!   Folder, Reset to Defaults) at true 144Hz VSync with 0ms CPU overhead during animation.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -37,6 +39,7 @@ use windows::{
 };
 
 use crate::{
+    config::{BarConfig, ThemeMode},
     glass::{
         bridge::{self, SettingsOverlayBitmap, SettingsSurfaceFrame},
         settings_plate::SETTINGS_SHADOW_PAD_LOGICAL,
@@ -44,26 +47,35 @@ use crate::{
     glass_ui::{
         button::{GlassButton, GlassButtonTone},
         primitive::{UiLabelPaint, UiRect},
-        raster::{paint_card, paint_labels},
+        raster::{paint_divider, paint_labels},
         toggle::{GlassToggle, TOGGLE_TRACK_H, TOGGLE_TRACK_W},
     },
     layout::PhysRect,
-    theme::GlassThemeKind,
+    taskbar::menu::mark_bar_config_dirty,
+    theme::{GlassThemeKind, resolve_glass_theme},
 };
 
-const CONTENT_W_LOGICAL: f32 = 420.0;
-const CONTENT_H_LOGICAL: f32 = 276.0;
+const CONTENT_W_LOGICAL: f32 = 460.0;
+const CONTENT_H_LOGICAL: f32 = 408.0;
 const CORNER_LOGICAL: f32 = 26.0;
-const TITLEBAR_H_LOGICAL: f32 = 46.0;
-const BLUR_DEFAULT_LOGICAL: f32 = 16.0;
+const MARGIN_X: f32 = 24.0;
+const TITLEBAR_DRAG_H: f32 = 64.0;
 const VK_ESCAPE: usize = 0x1B;
 
 const WM_APP_OPEN: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+// Control IDs
 const BTN_CLOSE: usize = 1;
-const BTN_NEUTRAL: usize = 2;
-const BTN_ACCENT: usize = 3;
+const BTN_THEME_SYSTEM: usize = 10;
+const BTN_THEME_CLEAR: usize = 11;
+const BTN_THEME_DARK: usize = 12;
+const BTN_THEME_FROST: usize = 13;
+const BTN_OPEN_CONFIG_DIR: usize = 20;
+const BTN_RESET_DEFAULTS: usize = 21;
+
+const TOGGLE_SEARCH_IDX: usize = 0;
+const TOGGLE_TASK_VIEW_IDX: usize = 1;
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static SETTINGS_MODEL: Mutex<Option<SettingsModel>> = Mutex::new(None);
@@ -85,7 +97,8 @@ struct SettingsModel {
     content_h_phys: i32,
     plate: PhysRect,
     content: PhysRect,
-    toggle: GlassToggle,
+    config: BarConfig,
+    toggles: [GlassToggle; 2],
     buttons: Vec<GlassButton>,
     cursor_local_log: [f32; 2],
     last_woke_cursor_log: [f32; 2],
@@ -104,33 +117,17 @@ impl SettingsModel {
         let pad_phys = (SETTINGS_SHADOW_PAD_LOGICAL * scale).round() as i32;
         let content_w_phys = (CONTENT_W_LOGICAL * scale).round() as i32;
         let content_h_phys = (CONTENT_H_LOGICAL * scale).round() as i32;
+        let config = BarConfig::load_or_default(crate::paths::config_file_path());
 
-        let toggle_x = (CONTENT_W_LOGICAL - TOGGLE_TRACK_W) * 0.5;
-        let toggle_y = 92.0 + (44.0 - TOGGLE_TRACK_H) * 0.5;
-
-        let buttons = vec![
-            // Compact circular top-right glass close button (`26×26`)
-            GlassButton::new(
-                BTN_CLOSE,
-                UiRect::new(CONTENT_W_LOGICAL - 40.0, 11.0, 26.0, 26.0),
-                "×",
-                GlassButtonTone::WindowClose,
-            ),
-            // Compact transparent neutral Liquid Glass pill button (`92×30`)
-            GlassButton::new(
-                BTN_NEUTRAL,
-                UiRect::new(112.0, 204.0, 92.0, 30.0),
-                "玻璃按钮",
-                GlassButtonTone::Neutral,
-            ),
-            // Compact translucent colored Liquid Glass primary button (`78×30`)
-            GlassButton::new(
-                BTN_ACCENT,
-                UiRect::new(220.0, 204.0, 78.0, 30.0),
-                "完成",
-                GlassButtonTone::Accent,
-            ),
+        let toggle_x = CONTENT_W_LOGICAL - MARGIN_X - TOGGLE_TRACK_W;
+        let row1_y = 184.0 + (46.0 - TOGGLE_TRACK_H) * 0.5;
+        let row2_y = 231.0 + (46.0 - TOGGLE_TRACK_H) * 0.5;
+        let toggles = [
+            GlassToggle::new(toggle_x, row1_y, config.show_search_button),
+            GlassToggle::new(toggle_x, row2_y, config.show_task_view_button),
         ];
+
+        let buttons = build_buttons(config.theme);
 
         Self {
             hwnd_raw: hwnd.0 as isize,
@@ -140,7 +137,8 @@ impl SettingsModel {
             content_h_phys,
             plate,
             content,
-            toggle: GlassToggle::new(toggle_x, toggle_y, true),
+            config,
+            toggles,
             buttons,
             cursor_local_log: [-1000.0, -1000.0],
             last_woke_cursor_log: [-1000.0, -1000.0],
@@ -156,7 +154,64 @@ impl SettingsModel {
 
     fn hit_any_control(&self, lx: f32, ly: f32) -> bool {
         self.buttons.iter().any(|b| b.rect.contains(lx, ly))
-            || self.toggle.hit_rect().contains(lx, ly)
+            || self.toggles.iter().any(|t| t.hit_rect().contains(lx, ly))
+    }
+
+    fn sync_theme_buttons(&mut self) {
+        for b in &mut self.buttons {
+            let target = match b.id {
+                BTN_THEME_SYSTEM => Some(ThemeMode::System),
+                BTN_THEME_CLEAR => Some(ThemeMode::Clear),
+                BTN_THEME_DARK => Some(ThemeMode::Dark),
+                BTN_THEME_FROST => Some(ThemeMode::Frost),
+                _ => None,
+            };
+            if let Some(mode) = target {
+                b.tone = if self.config.theme == mode {
+                    GlassButtonTone::Accent
+                } else {
+                    GlassButtonTone::Neutral
+                };
+            }
+        }
+        self.fg_dirty = true;
+    }
+
+    fn save_config(&self) {
+        let path = crate::paths::config_file_path();
+        if let Err(err) = self.config.save(&path) {
+            log::warn!("[settings] save failed: {err}");
+        } else {
+            mark_bar_config_dirty();
+        }
+    }
+
+    fn apply_theme(&mut self, mode: ThemeMode) {
+        if self.config.theme == mode {
+            return;
+        }
+        self.config.theme = mode;
+        self.save_config();
+        self.sync_theme_buttons();
+        let sys_light = crate::taskbar::tasks::system_uses_light_theme();
+        let resolved = resolve_glass_theme(mode, sys_light);
+        bridge::publish_theme(resolved);
+        self.dirty = true;
+    }
+
+    fn reset_defaults(&mut self) {
+        let def = BarConfig::default();
+        self.config.theme = def.theme;
+        self.config.show_search_button = def.show_search_button;
+        self.config.show_task_view_button = def.show_task_view_button;
+        self.save_config();
+        self.sync_theme_buttons();
+        self.toggles[TOGGLE_SEARCH_IDX].set_checked_animated(def.show_search_button);
+        self.toggles[TOGGLE_TASK_VIEW_IDX].set_checked_animated(def.show_task_view_button);
+        let sys_light = crate::taskbar::tasks::system_uses_light_theme();
+        bridge::publish_theme(resolve_glass_theme(def.theme, sys_light));
+        self.animating = true;
+        self.dirty = true;
     }
 
     fn update_rect(&mut self, wr: RECT) {
@@ -184,56 +239,90 @@ impl SettingsModel {
         let h = self.content_h_phys.max(1);
         let mut pixels = vec![0u32; (w * h) as usize];
 
-        let card_bg = if is_light { 0xffffff48 } else { 0xffffff10 };
-        let title_col = if is_light { 0x14161aff } else { 0xf8fafcff };
-        let sub_col = if is_light { 0x4b5563cc } else { 0xcbd5e1aa };
+        let primary_col = if is_light { 0x111318ff } else { 0xf5f6f8ff };
+        let section_col = if is_light { 0x6b7280ff } else { 0x8e929eff };
+        let divider_col = if is_light { 0x00000014 } else { 0xffffff14 };
 
-        paint_card(
+        // Crisp 1px hairline dividers between rows & sections (zero cards, zero boxes!).
+        paint_divider(
             &mut pixels,
             w,
             h,
-            UiRect::new(20.0, 52.0, CONTENT_W_LOGICAL - 40.0, 100.0),
-            18.0,
-            card_bg,
+            MARGIN_X,
+            CONTENT_W_LOGICAL - MARGIN_X,
+            230.0,
+            divider_col,
             self.scale,
         );
-        paint_card(
+        paint_divider(
             &mut pixels,
             w,
             h,
-            UiRect::new(20.0, 164.0, CONTENT_W_LOGICAL - 40.0, 92.0),
-            18.0,
-            card_bg,
+            MARGIN_X,
+            CONTENT_W_LOGICAL - MARGIN_X,
+            277.0,
+            divider_col,
             self.scale,
         );
 
         let labels = [
+            // Large clean top-left page title ("设置")
             UiLabelPaint {
-                text: "山鬼 · Liquid Glass 组件测试".into(),
-                rect: UiRect::new(22.0, 13.0, 300.0, 22.0),
-                font_px: 13.5,
+                text: "设置".into(),
+                rect: UiRect::new(MARGIN_X, 20.0, 200.0, 30.0),
+                font_px: 22.0,
+                latin_weight: 700,
+                cjk_weight: 600,
+                color: primary_col,
+                centered: false,
+            },
+            // Section 1: 外观
+            UiLabelPaint {
+                text: "外观".into(),
+                rect: UiRect::new(MARGIN_X, 74.0, 200.0, 16.0),
+                font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
-                color: title_col,
+                color: section_col,
+                centered: false,
+            },
+            // Section 2: 任务栏
+            UiLabelPaint {
+                text: "任务栏".into(),
+                rect: UiRect::new(MARGIN_X, 160.0, 200.0, 16.0),
+                font_px: 11.5,
+                latin_weight: 600,
+                cjk_weight: 500,
+                color: section_col,
                 centered: false,
             },
             UiLabelPaint {
-                text: "Toggle（点击 / 按住 / 拖动 / 轻扫）".into(),
-                rect: UiRect::new(20.0, 62.0, CONTENT_W_LOGICAL - 40.0, 18.0),
-                font_px: 12.0,
+                text: "显示搜索按钮".into(),
+                rect: UiRect::new(MARGIN_X, 184.0, 320.0, 46.0),
+                font_px: 13.5,
                 latin_weight: 500,
                 cjk_weight: 400,
-                color: sub_col,
-                centered: true,
+                color: primary_col,
+                centered: false,
             },
             UiLabelPaint {
-                text: "Button（透明玻璃 / 彩色玻璃 / 右上角圆形）".into(),
-                rect: UiRect::new(20.0, 173.0, CONTENT_W_LOGICAL - 40.0, 18.0),
-                font_px: 12.0,
+                text: "显示任务视图按钮".into(),
+                rect: UiRect::new(MARGIN_X, 231.0, 320.0, 46.0),
+                font_px: 13.5,
                 latin_weight: 500,
                 cjk_weight: 400,
-                color: sub_col,
-                centered: true,
+                color: primary_col,
+                centered: false,
+            },
+            // Section 3: 配置
+            UiLabelPaint {
+                text: "配置".into(),
+                rect: UiRect::new(MARGIN_X, 304.0, 200.0, 16.0),
+                font_px: 11.5,
+                latin_weight: 600,
+                cjk_weight: 500,
+                color: section_col,
+                centered: false,
             },
         ];
         paint_labels(&mut pixels, w, h, &labels, self.scale);
@@ -261,6 +350,76 @@ impl SettingsModel {
             pixels,
         }
     }
+}
+
+fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
+    let theme_tone = |m: ThemeMode| {
+        if active_theme == m {
+            GlassButtonTone::Accent
+        } else {
+            GlassButtonTone::Neutral
+        }
+    };
+    // 4 equal-width theme buttons aligned to `[MARGIN_X .. CONTENT_W - MARGIN_X]` (`412dp`):
+    // 4 * 95.5 + 3 * 10.0 = 412.0dp
+    let btn_w = 95.5;
+    let gap = 10.0;
+    let y_theme = 100.0;
+    let y_actions = 330.0;
+
+    vec![
+        // Single top-right circular Liquid Glass close button (`26×26`, aligned to "设置")
+        GlassButton::new(
+            BTN_CLOSE,
+            UiRect::new(CONTENT_W_LOGICAL - MARGIN_X - 26.0, 22.0, 26.0, 26.0),
+            "×",
+            GlassButtonTone::WindowClose,
+        ),
+        // Section 1: 4-way Liquid Glass theme selector
+        GlassButton::new(
+            BTN_THEME_SYSTEM,
+            UiRect::new(MARGIN_X, y_theme, btn_w, 32.0),
+            "跟随系统",
+            theme_tone(ThemeMode::System),
+        ),
+        GlassButton::new(
+            BTN_THEME_CLEAR,
+            UiRect::new(MARGIN_X + (btn_w + gap), y_theme, btn_w, 32.0),
+            "通透",
+            theme_tone(ThemeMode::Clear),
+        ),
+        GlassButton::new(
+            BTN_THEME_DARK,
+            UiRect::new(MARGIN_X + (btn_w + gap) * 2.0, y_theme, btn_w, 32.0),
+            "暗黑",
+            theme_tone(ThemeMode::Dark),
+        ),
+        GlassButton::new(
+            BTN_THEME_FROST,
+            UiRect::new(MARGIN_X + (btn_w + gap) * 3.0, y_theme, btn_w, 32.0),
+            "磨砂",
+            theme_tone(ThemeMode::Frost),
+        ),
+        // Section 3: Practical config actions
+        GlassButton::new(
+            BTN_OPEN_CONFIG_DIR,
+            UiRect::new(MARGIN_X, y_actions, 114.0, 32.0),
+            "打开配置目录",
+            GlassButtonTone::Neutral,
+        ),
+        GlassButton::new(
+            BTN_RESET_DEFAULTS,
+            UiRect::new(MARGIN_X + 126.0, y_actions, 88.0, 32.0),
+            "恢复默认",
+            GlassButtonTone::Neutral,
+        ),
+    ]
+}
+
+fn open_config_directory() {
+    let dir = crate::paths::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
 }
 
 /// Non-stepping snapshot for `SettingsGlass::begin_frame`.
@@ -295,7 +454,10 @@ pub(crate) fn step_settings_for_glass(
     let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let m = guard.as_mut()?;
 
-    let mut still_moving = m.toggle.tick_dt(dt);
+    let mut still_moving = false;
+    for t in &mut m.toggles {
+        still_moving |= t.tick_dt(dt);
+    }
     for b in &mut m.buttons {
         still_moving |= b.tick_dt(dt);
     }
@@ -326,13 +488,19 @@ pub(crate) fn step_settings_for_glass(
 
     let origin_phys = (m.pad_phys as f32, m.pad_phys as f32);
     let fg_size_phys = (m.content_w_phys as f32, m.content_h_phys as f32);
-    let mut controls = Vec::with_capacity(m.buttons.len() + 1);
+
+    let mut tracks = Vec::with_capacity(m.toggles.len());
+    let mut controls = Vec::with_capacity(m.buttons.len() + m.toggles.len());
     let mut fg_quads = Vec::with_capacity(m.buttons.len());
+
     for b in &m.buttons {
         controls.push(b.to_gpu(origin_phys, m.scale, is_light));
         fg_quads.push(b.to_label_quad(origin_phys, m.scale, fg_size_phys));
     }
-    controls.push(m.toggle.to_droplet_gpu(origin_phys, m.scale));
+    for t in &m.toggles {
+        tracks.push(t.to_track_gpu(origin_phys, m.scale, is_light));
+        controls.push(t.to_droplet_gpu(origin_phys, m.scale));
+    }
 
     let cursor_px = [
         origin_phys.0 + m.cursor_local_log[0] * m.scale,
@@ -343,11 +511,10 @@ pub(crate) fn step_settings_for_glass(
         content: m.content,
         plate: m.plate,
         corner_logical: CORNER_LOGICAL,
-        blur_logical: BLUR_DEFAULT_LOGICAL,
         scale: m.scale,
         cursor_px,
         animating: still_moving,
-        tracks: vec![m.toggle.to_track_gpu(origin_phys, m.scale, is_light)],
+        tracks,
         controls,
         fg_quads,
     };
@@ -365,7 +532,7 @@ pub(super) fn sync_theme(_is_light: bool, _cx: &mut gpui::App) {
     }
 }
 
-/// Opens the native Liquid Glass component test window, or restores and focuses it if open.
+/// Opens the native Settings window, or restores and focuses it if already open.
 pub(super) fn open_or_focus(_cx: &mut gpui::App) {
     let Some(host) = ensure_host_hwnd() else {
         return;
@@ -597,7 +764,7 @@ unsafe extern "system" fn window_wndproc(
                 let ly = (sy - m.content.top) as f32 / m.scale;
                 if lx < 0.0 || ly < 0.0 || lx > CONTENT_W_LOGICAL || ly > CONTENT_H_LOGICAL {
                     HTTRANSPARENT as u32
-                } else if ly <= TITLEBAR_H_LOGICAL && !m.hit_any_control(lx, ly) {
+                } else if ly <= TITLEBAR_DRAG_H && !m.hit_any_control(lx, ly) {
                     HTCAPTION
                 } else {
                     HTCLIENT
@@ -634,8 +801,13 @@ unsafe extern "system" fn window_wndproc(
                         break;
                     }
                 }
-                if !hit && m.toggle.on_pointer_down(lx, ly) {
-                    hit = true;
+                if !hit {
+                    for t in &mut m.toggles {
+                        if t.on_pointer_down(lx, ly) {
+                            hit = true;
+                            break;
+                        }
+                    }
                 }
                 if hit {
                     m.animating = true;
@@ -678,11 +850,12 @@ unsafe extern "system" fn window_wndproc(
                     }
                     any_hovered |= b.is_hovered();
                 }
-                if m.toggle.on_pointer_move(lx) {
-                    changed = true;
+                for t in &mut m.toggles {
+                    if t.on_pointer_move(lx) {
+                        changed = true;
+                    }
                 }
 
-                // Only wake glass thread for cursor-following shimmer when cursor moved >= 1.5dp inside a hovered button.
                 let dx = lx - m.last_woke_cursor_log[0];
                 let dy = ly - m.last_woke_cursor_log[1];
                 let moved_enough = any_hovered && (dx * dx + dy * dy) >= 2.25;
@@ -749,7 +922,7 @@ unsafe extern "system" fn window_wndproc(
                 let _ = ReleaseCapture();
             }
             let (cx, cy) = lparam_to_client(lparam);
-            let (should_close, woke) = {
+            let (should_close, open_dir, woke) = {
                 let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(m) = guard.as_mut() else {
                     return LRESULT(0);
@@ -764,11 +937,37 @@ unsafe extern "system" fn window_wndproc(
                         clicked_id = Some(b.id);
                     }
                 }
-                let _ = m.toggle.on_pointer_up(lx);
+                if let Some(val) = m.toggles[TOGGLE_SEARCH_IDX].on_pointer_up(lx) {
+                    m.config.show_search_button = val;
+                    m.save_config();
+                }
+                if let Some(val) = m.toggles[TOGGLE_TASK_VIEW_IDX].on_pointer_up(lx) {
+                    m.config.show_task_view_button = val;
+                    m.save_config();
+                }
+
+                let mut should_close = false;
+                let mut open_dir = false;
+                if let Some(bid) = clicked_id {
+                    match bid {
+                        BTN_CLOSE => should_close = true,
+                        BTN_THEME_SYSTEM => m.apply_theme(ThemeMode::System),
+                        BTN_THEME_CLEAR => m.apply_theme(ThemeMode::Clear),
+                        BTN_THEME_DARK => m.apply_theme(ThemeMode::Dark),
+                        BTN_THEME_FROST => m.apply_theme(ThemeMode::Frost),
+                        BTN_OPEN_CONFIG_DIR => open_dir = true,
+                        BTN_RESET_DEFAULTS => m.reset_defaults(),
+                        _ => {}
+                    }
+                }
+
                 m.animating = true;
                 m.dirty = true;
-                (clicked_id == Some(BTN_CLOSE), true)
+                (should_close, open_dir, true)
             };
+            if open_dir {
+                open_config_directory();
+            }
             if should_close {
                 unsafe {
                     let _ = DestroyWindow(hwnd);

@@ -170,53 +170,63 @@ impl GlassButton {
         let (tint, is_accent, rim_intensity) = match self.tone {
             GlassButtonTone::Neutral => {
                 if is_light_surface {
-                    ([1.0, 1.0, 1.0, lerp_f32(0.32, 0.44, h)], 0.0, 0.58)
+                    ([1.0, 1.0, 1.0, lerp_f32(0.82, 0.94, h)], 0.0, 0.56)
                 } else {
-                    ([1.0, 1.0, 1.0, lerp_f32(0.06, 0.10, h)], 0.0, 0.55)
+                    ([1.0, 1.0, 1.0, lerp_f32(0.075, 0.125, h)], 0.0, 0.54)
                 }
             }
             GlassButtonTone::Accent => {
                 if is_light_surface {
-                    ([0.34, 0.54, 1.0, lerp_f32(0.32, 0.40, h)], 1.0, 0.60)
+                    ([0.32, 0.54, 1.0, lerp_f32(0.32, 0.40, h)], 1.0, 0.58)
                 } else {
-                    ([0.10, 0.52, 1.0, lerp_f32(0.42, 0.52, h)], 1.0, 0.60)
+                    ([0.08, 0.50, 1.0, lerp_f32(0.50, 0.60, h)], 1.0, 0.60)
                 }
             }
             GlassButtonTone::WindowControl => {
                 if is_light_surface {
-                    ([1.0, 1.0, 1.0, lerp_f32(0.32, 0.46, h)], 0.0, 0.56)
+                    ([1.0, 1.0, 1.0, lerp_f32(0.80, 0.92, h)], 0.0, 0.54)
                 } else {
-                    ([1.0, 1.0, 1.0, lerp_f32(0.06, 0.12, h)], 0.0, 0.54)
+                    ([1.0, 1.0, 1.0, lerp_f32(0.075, 0.13, h)], 0.0, 0.52)
                 }
             }
             GlassButtonTone::WindowClose => {
                 let active = h.max(glow);
                 (
                     [
-                        lerp_f32(1.0, 0.95, active),
+                        lerp_f32(1.0, 0.94, active),
                         lerp_f32(1.0, 0.25, active),
                         lerp_f32(1.0, 0.28, active),
-                        lerp_f32(if is_light_surface { 0.32 } else { 0.06 }, 0.56, active),
+                        lerp_f32(if is_light_surface { 0.80 } else { 0.075 }, 0.64, active),
                     ],
                     active,
-                    0.56,
+                    0.54,
                 )
             }
         };
 
-        // Mini taskbar `GlassParams` scaled proportionally from 48dp bar -> ~30dp button:
-        // `(bezel, bezel_height, thickness, ca)`
-        let bezel = (hh * 0.66).clamp(7.5 * scale, 11.0 * scale);
+        // Mini taskbar `GlassParams` scaled proportionally from 48dp bar -> ~32dp button:
+        // `(bezel, bezel_height, thickness, ca)`; refined macOS continuous squircle radius (`9.5dp`)
+        // for standard buttons, full circle (`hh`) for square window control buttons.
+        let is_circle = matches!(
+            self.tone,
+            GlassButtonTone::WindowControl | GlassButtonTone::WindowClose
+        );
+        let corner_r = if is_circle {
+            hh
+        } else {
+            (13.0 * s * scale).min(hh).max(1.0)
+        };
+        let bezel = (hh * 0.60).clamp(7.0 * scale, 10.0 * scale);
         let bezel_height = bezel * 1.12;
-        let thickness = (hh * 2.2).clamp(24.0 * scale, 36.0 * scale);
+        let thickness = (hh * 2.0).clamp(22.0 * scale, 32.0 * scale);
         GlassControlGpu {
             rect: [cx, cy, hw, hh],
             tint,
             // For `kind == 0`: `(press_origin_px.x, press_origin_px.y, glow, is_accent)`
             frost_color: [press_px[0], press_px[1], glow, is_accent],
-            optics: [bezel, bezel_height, thickness, 0.045],
+            optics: [bezel, bezel_height, thickness, 0.04],
             highlights: [rim_intensity, glow, 0.0, 0.0],
-            meta: [0.0, h, p_pos, 0.0],
+            meta: [0.0, h, p_pos, corner_r],
         }
     }
 

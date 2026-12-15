@@ -410,7 +410,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
         menu_plate.begin_frame(&renderer, &mut capture);
         sub_plate.begin_frame(&renderer, &mut capture);
-        settings_glass.begin_frame(&renderer, &mut capture);
+        settings_glass.begin_frame(&renderer);
         let menu_fading = menu_plate.is_fading() || sub_plate.is_fading();
         let menu_active = menu_fading
             || menu_plate.needs_redraw()
@@ -455,7 +455,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let pre_cap_clock = select_frame_clock(
             menu_plate.can_pace_vsync(&capture)
                 || sub_plate.can_pace_vsync(&capture)
-                || settings_glass.can_pace_vsync(&capture),
+                || settings_glass.can_pace_vsync(),
             fx_active,
         );
         let bar_immediate_render = !rendered_initial
@@ -470,7 +470,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     || fx_shader_changed));
         let has_immediate_render = menu_plate.has_ready_render(&capture)
             || sub_plate.has_ready_render(&capture)
-            || settings_glass.has_ready_render(&capture)
+            || settings_glass.has_ready_render()
             || bar_immediate_render;
         let cap_timeout = select_capture_wait_ms(
             pre_cap_clock,
@@ -550,7 +550,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let frame_clock = select_frame_clock(
             menu_plate.can_pace_vsync(&capture)
                 || sub_plate.can_pace_vsync(&capture)
-                || settings_glass.can_pace_vsync(&capture),
+                || settings_glass.can_pace_vsync(),
             fx_active,
         );
 
@@ -642,12 +642,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let plate_backdrop_updated = cap.plate_updated || plate_refreshed;
         let plate_style_updated = (params_changed || theme_changed) && menu_plate.visible();
         let sub_style_updated = (params_changed || theme_changed) && sub_plate.visible();
-        let settings_style_updated = (params_changed
-            || theme_changed
-            || glass_shader_changed
-            || blur_shader_changed
-            || controls_shader_changed)
-            && settings_glass.visible();
+        let settings_style_updated =
+            (theme_changed || controls_shader_changed) && settings_glass.visible();
         let mut plate_present_status: Option<PresentStatus> = None;
         if menu_plate.is_fading()
             || plate_backdrop_updated
@@ -687,21 +683,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         }
         let mut settings_present_status: Option<PresentStatus> = None;
         if settings_glass.visible()
-            && (plate_backdrop_updated
-                || settings_style_updated
-                || settings_glass.needs_redraw())
+            && (settings_style_updated || settings_glass.needs_redraw())
         {
-            settings_present_status = settings_glass.draw(
-                &renderer,
-                &mut capture,
-                &cb,
-                params_watcher.params(),
-                theme_kind,
-                plate_backdrop_updated,
-            );
-            if settings_present_status.is_some() {
-                capture.note_plate_present();
-            }
+            settings_present_status = settings_glass.draw(&renderer, theme_kind);
         }
 
         // State-driven VBlank fallback (symmetric across `BarVsync` and `PlateVsync`):
@@ -714,7 +698,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let any_plate_waitable = (menu_plate.can_pace_vsync(&capture)
             && menu_plate.has_waitable_object())
             || (sub_plate.can_pace_vsync(&capture) && sub_plate.has_waitable_object())
-            || (settings_glass.can_pace_vsync(&capture) && settings_glass.has_waitable_object());
+            || (settings_glass.can_pace_vsync() && settings_glass.has_waitable_object());
         let needs_vblank_fallback = match frame_clock {
             FrameClock::BarVsync => {
                 !should_render

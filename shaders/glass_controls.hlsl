@@ -75,7 +75,8 @@ float2 dropletSamplePx(float2 center, float2 p, float2 half_size, float lip_bend
     float wall_t = smoothstep(0.56, 1.0, t);
     float eff_shrink = shrink * (1.0 - wall_t);
 
-    float lip_u = saturate(1.0 - depth / max(2.6 * dpi_scale, 1.0));
+    float lip_w = max(min(2.4 * dpi_scale, hh * 0.16), 1.0);
+    float lip_u = saturate(1.0 - depth / lip_w);
     float bend = lip_bend_px * pow(lip_u, 2.4);
 
     return center + p * (1.0 + eff_shrink) - e.yz * bend;
@@ -84,9 +85,12 @@ float2 dropletSamplePx(float2 center, float2 p, float2 half_size, float lip_bend
 VSOut VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     VSOut o;
     GlassControlGpu c = controls_buf[iid];
-    float pad = (c.meta.x >= 2.5)
-        ? max(2.0 * dpi_scale, 2.0)
-        : max(18.0 * dpi_scale, c.highlights.w + 14.0 * dpi_scale);
+    float kind = c.meta.x;
+    float pad = (kind >= 3.5)
+        ? max(42.0 * dpi_scale, c.highlights.w + 34.0 * dpi_scale)
+        : (kind >= 2.5)
+            ? max(2.0 * dpi_scale, 2.0)
+            : max(18.0 * dpi_scale, c.highlights.w + 14.0 * dpi_scale);
     float2 half_ext = c.rect.zw + float2(pad, pad);
 
     float2 corner;
@@ -127,6 +131,37 @@ float4 shadeTrack(GlassControlGpu c, float2 p, float2 half_size) {
     return float4(col.rgb * a, a);
 }
 
+// Gradient-normalized continuous Apple squircle SDF + outward unit normal.
+float sdWindowSquircleRaw(float2 p, float2 b, float r, float n) {
+    float cr = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + cr;
+    float2 qp = max(q, 0.0);
+    float sum = pow(qp.x, n) + pow(qp.y, n);
+    float corner = (sum > 0.0) ? pow(sum, 1.0 / n) : 0.0;
+    return min(max(q.x, q.y), 0.0) + corner - cr;
+}
+
+float sdWindowSquircle(float2 p, float2 b, float r, float n) {
+    float d = sdWindowSquircleRaw(p, b, r, n);
+    const float eps = 0.5;
+    float gx = sdWindowSquircleRaw(p + float2(eps, 0.0), b, r, n) - sdWindowSquircleRaw(p - float2(eps, 0.0), b, r, n);
+    float gy = sdWindowSquircleRaw(p + float2(0.0, eps), b, r, n) - sdWindowSquircleRaw(p - float2(0.0, eps), b, r, n);
+    float gl = length(float2(gx, gy));
+    return (gl > 1e-4) ? (d / max(gl, 0.5)) : d;
+}
+
+float3 evalButtonSquircle(float2 p, float2 b, float r) {
+    const float n = 2.05;
+    const float eps = 0.5;
+    float d = sdWindowSquircleRaw(p, b, r, n);
+    float gx = sdWindowSquircleRaw(p + float2(eps, 0.0), b, r, n) - sdWindowSquircleRaw(p - float2(eps, 0.0), b, r, n);
+    float gy = sdWindowSquircleRaw(p + float2(0.0, eps), b, r, n) - sdWindowSquircleRaw(p - float2(0.0, eps), b, r, n);
+    float gl = length(float2(gx, gy));
+    float de = (gl > 0.25) ? (d / gl) : d;
+    float2 n_out = (gl > 1e-4) ? (float2(gx, gy) / gl) : float2(0.0, 0.0);
+    return float3(de, n_out.x, n_out.y);
+}
+
 // Convex squircle height curve ported 1:1 from `shaders/glass.hlsl`.
 float squircleProf(float t) {
     float u = clamp(1.0 - t, 0.0, 1.0);
@@ -134,11 +169,14 @@ float squircleProf(float t) {
     return pow(max(1.0 - u4, 0.0), 0.25);
 }
 
-// Mini taskbar bar (`shaders/glass.hlsl` 1:1 optical pipeline) on our smooth `evalCapsule` shape:
-// zero drop shadow, zero fake emboss rings — pure physical 3D convex dome Snell refraction,
-// diagonal `spec_power = 3.0` catchlights, smooth Fresnel inner glow, plus press radiance wave.
+// Mini taskbar bar (`shaders/glass.hlsl` 1:1 optical pipeline) on refined Apple squircle corners
+// (`meta.w` = corner_r_px; circular when `corner_r >= min(hw, hh)` and `hw == hh`).
 float4 shadeButton(GlassControlGpu c, float2 p, float2 half_size, float2 px_pos) {
-    float3 e = evalCapsule(p, half_size);
+    float hh = min(half_size.x, half_size.y);
+    float corner_r = (c.meta.w > 0.5) ? min(c.meta.w, hh) : hh;
+    float3 e = (corner_r >= hh - 0.25 && abs(half_size.x - half_size.y) < 1.0)
+        ? evalCapsule(p, half_size)
+        : evalButtonSquircle(p, half_size, corner_r);
     float d = e.x;
     float2 outward = e.yz;
     float cov = saturate(0.5 - d);
@@ -254,12 +292,48 @@ float4 shadeButton(GlassControlGpu c, float2 p, float2 half_size, float2 px_pos)
     return float4(col * cov, cov);
 }
 
+// Pass 1 (`kind == 4`): Pure solid Apple canvas (Obsidian Dark / Alabaster Light)
+// with crisp 1px outer border and soft floating shadow.
+float4 shadeWindowCanvas(GlassControlGpu c, float2 p, float2 half_size, float2 px_pos) {
+    float corner_r = max(c.optics.x, 1.0);
+    float cp = max(c.optics.y, 2.0);
+    float d = sdWindowSquircle(p, half_size, corner_r, cp);
+    float cov = saturate(0.5 - d);
+
+    float sh_sigma = max(c.optics.z, 1.0);
+    float sh_a = c.highlights.z;
+    float sh_y = c.highlights.w;
+    float d_sh = sdWindowSquircle(p - float2(0.0, sh_y), half_size, corner_r, cp);
+    float s_dist = max(d_sh, 0.0);
+    float ratio = s_dist / sh_sigma;
+    float shadow_a = exp(-(ratio * ratio)) * saturate(sh_a);
+    float edge_fade = min(min(px_pos.x, win_size.x - px_pos.x), min(px_pos.y, win_size.y - px_pos.y));
+    shadow_a *= smoothstep(0.0, 4.0, edge_fade);
+
+    if (cov <= 0.001) {
+        if (shadow_a <= 0.001) {
+            discard;
+        }
+        return float4(0.0, 0.0, 0.0, shadow_a);
+    }
+
+    float depth = max(-d, 0.0);
+    float border_band = 1.0 - smoothstep(0.0, max(1.15 * dpi_scale, 1.0), depth);
+    float3 col = lerp(c.tint.rgb, c.frost_color.rgb, border_band * saturate(c.frost_color.a));
+
+    float out_a = cov + shadow_a * (1.0 - cov);
+    return float4(col * cov, out_a);
+}
+
 float4 PSMain(VSOut i) : SV_Target {
     GlassControlGpu c = controls_buf[i.idx];
     float2 center = c.rect.xy;
     float2 half_size = max(c.rect.zw, float2(1.0, 1.0));
     float2 p = i.px - center;
 
+    if (c.meta.x >= 3.5) {
+        return shadeWindowCanvas(c, p, half_size, i.px);
+    }
     if (c.meta.x >= 2.5) {
         return shadeTrack(c, p, half_size);
     }
