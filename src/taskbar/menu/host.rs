@@ -16,16 +16,15 @@ use windows::{
             VK_RIGHT, VK_UP,
         },
         UI::WindowsAndMessaging::{
-            ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-            DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, HTCLIENT,
-            HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG,
-            PM_NOREMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
-            SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-            WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-            WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+            GetForegroundWindow, GetMessageW, HTCLIENT, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW,
+            IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW,
+            PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+            TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+            WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::w,
@@ -439,7 +438,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
             }
         };
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             w!("LiquidGlassMenu"),
             w!(""),
             WS_POPUP,
@@ -552,25 +551,18 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
             }
         }
 
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let set_fg_ret = SetForegroundWindow(hwnd).as_bool();
-        let fg_after = GetForegroundWindow();
-        let seen_active = fg_after == hwnd;
-        CURRENT_MENU.with(|slot| {
-            if let Some(active) = slot.borrow_mut().as_mut() {
-                if active.hwnd == hwnd {
-                    active.state.seen_active = seen_active;
-                }
-            }
-        });
+        // Never call `SetForegroundWindow` on the menu carrier: stealing foreground from an
+        // unrelated active desktop window causes its titlebar and DWM drop-shadow to flash
+        // inactive/active whenever menus open, close, or hand off between tags. Outside-click,
+        // ESC, hover, click-activation, and foreground-change dismissal all run via `TIMER_TICK`
+        // + `WS_EX_NOACTIVATE` + `MA_NOACTIVATE` without touching desktop window focus.
         diag::trace("glass_menu", || {
             format!(
-                "shown token={token} gen={generation} hwnd={raw_hwnd:#x} rect=({},{},{},{}) fg_before={baseline_fg:#x} set_fg={set_fg_ret} fg_after={:#x} seen_active={seen_active}",
+                "shown token={token} gen={generation} hwnd={raw_hwnd:#x} rect=({},{},{},{}) fg_before={baseline_fg:#x} non_activating=true",
                 rect.0,
                 rect.1,
                 rect.2,
                 rect.3,
-                fg_after.0 as isize,
             )
         });
         let _ = SetTimer(Some(hwnd), TIMER_TICK, 16, None);
@@ -1027,6 +1019,9 @@ unsafe extern "system" fn menu_wndproc(
     if msg == WM_DESTROY {
         return LRESULT(0);
     }
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     if msg == WM_SETCURSOR && ((lparam.0 & 0xffff) as u32) == HTCLIENT {
         unsafe {
             if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
@@ -1217,18 +1212,6 @@ unsafe extern "system" fn menu_wndproc(
                 }
                 _ => WndAction::None,
             },
-            WM_ACTIVATE => {
-                let active_flag = (wparam.0 & 0xffff) as u16;
-                if active_flag == WA_INACTIVE as u16 {
-                    if active.state.seen_active && active.state.opened_at.elapsed().as_millis() > 150
-                    {
-                        return WndAction::Close("wm_activate_inactive".to_string());
-                    }
-                } else if unsafe { GetForegroundWindow() } == hwnd {
-                    active.state.seen_active = true;
-                }
-                WndAction::None
-            }
             WM_CLOSE => WndAction::Close("wm_close".to_string()),
             WM_TIMER if wparam.0 == TIMER_SUBMENU => {
                 unsafe {
