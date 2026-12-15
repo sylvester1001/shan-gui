@@ -74,6 +74,8 @@ pub struct IslandUiView {
     search_open: bool,
     light_theme: bool,
     last_glass_theme: crate::theme::GlassThemeKind,
+    pending_glass_theme: Option<crate::theme::GlassThemeKind>,
+    startup_ready_armed: bool,
     last_snapshot: WindowSnapshot,
     fullscreen_detector: FullscreenDetector,
     fullscreen_hidden: bool,
@@ -104,7 +106,11 @@ impl IslandUiView {
         };
 
         #[cfg(target_os = "windows")]
+        crate::taskbar::fullscreen::begin_startup_cloak(ui_hwnd_raw);
+
+        #[cfg(target_os = "windows")]
         Self::spawn_startup_tasks(ui_hwnd_raw, layout, geom, cx);
+        Self::spawn_config_wake_loop(cx);
         Self::spawn_poll_loop(cx);
 
         let mut config_watcher = BarConfigWatcher::new(crate::paths::config_file_path());
@@ -140,6 +146,8 @@ impl IslandUiView {
             search_open: false,
             light_theme,
             last_glass_theme: initial_glass_theme,
+            pending_glass_theme: None,
+            startup_ready_armed: false,
             last_snapshot: Vec::new(),
             fullscreen_detector: FullscreenDetector::new(),
             fullscreen_hidden: false,
@@ -421,12 +429,23 @@ impl Render for IslandUiView {
             window.request_animation_frame();
         }
 
+        let pending_theme = self.pending_glass_theme.take();
+        if self.startup_ready_armed {
+            self.startup_ready_armed = false;
+            window.on_next_frame(|_, _| {
+                crate::taskbar::fullscreen::mark_startup_ui_ready();
+            });
+        }
+
         let entity = cx.entity();
         root.children(floating_overlay).child(
             canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
                     install_track_pointer(entity.clone(), window);
+                    if let Some(theme) = pending_theme {
+                        crate::glass::bridge::publish_theme(theme);
+                    }
                 },
             )
             .absolute()

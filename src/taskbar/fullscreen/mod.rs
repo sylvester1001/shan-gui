@@ -60,12 +60,26 @@ pub(super) struct YieldState {
     phase: Option<YieldPhase>,
     ui_hwnd: isize,
     glass_hwnd: isize,
+    startup_pending: bool,
+    startup_ui_ready: bool,
+    startup_glass_ready: bool,
     pub(super) known_fullscreen: Vec<isize>,
 }
 
 impl YieldState {
     fn phase(&self) -> YieldPhase {
         self.phase.unwrap_or(YieldPhase::Visible)
+    }
+
+    fn try_finish_startup(&mut self) -> Option<(isize, isize)> {
+        if !self.startup_pending || !self.startup_ui_ready || !self.startup_glass_ready {
+            return None;
+        }
+        self.startup_pending = false;
+        if self.phase().is_yielded() || matches!(self.phase(), YieldPhase::PendingUncloak) {
+            return None;
+        }
+        Some((self.ui_hwnd, self.glass_hwnd))
     }
 
     fn apply_eval(
@@ -137,7 +151,11 @@ pub fn yield_phase() -> YieldPhase {
 }
 
 pub fn register_ui_hwnd(hwnd_raw: isize) {
-    lock_state().ui_hwnd = hwnd_raw;
+    let mut st = lock_state();
+    st.ui_hwnd = hwnd_raw;
+    if st.startup_pending {
+        crate::win32::dwm::set_window_cloaked(hwnd_raw, true);
+    }
 }
 
 pub fn ui_hwnd_raw() -> isize {
@@ -145,11 +163,69 @@ pub fn ui_hwnd_raw() -> isize {
 }
 
 pub fn register_glass_hwnd(hwnd_raw: isize) {
-    lock_state().glass_hwnd = hwnd_raw;
+    let mut st = lock_state();
+    st.glass_hwnd = hwnd_raw;
+    if st.startup_pending {
+        crate::win32::dwm::set_window_cloaked(hwnd_raw, true);
+    }
 }
 
 pub fn glass_hwnd_raw() -> isize {
     lock_state().glass_hwnd
+}
+
+/// Cloaks the bar at startup so UI and glass reveal together on the same DWM VSync
+/// once both have presented their first complete frame.
+pub fn begin_startup_cloak(ui_hwnd_raw: isize) {
+    let mut st = lock_state();
+    st.ui_hwnd = ui_hwnd_raw;
+    st.startup_pending = true;
+    st.startup_ui_ready = false;
+    st.startup_glass_ready = false;
+    crate::win32::dwm::set_window_cloaked(ui_hwnd_raw, true);
+    if st.glass_hwnd != 0 {
+        crate::win32::dwm::set_window_cloaked(st.glass_hwnd, true);
+    }
+}
+
+/// Signals that GPUI has presented its first complete bar frame (positioned, with initial icons).
+pub fn mark_startup_ui_ready() {
+    let reveal = {
+        let mut st = lock_state();
+        st.startup_ui_ready = true;
+        st.try_finish_startup()
+    };
+    if let Some((ui_raw, glass_raw)) = reveal {
+        set_windows_cloaked(ui_raw, glass_raw, false);
+    }
+}
+
+/// Signals that D3D11 glass has presented and DWM-latched its first real backdrop frame.
+pub fn mark_startup_glass_ready() {
+    let reveal = {
+        let mut st = lock_state();
+        st.startup_glass_ready = true;
+        st.try_finish_startup()
+    };
+    if let Some((ui_raw, glass_raw)) = reveal {
+        set_windows_cloaked(ui_raw, glass_raw, false);
+    }
+}
+
+/// Safety fallback timeout so startup can never remain cloaked if capture stalls.
+pub fn force_finish_startup_uncloak() {
+    let reveal = {
+        let mut st = lock_state();
+        if !st.startup_pending {
+            return;
+        }
+        st.startup_ui_ready = true;
+        st.startup_glass_ready = true;
+        st.try_finish_startup()
+    };
+    if let Some((ui_raw, glass_raw)) = reveal {
+        set_windows_cloaked(ui_raw, glass_raw, false);
+    }
 }
 
 pub fn finish_pending_uncloak() {
@@ -159,6 +235,9 @@ pub fn finish_pending_uncloak() {
             return;
         }
         st.phase = Some(YieldPhase::Visible);
+        if st.startup_pending {
+            return;
+        }
         (st.ui_hwnd, st.glass_hwnd)
     };
     set_windows_cloaked(ui_raw, glass_raw, false);
@@ -170,13 +249,15 @@ pub fn finish_pending_uncloak() {
 pub fn uncloak_behind_fullscreen() {
     let (ui_raw, glass_raw) = {
         let st = lock_state();
-        if !matches!(
-            st.phase(),
-            YieldPhase::Yielded {
-                exclusive_d3d: false,
-                ..
-            }
-        ) {
+        if st.startup_pending
+            || !matches!(
+                st.phase(),
+                YieldPhase::Yielded {
+                    exclusive_d3d: false,
+                    ..
+                }
+            )
+        {
             return;
         }
         (st.ui_hwnd, st.glass_hwnd)
@@ -195,7 +276,9 @@ pub fn set_fullscreen_hidden(hidden: bool) {
     } else {
         st.phase = Some(YieldPhase::Visible);
         IS_YIELDED.store(false, Ordering::Release);
-        set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, false);
+        if !st.startup_pending {
+            set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, false);
+        }
     }
 }
 
@@ -215,7 +298,9 @@ pub fn sync_with_detector(detector: &FullscreenDetector) -> bool {
         IS_YIELDED.store(now_yielded, Ordering::Release);
 
         if let Some(cloak) = transition {
-            set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, cloak);
+            if cloak || !st.startup_pending {
+                set_windows_cloaked(st.ui_hwnd, st.glass_hwnd, cloak);
+            }
             if !prev_yielded && now_yielded {
                 log::debug!("Fullscreen yield state -> hidden");
             } else if prev_yielded && !now_yielded {
@@ -299,5 +384,33 @@ mod tests {
         let t3 = st.apply_eval(FullscreenEval::DesktopVisible, |_| true);
         assert_eq!(t3, Some(true));
         assert_eq!(st.phase(), YieldPhase::PendingUncloak);
+    }
+
+    #[test]
+    fn startup_barrier_waits_for_both_sides_and_respects_fullscreen() {
+        let mut st = YieldState::default();
+        st.ui_hwnd = 0x10;
+        st.glass_hwnd = 0x20;
+        st.startup_pending = true;
+
+        st.startup_ui_ready = true;
+        assert_eq!(st.try_finish_startup(), None);
+        assert!(st.startup_pending);
+
+        st.startup_glass_ready = true;
+        assert_eq!(st.try_finish_startup(), Some((0x10, 0x20)));
+        assert!(!st.startup_pending);
+        assert_eq!(st.try_finish_startup(), None);
+
+        // If already yielded behind fullscreen at startup, clear pending without uncloaking.
+        st.startup_pending = true;
+        st.startup_ui_ready = true;
+        st.startup_glass_ready = true;
+        st.phase = Some(YieldPhase::Yielded {
+            fg_hwnd: 0x99,
+            exclusive_d3d: false,
+        });
+        assert_eq!(st.try_finish_startup(), None);
+        assert!(!st.startup_pending);
     }
 }

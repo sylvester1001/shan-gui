@@ -104,6 +104,9 @@ pub fn create_glass_window(rect: PhysRect, ui_hwnd: HWND) -> Result<HWND> {
         .context("CreateWindowExW for glass window failed")?;
 
         crate::win32::dwm::disable_dwm_frame(hwnd);
+        // Register & immediately cloak if the bar is awaiting its synchronized startup reveal
+        // so the glass window never flashes blank before its first real WGC frame is presented.
+        crate::taskbar::fullscreen::register_glass_hwnd(hwnd.0 as isize);
 
         // Capture exclusion is applied by the active backend. WGC leaves this at
         // WDA_NONE; Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before it acquires.

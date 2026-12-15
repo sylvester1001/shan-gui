@@ -12,6 +12,7 @@ mod window_menu;
 
 pub use bar_menu::{
     mark_bar_config_dirty, request_bar_settings_menu, take_bar_config_dirty, take_bar_menu_actions,
+    wait_bar_config_dirty,
 };
 pub use crate::taskbar::popup::MenuAnchor;
 pub use start_menu::request_start_context_menu;

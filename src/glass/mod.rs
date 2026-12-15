@@ -628,8 +628,15 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     bar_present_status = Some(status);
                     capture.note_glass_present();
                     rendered_initial = true;
+                    let first_backdrop = !rendered_backdrop && has_frame;
                     if has_frame {
                         rendered_backdrop = true;
+                    }
+                    if first_backdrop {
+                        unsafe {
+                            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                        }
+                        fullscreen::mark_startup_glass_ready();
                     }
                     freshly_rendered = has_frame;
                 }

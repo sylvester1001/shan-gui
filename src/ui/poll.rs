@@ -13,7 +13,7 @@ use crate::{
     layout::{BarLayout, ResolvedGeometry},
     taskbar::{
         hover_tip,
-        menu::{take_bar_config_dirty, take_bar_menu_actions},
+        menu::{take_bar_config_dirty, take_bar_menu_actions, wait_bar_config_dirty},
         pinned::items_for_config,
         preview,
         sys_controls::{current_system_status, start_status_sampler},
@@ -56,10 +56,74 @@ impl IslandUiView {
             let _ = this.update(cx, |view, cx| {
                 view.refresh_windows();
                 view.refresh_system_status();
+                view.startup_ready_armed = true;
                 cx.notify();
             });
+            Timer::after(Duration::from_millis(600)).await;
+            crate::taskbar::fullscreen::force_finish_startup_uncloak();
         })
         .detach();
+    }
+
+    /// Wakes within <1ms whenever Settings / menus modify `config.toml` so theme & bar
+    /// visibility changes repaint on the very next frame in lockstep with the glass layer.
+    pub(super) fn spawn_config_wake_loop(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                wait_bar_config_dirty().await;
+                if !take_bar_config_dirty() {
+                    continue;
+                }
+                let mut settings_light_sync: Option<bool> = None;
+                let ok = this
+                    .update(cx, |view, cx| {
+                        let cfg_changed = view.config_watcher.reload_from_disk();
+                        let theme_changed = view.sync_theme_state();
+                        if cfg_changed {
+                            view.pinned = items_for_config(view.config_watcher.config());
+                        }
+                        if theme_changed && preview::is_open() {
+                            preview::sync_live(&view.windows, view.menu_look());
+                        }
+                        if cfg_changed || theme_changed {
+                            settings_light_sync = Some(crate::theme::resolve_settings_is_light(
+                                view.config_watcher.config().theme,
+                                view.light_theme,
+                            ));
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                if let Some(is_light) = settings_light_sync {
+                    let _ = cx.update(|cx| settings::sync_theme(is_light, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sync_theme_state(&mut self) -> bool {
+        let light_theme = crate::taskbar::tasks::system_uses_light_theme();
+        let sys_theme_changed = light_theme != self.light_theme;
+        if sys_theme_changed {
+            self.light_theme = light_theme;
+        }
+        let resolved_glass = self.resolved_glass_theme();
+        let glass_theme_changed = resolved_glass != self.last_glass_theme;
+        if glass_theme_changed {
+            self.last_glass_theme = resolved_glass;
+            if self.fullscreen_hidden {
+                crate::glass::bridge::publish_theme(resolved_glass);
+            } else {
+                // Hand off to `IslandUiView::render()`'s final paint hook so glass and GPUI
+                // present the new theme into the same DWM VSync with zero color-mismatch flash.
+                self.pending_glass_theme = Some(resolved_glass);
+            }
+        }
+        sys_theme_changed || glass_theme_changed
     }
 
     pub(super) fn spawn_poll_loop(cx: &mut Context<Self>) {
@@ -109,18 +173,7 @@ impl IslandUiView {
                         if search_changed {
                             view.search_open = search_open;
                         }
-                        let light_theme = crate::taskbar::tasks::system_uses_light_theme();
-                        let sys_theme_changed = light_theme != view.light_theme;
-                        if sys_theme_changed {
-                            view.light_theme = light_theme;
-                        }
-                        let resolved_glass = view.resolved_glass_theme();
-                        let glass_theme_changed = resolved_glass != view.last_glass_theme;
-                        if glass_theme_changed {
-                            view.last_glass_theme = resolved_glass;
-                            crate::glass::bridge::publish_theme(resolved_glass);
-                        }
-                        let theme_changed = sys_theme_changed || glass_theme_changed;
+                        let theme_changed = view.sync_theme_state();
                         if (win_changed || theme_changed) && preview::is_open() {
                             preview::sync_live(&view.windows, view.menu_look());
                         }

@@ -52,7 +52,7 @@ use crate::{
     },
     layout::PhysRect,
     taskbar::menu::mark_bar_config_dirty,
-    theme::{GlassThemeKind, resolve_glass_theme},
+    theme::GlassThemeKind,
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
@@ -194,9 +194,6 @@ impl SettingsModel {
         self.config.theme = mode;
         self.save_config();
         self.sync_theme_buttons();
-        let sys_light = crate::taskbar::tasks::system_uses_light_theme();
-        let resolved = resolve_glass_theme(mode, sys_light);
-        bridge::publish_theme(resolved);
         self.dirty = true;
     }
 
@@ -209,8 +206,6 @@ impl SettingsModel {
         self.sync_theme_buttons();
         self.toggles[TOGGLE_SEARCH_IDX].set_checked_animated(def.show_search_button);
         self.toggles[TOGGLE_TASK_VIEW_IDX].set_checked_animated(def.show_task_view_button);
-        let sys_light = crate::taskbar::tasks::system_uses_light_theme();
-        bridge::publish_theme(resolve_glass_theme(def.theme, sys_light));
         self.animating = true;
         self.dirty = true;
     }

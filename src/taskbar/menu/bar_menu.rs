@@ -1,6 +1,11 @@
 //! Empty-bar right-click menu (settings, native taskbar takeover, quit).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Poll, Waker};
 
 use super::host;
 use super::model::GlassRow;
@@ -8,6 +13,7 @@ use crate::taskbar::popup::MenuAnchor;
 use crate::theme::MenuLook;
 
 static BAR_CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
+static BAR_CONFIG_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 static BAR_OPEN_SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BAR_TOGGLE_TAKEOVER_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BAR_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -29,6 +35,29 @@ pub fn take_bar_config_dirty() -> bool {
 
 pub fn mark_bar_config_dirty() {
     BAR_CONFIG_DIRTY.store(true, Ordering::Release);
+    if let Some(waker) = BAR_CONFIG_WAKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        waker.wake();
+    }
+}
+
+/// Resolves immediately whenever `mark_bar_config_dirty()` is signaled from any thread,
+/// eliminating 150ms poll latency for theme/config changes.
+pub fn wait_bar_config_dirty() -> impl Future<Output = ()> {
+    std::future::poll_fn(|cx| {
+        if BAR_CONFIG_DIRTY.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        *BAR_CONFIG_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        if BAR_CONFIG_DIRTY.load(Ordering::Acquire) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
 }
 
 pub fn take_bar_menu_actions() -> BarMenuActions {
