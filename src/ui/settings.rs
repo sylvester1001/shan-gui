@@ -56,11 +56,13 @@ use crate::{
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
-const CONTENT_H_LOGICAL: f32 = 408.0;
+const CONTENT_H_LOGICAL: f32 = 492.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
 const TITLEBAR_DRAG_H: f32 = 64.0;
 const VK_ESCAPE: usize = 0x1B;
+const APP_VERSION: &str = env!("SHANGUI_VERSION");
+const GITHUB_URL: &str = "https://github.com/sylvester1001/shan-gui";
 
 const WM_APP_OPEN: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -73,6 +75,7 @@ const BTN_THEME_DARK: usize = 12;
 const BTN_THEME_FROST: usize = 13;
 const BTN_OPEN_CONFIG_DIR: usize = 20;
 const BTN_RESET_DEFAULTS: usize = 21;
+const BTN_OPEN_GITHUB: usize = 22;
 
 const TOGGLE_SEARCH_IDX: usize = 0;
 const TOGGLE_TASK_VIEW_IDX: usize = 1;
@@ -324,6 +327,43 @@ impl SettingsModel {
                 color: section_col,
                 centered: false,
             },
+            // Section 4: 关于 (left-aligned with page axis, GitHub centered vertically on the right)
+            UiLabelPaint {
+                text: "关于".into(),
+                rect: UiRect::new(MARGIN_X, 394.0, 200.0, 16.0),
+                font_px: 11.5,
+                latin_weight: 600,
+                cjk_weight: 500,
+                color: section_col,
+                centered: false,
+            },
+            UiLabelPaint {
+                text: "山鬼".into(),
+                rect: UiRect::new(MARGIN_X, 420.0, 40.0, 20.0),
+                font_px: 15.0,
+                latin_weight: 600,
+                cjk_weight: 600,
+                color: primary_col,
+                centered: false,
+            },
+            UiLabelPaint {
+                text: APP_VERSION.into(),
+                rect: UiRect::new(MARGIN_X + 37.0, 422.0, 120.0, 18.0),
+                font_px: 11.5,
+                latin_weight: 500,
+                cjk_weight: 400,
+                color: section_col,
+                centered: false,
+            },
+            UiLabelPaint {
+                text: "「表独立兮山之上，云容容兮而在下」".into(),
+                rect: UiRect::new(MARGIN_X - 5.0, 446.0, 310.0, 18.0),
+                font_px: 12.5,
+                latin_weight: 400,
+                cjk_weight: 400,
+                color: section_col,
+                centered: false,
+            },
         ];
         paint_labels(&mut pixels, w, h, &labels, self.scale);
 
@@ -413,6 +453,13 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
             "恢复默认",
             GlassButtonTone::Neutral,
         ),
+        // Section 4: About — GitHub button right-aligned, vertically centered with the two-line block
+        GlassButton::new(
+            BTN_OPEN_GITHUB,
+            UiRect::new(CONTENT_W_LOGICAL - MARGIN_X - 82.0, 426.0, 82.0, 32.0),
+            "GitHub",
+            GlassButtonTone::Neutral,
+        ),
     ]
 }
 
@@ -420,6 +467,12 @@ fn open_config_directory() {
     let dir = crate::paths::config_dir();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+}
+
+fn open_github_repo() {
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(GITHUB_URL)
+        .spawn();
 }
 
 /// Non-stepping snapshot for `SettingsGlass::begin_frame`.
@@ -666,7 +719,7 @@ fn open_or_focus_on_host_thread() {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             w!("LiquidGlassSettingsWindow"),
-            w!("山鬼设置"),
+            w!("设置"),
             WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_VISIBLE,
             left,
             top,
@@ -922,7 +975,7 @@ unsafe extern "system" fn window_wndproc(
                 let _ = ReleaseCapture();
             }
             let (cx, cy) = lparam_to_client(lparam);
-            let (should_close, open_dir, woke) = {
+            let (should_close, open_dir, open_github, woke) = {
                 let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(m) = guard.as_mut() else {
                     return LRESULT(0);
@@ -948,6 +1001,7 @@ unsafe extern "system" fn window_wndproc(
 
                 let mut should_close = false;
                 let mut open_dir = false;
+                let mut open_github = false;
                 if let Some(bid) = clicked_id {
                     match bid {
                         BTN_CLOSE => should_close = true,
@@ -957,16 +1011,20 @@ unsafe extern "system" fn window_wndproc(
                         BTN_THEME_FROST => m.apply_theme(ThemeMode::Frost),
                         BTN_OPEN_CONFIG_DIR => open_dir = true,
                         BTN_RESET_DEFAULTS => m.reset_defaults(),
+                        BTN_OPEN_GITHUB => open_github = true,
                         _ => {}
                     }
                 }
 
                 m.animating = true;
                 m.dirty = true;
-                (should_close, open_dir, true)
+                (should_close, open_dir, open_github, true)
             };
             if open_dir {
                 open_config_directory();
+            }
+            if open_github {
+                open_github_repo();
             }
             if should_close {
                 unsafe {

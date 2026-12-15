@@ -1,10 +1,34 @@
 fn main() {
+    emit_version();
+
     #[cfg(target_os = "windows")]
     {
         println!("cargo:rerun-if-changed=assets/shan-gui.rc");
         let _ = embed_resource::compile("assets/shan-gui.rc", embed_resource::NONE);
         win_shaders::precompile_all();
     }
+}
+
+fn emit_version() {
+    for path in [".git/refs/tags", ".git/packed-refs"] {
+        if std::path::Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let tag = std::process::Command::new("git")
+        .args(["describe", "--tags", "--abbrev=0"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let version = match tag {
+        Some(t) if t.starts_with('v') => t,
+        Some(t) => format!("v{t}"),
+        None => format!("v{}", env!("CARGO_PKG_VERSION")),
+    };
+    println!("cargo:rustc-env=SHANGUI_VERSION={version}");
 }
 
 #[cfg(target_os = "windows")]
