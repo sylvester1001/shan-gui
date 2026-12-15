@@ -259,6 +259,7 @@ impl IslandUiView {
                                 &item,
                                 Some(stable_key),
                                 true,
+                                compact_icons,
                                 SlotAnim {
                                     floating_size: Some((vis.base_width, vis.base_height)),
                                     ..SlotAnim::default()
@@ -277,6 +278,7 @@ impl IslandUiView {
                         &item,
                         Some(stable_key),
                         true,
+                        compact_icons,
                         SlotAnim {
                             offset_x,
                             landing_glow,

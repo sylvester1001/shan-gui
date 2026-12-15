@@ -28,6 +28,8 @@ const TASK_CARD_MAX_W_LEFT: f32 = 200.0;
 const TASK_CARD_MAX_W_CENTERED: f32 = 164.0;
 /// Horizontal non-text chrome inside a task card: 2px border + 24px padding + 24px icon + 9px gap + 2px cushion.
 const TASK_CARD_CHROME_W: f32 = 61.0;
+/// Enlarged borderless icon size used in merged (`TrackMode::Group`) mode.
+const COMPACT_APP_ICON_SIZE: f32 = 32.0;
 
 pub(in crate::ui) fn adaptive_task_card_width(text_w: f32, centered: bool) -> f32 {
     let max_w = if centered {
@@ -76,9 +78,17 @@ impl IslandUiView {
         item: &PinnedItem,
         slot_key: Option<SlotKey>,
         gesture: bool,
+        compact_large: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_pinned_button_anim(item, slot_key, gesture, SlotAnim::default(), cx)
+        self.render_pinned_button_anim(
+            item,
+            slot_key,
+            gesture,
+            compact_large,
+            SlotAnim::default(),
+            cx,
+        )
     }
 
     pub(super) fn render_pinned_button_anim(
@@ -86,6 +96,7 @@ impl IslandUiView {
         item: &PinnedItem,
         slot_key: Option<SlotKey>,
         gesture: bool,
+        compact_large: bool,
         anim: SlotAnim,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -97,18 +108,24 @@ impl IslandUiView {
         let tip_label = item.label.clone();
         let tip_key = item.id.clone();
         let elem_id = SharedString::new(item.id.clone());
+        let icon_size = if compact_large {
+            COMPACT_APP_ICON_SIZE
+        } else {
+            24.0
+        };
 
         let icon_el: AnyElement = if let Some(render_img) = &item.icon {
             img(render_img.clone())
-                .w(px(24.0))
-                .h(px(24.0))
+                .w(px(icon_size))
+                .h(px(icon_size))
                 .into_any_element()
         } else {
             match &item.action {
                 PinnedAction::StartMenu => {
                     let path = bundled_icon("Windows_11_start_button_icon.svg");
+                    let sz = if compact_large { 30.0 } else { 24.0 };
                     if path.is_file() {
-                        self.file_icon(&path, 24.0)
+                        self.file_icon(&path, sz)
                     } else {
                         self.start_logo().into_any_element()
                     }
@@ -118,21 +135,21 @@ impl IslandUiView {
                         self.search_open,
                         self.resolved_glass_theme().uses_dark_ink(),
                     ) {
-                        self.file_icon(&path, 20.0)
+                        self.file_icon(&path, if compact_large { 24.0 } else { 20.0 })
                     } else {
-                        self.fluent_glyph('\u{E721}', 16.0)
+                        self.fluent_glyph('\u{E721}', if compact_large { 20.0 } else { 16.0 })
                     }
                 }
                 PinnedAction::TaskView => {
                     let path = bundled_icon("icons8-task-view-96.png");
                     if path.is_file() {
-                        self.file_icon(&path, 24.0)
+                        self.file_icon(&path, if compact_large { 28.0 } else { 24.0 })
                     } else {
-                        self.fluent_glyph('\u{E7C4}', 16.0)
+                        self.fluent_glyph('\u{E7C4}', if compact_large { 20.0 } else { 16.0 })
                     }
                 }
                 PinnedAction::LaunchPin(_) => div()
-                    .text_size(px(20.0))
+                    .text_size(px(if compact_large { 24.0 } else { 20.0 }))
                     .text_color(rgba(pal.text_primary))
                     .child("📁")
                     .into_any_element(),
@@ -140,6 +157,11 @@ impl IslandUiView {
         };
 
         let side = self.card_height();
+        let slot_h = if compact_large {
+            (self.bar_height - 6.0).max(side)
+        } else {
+            side
+        };
         let is_floating = anim.floating_size.is_some();
         let radius = self.card_radius();
         let button = div()
@@ -151,13 +173,15 @@ impl IslandUiView {
             .when_else(
                 is_floating,
                 |this| this.size_full(),
-                |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
+                |this| this.w(px(side)).h(px(slot_h)).flex_shrink_0(),
             )
             .rounded(px(radius))
             .when(!is_floating, |this| {
-                this.hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(active_bg))
-                    .cursor_pointer()
+                this.when(!compact_large, |this| {
+                    this.hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg))
+                })
+                .cursor_pointer()
             })
             .flex()
             .items_center()
@@ -314,7 +338,7 @@ impl IslandUiView {
                 Some(pal.indicator_active_glow),
             )
         } else if compact_dot {
-            (px(4.0), px(4.0), pal.indicator_open, None)
+            (px(3.5), px(3.5), pal.indicator_open, None)
         } else {
             (px(6.0), px(2.5), pal.indicator_open, None)
         };
@@ -532,20 +556,13 @@ impl IslandUiView {
         let hover_key = format!("grp:{}", group.app_key);
 
         let pal = self.ui_palette();
-        let hover_bg: Hsla = rgba(if is_active {
-            pal.icon_active_hover_bg
-        } else {
-            pal.icon_hover_bg
-        })
-        .into();
-        let pressed_bg: Hsla = rgba(pal.icon_pressed_bg).into();
-        let active_bg: Hsla = rgba(pal.icon_active_bg).into();
-        let icon_el = self.render_app_icon(&group.icon, &group.label, 24.0);
+        let icon_el = self.render_app_icon(&group.icon, &group.label, COMPACT_APP_ICON_SIZE);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         group.app_key.hash(&mut hasher);
         let group_elem_id = hasher.finish() as usize;
 
         let side = self.card_height();
+        let slot_h = (self.bar_height - 6.0).max(side);
         let is_floating = anim.floating_size.is_some();
         let radius = self.card_radius();
         let base = div().id(("app-group", group_elem_id));
@@ -553,14 +570,10 @@ impl IslandUiView {
             base.bg(rgba(pal.uac_urgent_bg))
                 .border_1()
                 .border_color(rgba(pal.uac_urgent_border))
-        } else if is_active {
-            base.bg(active_bg)
-                .border_1()
-                .border_color(gpui::transparent_black())
         } else {
+            // Merged (`TrackMode::Group`) icons sit directly on the liquid glass bar with no
+            // outer card box fill; running/active state is conveyed by the bottom dot/pill + glow.
             base.bg(gpui::transparent_black())
-                .border_1()
-                .border_color(gpui::transparent_black())
         }
         .relative()
         .when(anim.offset_x.abs() > 1e-3, |this| {
@@ -569,15 +582,11 @@ impl IslandUiView {
         .when_else(
             is_floating,
             |this| this.size_full(),
-            |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
+            |this| this.w(px(side)).h(px(slot_h)).flex_shrink_0(),
         )
         .rounded(px(radius))
         .overflow_hidden()
-        .when(!is_floating, |this| {
-            this.hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(pressed_bg))
-                .cursor_pointer()
-        })
+        .when(!is_floating, |this| this.cursor_pointer())
         .flex()
         .items_center()
         .justify_center()

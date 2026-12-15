@@ -286,7 +286,7 @@ impl Render for IslandUiView {
             if matches!(item.action, PinnedAction::LaunchPin(_)) {
                 continue;
             }
-            pinned_els.push(self.render_pinned_button(item, None, false, cx));
+            pinned_els.push(self.render_pinned_button(item, None, false, compact_icons, cx));
         }
         let system_els = pinned_els;
         let task_gap_px = if compact_icons { 4.0 } else { 6.0 };
