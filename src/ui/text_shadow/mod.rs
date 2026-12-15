@@ -483,25 +483,30 @@ fn rasterize_shadowed_label(
             TextAlign::Leading | TextAlign::Center => pad_phys as f32,
             TextAlign::Trailing => (pad_phys + content_w - max_w_phys) as f32,
         };
-        let mut line_metrics = DWRITE_LINE_METRICS::default();
-        let mut line_count = 0u32;
-        let baseline = if unsafe {
-            layout.GetLineMetrics(
-                Some(std::slice::from_mut(&mut line_metrics)),
-                &mut line_count,
-            )
-        }
-        .is_ok()
-            && line_count > 0
-        {
-            line_metrics.baseline
+        let draw_y = if font.latin_family.eq_ignore_ascii_case("Segoe Fluent Icons") {
+            // Icon fonts fill the full 1em square (`baseline == height`), so geometric line-box
+            // centering aligns tray chevron / network / volume / battery icons dead-center.
+            pad_phys as f32 + ((h_phys as f32 - metrics.height) * 0.5).round()
         } else {
-            metrics.height * 0.78
+            let mut line_metrics = DWRITE_LINE_METRICS::default();
+            let mut line_count = 0u32;
+            let baseline = if unsafe {
+                layout.GetLineMetrics(
+                    Some(std::slice::from_mut(&mut line_metrics)),
+                    &mut line_count,
+                )
+            }
+            .is_ok()
+                && line_count > 0
+            {
+                line_metrics.baseline
+            } else {
+                metrics.height * 0.78
+            };
+            // Center the optical glyph body (`baseline - 0.28 * em`, balanced between cap-height
+            // and lowercase x-height) at `h_phys * 0.5` so all text tabs share one baseline.
+            pad_phys as f32 + (h_phys as f32 * 0.5 - (baseline - size * 0.28)).round()
         };
-        // Center the optical glyph body (`baseline - 0.28 * em`, balanced between cap-height and
-        // lowercase x-height) at `h_phys * 0.5` instead of centering raw `metrics.height`, so icons
-        // align cleanly with lowercase-heavy titles and all tabs lock onto the exact same baseline.
-        let draw_y = pad_phys as f32 + (h_phys as f32 * 0.5 - (baseline - size * 0.28)).round();
 
         draw.rasterize_glyph_runs(
             &layout,

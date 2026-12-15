@@ -183,6 +183,10 @@ impl IslandUiView {
         (self.bar_height - 14.0).max(36.0)
     }
 
+    fn bar_inset(&self) -> f32 {
+        ((self.bar_height - self.card_height()) * 0.5).max(5.0)
+    }
+
     fn card_radius(&self) -> f32 {
         crate::theme::control_corner_radius_from(self.bar_corner_radius)
     }
@@ -376,7 +380,7 @@ impl Render for IslandUiView {
             .size_full()
             .bg(gpui::transparent_black())
             .font(ui_font)
-            .px(px(5.0))
+            .px(px(self.bar_inset()))
             .flex()
             .flex_row()
             .items_center()
