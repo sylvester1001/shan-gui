@@ -233,11 +233,6 @@ float4 shadeButton(GlassControlGpu c, float2 p, float2 half_size, float2 px_pos)
     col = saturate(lerp(float3(luma, luma, luma), col, 1.25) + 0.01);
     col = lerp(col, c.tint.rgb, saturate(c.tint.a));
 
-    // Top soft sheen (exact `glass.hlsl` lines 300-303)
-    float y_frac = saturate((p.y + half_size.y) / max(half_size.y * 2.0, 1.0));
-    float cur_sheen = 0.05 * (1.0 - smoothstep(0.0, 0.75, y_frac));
-    col = lerp(col, float3(1.0, 1.0, 1.0), cur_sheen);
-
     // 6. Interactive hover shimmer + press luminous radiance wave from click point
     float hover = saturate(c.meta.y);
     float2 press_origin = c.frost_color.xy;
@@ -265,29 +260,31 @@ float4 shadeButton(GlassControlGpu c, float2 p, float2 half_size, float2 px_pos)
         }
     }
 
-    // 7. Diagonal specular rim & 3D Fresnel inner glow (exact `glass.hlsl` lines 186-205!)
-    float2 L = float2(-0.7071, -0.7071);
-    float ndotl = dot(outward, L);
-    float rim_width = max(1.35 * dpi_scale, 1.0);
-    float rim_band = 1.0 - smoothstep(0.0, rim_width, depth);
-    float glow_band = 1.0 - smoothstep(0.0, max(5.0 * dpi_scale, 1.0), depth);
-    float fresnel = pow(1.0 - saturate(n3.z), 3.0);
+    // 7. iOS 26 top/bottom liquid glass rim: gentle 3D volume, peaking at horizontal center and tapering to sides
+    float ny = abs(outward.y);
+    float vert_rim = pow(ny, 2.0);
+    float vert_glow = pow(ny, 2.2);
+    float edge_weight = (outward.y > 0.0) ? 1.0 : 0.90;
 
-    float dir_hierarchy = (ndotl >= 0.0) ? 1.0 : 0.48;
-    float spec_dir = pow(abs(ndotl), 3.0) * dir_hierarchy;
-    float rim_intensity = c.highlights.x * (1.0 + 0.25 * glow);
-    float inner_glow = 0.13 * (1.0 + 0.35 * glow);
+    // Horizontal center-weighted falloff: fuller in the middle, softer toward left/right ends
+    float x_norm = saturate(abs(p.x) / max(half_size.x, 1.0));
+    float center_bell = 0.42 + 0.58 * pow(saturate(1.0 - x_norm * x_norm), 0.75);
 
-    float rim_spec = rim_band * (0.12 + 0.88 * spec_dir) * rim_intensity;
-    float fresnel_glow = max(fresnel * 0.85, glow_band * 0.45) * (0.28 + 0.72 * spec_dir) * inner_glow;
+    float hairline = 1.0 - smoothstep(0.0, max(1.2 * dpi_scale, 1.0), depth);
+    float soft_bleed = exp(-depth / max(2.6 * dpi_scale, 1.0));
 
-    // Bright-surface subtle contour (exact `glass.hlsl` lines 313-316)
-    float outer_contour = 1.0 - smoothstep(0.0, 2.0 * dpi_scale, depth);
+    float boost = 1.0 + 0.35 * glow + 0.15 * hover;
+
+    float rim_spec = hairline * (0.042 + 0.165 * vert_rim * edge_weight * center_bell) * boost;
+    float inner_bloom = soft_bleed * 0.095 * (vert_glow * edge_weight * center_bell) * boost;
+
+    // Bright-surface subtle outer definition (light mode only)
+    float outer_contour = 1.0 - smoothstep(0.0, 1.4 * dpi_scale, depth);
     float white_bg = smoothstep(0.48, 0.92, luma);
-    col *= (1.0 - white_bg * outer_contour * 0.12);
+    col *= (1.0 - white_bg * outer_contour * 0.09);
 
-    float spec_damp = 1.0 - 0.30 * smoothstep(0.68, 1.0, luma);
-    col = saturate(col + float3(1.0, 1.0, 1.0) * ((rim_spec + fresnel_glow) * spec_damp));
+    float spec_damp = 1.0 - 0.25 * smoothstep(0.68, 1.0, luma);
+    col = saturate(col + float3(1.0, 1.0, 1.0) * ((rim_spec + inner_bloom) * spec_damp));
 
     return float4(col * cov, cov);
 }
