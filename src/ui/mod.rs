@@ -168,13 +168,44 @@ impl IslandUiView {
             ResolvedCombineMode::Always => true,
             ResolvedCombineMode::Never => false,
             ResolvedCombineMode::WhenFull => {
-                let win_count = self.windows.len();
-                if win_count == 0 {
-                    false
-                } else {
-                    let avail_mid_w = (self.bar_logical_w - 20.0 - 170.0 - 300.0).max(180.0);
-                    (avail_mid_w / win_count as f32) < 112.0
+                if self.windows.is_empty() {
+                    return false;
                 }
+                let card_h = self.card_height();
+                let sys_count = self
+                    .pinned
+                    .iter()
+                    .filter(|p| !matches!(p.action, PinnedAction::LaunchPin(_)))
+                    .count() as f32;
+                let sys_zone_w = sys_count * card_h + (sys_count - 1.0).max(0.0) * 4.0 + 17.0;
+                let right_zone_w = 276.0;
+                let avail_mid_w = (self.bar_logical_w
+                    - self.bar_inset() * 2.0
+                    - sys_zone_w
+                    - right_zone_w
+                    - 16.0)
+                    .max(180.0);
+
+                let centered = cfg.resolve_alignment(sys) == ResolvedAlignment::Center;
+                let typo = resolve_typography(cfg.font_preset, cfg.cjk_font_weight);
+                let mut open_apps = std::collections::HashSet::with_capacity(self.windows.len());
+                let mut required_w = 0.0f32;
+                for w in &self.windows {
+                    open_apps.insert(w.app_key.as_str());
+                    let natural_w = track::adaptive_task_card_width(
+                        self.measure_label_width(&w.title, &typo),
+                        centered,
+                    );
+                    required_w += natural_w.min(112.0) + 6.0;
+                }
+                let pinned_launch = self
+                    .pinned
+                    .iter()
+                    .filter(|p| matches!(p.action, PinnedAction::LaunchPin(_)))
+                    .count();
+                let extra_pins = pinned_launch.saturating_sub(open_apps.len()) as f32;
+                required_w += extra_pins * (card_h + 6.0);
+                required_w > avail_mid_w
             }
         }
     }
@@ -416,11 +447,21 @@ impl Render for IslandUiView {
                 .child(divider)
                 .child(task_zone.flex_shrink());
 
+            // True full-bar centering: equal `flex_1()` left/right wings center `cluster` on the
+            // bar's exact geometric midpoint, while `right_slot` keeps its intrinsic min-width so
+            // wide window sets gracefully push left instead of ever colliding with `right_zone`.
+            let right_slot = div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(right_zone);
+
             root = root
                 .child(div().flex_1().min_w_0())
                 .child(cluster)
-                .child(div().flex_1().min_w_0())
-                .child(right_zone);
+                .child(right_slot);
         } else {
             root = root
                 .child(pinned_zone)

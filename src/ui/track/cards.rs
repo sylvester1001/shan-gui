@@ -29,7 +29,7 @@ const TASK_CARD_MAX_W_CENTERED: f32 = 164.0;
 /// Horizontal non-text chrome inside a task card: 2px border + 24px padding + 24px icon + 9px gap + 2px cushion.
 const TASK_CARD_CHROME_W: f32 = 61.0;
 
-fn adaptive_task_card_width(text_w: f32, centered: bool) -> f32 {
+pub(in crate::ui) fn adaptive_task_card_width(text_w: f32, centered: bool) -> f32 {
     let max_w = if centered {
         TASK_CARD_MAX_W_CENTERED
     } else {

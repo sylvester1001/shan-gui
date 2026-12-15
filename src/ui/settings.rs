@@ -39,7 +39,10 @@ use windows::{
 };
 
 use crate::{
-    config::{BarConfig, ThemeMode},
+    config::{
+        BarConfig, CombineMode, ResolvedAlignment, ResolvedCombineMode, TaskbarAlignment,
+        ThemeMode, read_system_taskbar_settings,
+    },
     glass::{
         bridge::{self, SettingsOverlayBitmap, SettingsSurfaceFrame},
         settings_plate::SETTINGS_SHADOW_PAD_LOGICAL,
@@ -56,7 +59,7 @@ use crate::{
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
-const CONTENT_H_LOGICAL: f32 = 492.0;
+const CONTENT_H_LOGICAL: f32 = 586.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
 const TITLEBAR_DRAG_H: f32 = 64.0;
@@ -72,6 +75,11 @@ const BTN_CLOSE: usize = 1;
 const BTN_THEME_SYSTEM: usize = 10;
 const BTN_THEME_CLEAR: usize = 11;
 const BTN_THEME_DARK: usize = 12;
+const BTN_ALIGN_LEFT: usize = 14;
+const BTN_ALIGN_CENTER: usize = 15;
+const BTN_COMBINE_ALWAYS: usize = 16;
+const BTN_COMBINE_WHEN_FULL: usize = 17;
+const BTN_COMBINE_NEVER: usize = 18;
 const BTN_OPEN_CONFIG_DIR: usize = 20;
 const BTN_RESET_DEFAULTS: usize = 21;
 const BTN_OPEN_GITHUB: usize = 22;
@@ -129,7 +137,12 @@ impl SettingsModel {
             GlassToggle::new(toggle_x, row2_y, config.show_task_view_button),
         ];
 
-        let buttons = build_buttons(config.theme);
+        let sys = read_system_taskbar_settings();
+        let buttons = build_buttons(
+            config.theme,
+            config.resolve_alignment(sys),
+            config.resolve_combine_mode(sys),
+        );
 
         Self {
             hwnd_raw: hwnd.0 as isize,
@@ -159,16 +172,24 @@ impl SettingsModel {
             || self.toggles.iter().any(|t| t.hit_rect().contains(lx, ly))
     }
 
-    fn sync_theme_buttons(&mut self) {
+    fn sync_option_buttons(&mut self) {
+        let sys = read_system_taskbar_settings();
+        let active_align = self.config.resolve_alignment(sys);
+        let active_combine = self.config.resolve_combine_mode(sys);
         for b in &mut self.buttons {
-            let target = match b.id {
-                BTN_THEME_SYSTEM => Some(ThemeMode::System),
-                BTN_THEME_CLEAR => Some(ThemeMode::Clear),
-                BTN_THEME_DARK => Some(ThemeMode::Dark),
+            let selected = match b.id {
+                BTN_THEME_SYSTEM => Some(self.config.theme == ThemeMode::System),
+                BTN_THEME_CLEAR => Some(self.config.theme == ThemeMode::Clear),
+                BTN_THEME_DARK => Some(self.config.theme == ThemeMode::Dark),
+                BTN_ALIGN_LEFT => Some(active_align == ResolvedAlignment::Left),
+                BTN_ALIGN_CENTER => Some(active_align == ResolvedAlignment::Center),
+                BTN_COMBINE_ALWAYS => Some(active_combine == ResolvedCombineMode::Always),
+                BTN_COMBINE_WHEN_FULL => Some(active_combine == ResolvedCombineMode::WhenFull),
+                BTN_COMBINE_NEVER => Some(active_combine == ResolvedCombineMode::Never),
                 _ => None,
             };
-            if let Some(mode) = target {
-                b.tone = if self.config.theme == mode {
+            if let Some(is_active) = selected {
+                b.tone = if is_active {
                     GlassButtonTone::Accent
                 } else {
                     GlassButtonTone::Neutral
@@ -193,17 +214,39 @@ impl SettingsModel {
         }
         self.config.theme = mode;
         self.save_config();
-        self.sync_theme_buttons();
+        self.sync_option_buttons();
+        self.dirty = true;
+    }
+
+    fn apply_alignment(&mut self, align: TaskbarAlignment) {
+        if self.config.alignment == align {
+            return;
+        }
+        self.config.alignment = align;
+        self.save_config();
+        self.sync_option_buttons();
+        self.dirty = true;
+    }
+
+    fn apply_combine_mode(&mut self, mode: CombineMode) {
+        if self.config.combine_mode == mode {
+            return;
+        }
+        self.config.combine_mode = mode;
+        self.save_config();
+        self.sync_option_buttons();
         self.dirty = true;
     }
 
     fn reset_defaults(&mut self) {
         let def = BarConfig::default();
         self.config.theme = def.theme;
+        self.config.alignment = def.alignment;
+        self.config.combine_mode = def.combine_mode;
         self.config.show_search_button = def.show_search_button;
         self.config.show_task_view_button = def.show_task_view_button;
         self.save_config();
-        self.sync_theme_buttons();
+        self.sync_option_buttons();
         self.toggles[TOGGLE_SEARCH_IDX].set_checked_animated(def.show_search_button);
         self.toggles[TOGGLE_TASK_VIEW_IDX].set_checked_animated(def.show_task_view_button);
         self.animating = true;
@@ -240,26 +283,18 @@ impl SettingsModel {
         let divider_col = if is_light { 0x00000014 } else { 0xffffff14 };
 
         // Crisp 1px hairline dividers between rows & sections (zero cards, zero boxes!).
-        paint_divider(
-            &mut pixels,
-            w,
-            h,
-            MARGIN_X,
-            CONTENT_W_LOGICAL - MARGIN_X,
-            230.0,
-            divider_col,
-            self.scale,
-        );
-        paint_divider(
-            &mut pixels,
-            w,
-            h,
-            MARGIN_X,
-            CONTENT_W_LOGICAL - MARGIN_X,
-            277.0,
-            divider_col,
-            self.scale,
-        );
+        for y in [230.0, 277.0, 324.0, 371.0] {
+            paint_divider(
+                &mut pixels,
+                w,
+                h,
+                MARGIN_X,
+                CONTENT_W_LOGICAL - MARGIN_X,
+                y,
+                divider_col,
+                self.scale,
+            );
+        }
 
         let labels = [
             // Large clean top-left page title ("设置")
@@ -310,10 +345,28 @@ impl SettingsModel {
                 color: primary_col,
                 centered: false,
             },
+            UiLabelPaint {
+                text: "对齐方式".into(),
+                rect: UiRect::new(MARGIN_X, 278.0, 200.0, 46.0),
+                font_px: 13.5,
+                latin_weight: 500,
+                cjk_weight: 400,
+                color: primary_col,
+                centered: false,
+            },
+            UiLabelPaint {
+                text: "合并按钮".into(),
+                rect: UiRect::new(MARGIN_X, 325.0, 200.0, 46.0),
+                font_px: 13.5,
+                latin_weight: 500,
+                cjk_weight: 400,
+                color: primary_col,
+                centered: false,
+            },
             // Section 3: 配置
             UiLabelPaint {
                 text: "配置".into(),
-                rect: UiRect::new(MARGIN_X, 304.0, 200.0, 16.0),
+                rect: UiRect::new(MARGIN_X, 398.0, 200.0, 16.0),
                 font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
@@ -323,7 +376,7 @@ impl SettingsModel {
             // Section 4: 关于 (left-aligned with page axis, GitHub centered vertically on the right)
             UiLabelPaint {
                 text: "关于".into(),
-                rect: UiRect::new(MARGIN_X, 394.0, 200.0, 16.0),
+                rect: UiRect::new(MARGIN_X, 488.0, 200.0, 16.0),
                 font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
@@ -332,7 +385,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "山鬼".into(),
-                rect: UiRect::new(MARGIN_X, 420.0, 40.0, 20.0),
+                rect: UiRect::new(MARGIN_X, 514.0, 40.0, 20.0),
                 font_px: 15.0,
                 latin_weight: 600,
                 cjk_weight: 600,
@@ -341,7 +394,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: APP_VERSION.into(),
-                rect: UiRect::new(MARGIN_X + 37.0, 422.0, 120.0, 18.0),
+                rect: UiRect::new(MARGIN_X + 37.0, 516.0, 120.0, 18.0),
                 font_px: 11.5,
                 latin_weight: 500,
                 cjk_weight: 400,
@@ -350,7 +403,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "「表独立兮山之上，云容容兮而在下」".into(),
-                rect: UiRect::new(MARGIN_X - 5.0, 446.0, 310.0, 18.0),
+                rect: UiRect::new(MARGIN_X - 5.0, 540.0, 310.0, 18.0),
                 font_px: 12.5,
                 latin_weight: 400,
                 cjk_weight: 400,
@@ -385,9 +438,13 @@ impl SettingsModel {
     }
 }
 
-fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
-    let theme_tone = |m: ThemeMode| {
-        if active_theme == m {
+fn build_buttons(
+    active_theme: ThemeMode,
+    active_align: ResolvedAlignment,
+    active_combine: ResolvedCombineMode,
+) -> Vec<GlassButton> {
+    let tone_if = |on: bool| {
+        if on {
             GlassButtonTone::Accent
         } else {
             GlassButtonTone::Neutral
@@ -397,14 +454,20 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
     // (`ThemeMode::Frost` intentionally hidden from Settings until its frost optics are polished).
     let gap = 10.0;
     let btn_w = (CONTENT_W_LOGICAL - MARGIN_X * 2.0 - gap * 2.0) / 3.0;
+    let right_edge = CONTENT_W_LOGICAL - MARGIN_X;
+    let seg_gap = 8.0;
+    let align_w = 64.0;
+    let combine_w = 58.0;
     let y_theme = 100.0;
-    let y_actions = 330.0;
+    let y_align = 286.0;
+    let y_combine = 333.0;
+    let y_actions = 424.0;
 
     vec![
         // Single top-right circular Liquid Glass close button (`26×26`, aligned to "设置")
         GlassButton::new(
             BTN_CLOSE,
-            UiRect::new(CONTENT_W_LOGICAL - MARGIN_X - 26.0, 22.0, 26.0, 26.0),
+            UiRect::new(right_edge - 26.0, 22.0, 26.0, 26.0),
             "×",
             GlassButtonTone::WindowClose,
         ),
@@ -413,19 +476,61 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
             BTN_THEME_SYSTEM,
             UiRect::new(MARGIN_X, y_theme, btn_w, 32.0),
             "跟随系统",
-            theme_tone(ThemeMode::System),
+            tone_if(active_theme == ThemeMode::System),
         ),
         GlassButton::new(
             BTN_THEME_CLEAR,
             UiRect::new(MARGIN_X + (btn_w + gap), y_theme, btn_w, 32.0),
             "通透",
-            theme_tone(ThemeMode::Clear),
+            tone_if(active_theme == ThemeMode::Clear),
         ),
         GlassButton::new(
             BTN_THEME_DARK,
             UiRect::new(MARGIN_X + (btn_w + gap) * 2.0, y_theme, btn_w, 32.0),
             "暗黑",
-            theme_tone(ThemeMode::Dark),
+            tone_if(active_theme == ThemeMode::Dark),
+        ),
+        // Section 2: Taskbar alignment (`居左` / `居中`)
+        GlassButton::new(
+            BTN_ALIGN_LEFT,
+            UiRect::new(right_edge - align_w * 2.0 - seg_gap, y_align, align_w, 30.0),
+            "居左",
+            tone_if(active_align == ResolvedAlignment::Left),
+        ),
+        GlassButton::new(
+            BTN_ALIGN_CENTER,
+            UiRect::new(right_edge - align_w, y_align, align_w, 30.0),
+            "居中",
+            tone_if(active_align == ResolvedAlignment::Center),
+        ),
+        // Section 2: Combine taskbar buttons (`合并` / `满时` / `不合并`)
+        GlassButton::new(
+            BTN_COMBINE_ALWAYS,
+            UiRect::new(
+                right_edge - combine_w * 3.0 - seg_gap * 2.0,
+                y_combine,
+                combine_w,
+                30.0,
+            ),
+            "合并",
+            tone_if(active_combine == ResolvedCombineMode::Always),
+        ),
+        GlassButton::new(
+            BTN_COMBINE_WHEN_FULL,
+            UiRect::new(
+                right_edge - combine_w * 2.0 - seg_gap,
+                y_combine,
+                combine_w,
+                30.0,
+            ),
+            "满时",
+            tone_if(active_combine == ResolvedCombineMode::WhenFull),
+        ),
+        GlassButton::new(
+            BTN_COMBINE_NEVER,
+            UiRect::new(right_edge - combine_w, y_combine, combine_w, 30.0),
+            "不合并",
+            tone_if(active_combine == ResolvedCombineMode::Never),
         ),
         // Section 3: Practical config actions
         GlassButton::new(
@@ -443,7 +548,7 @@ fn build_buttons(active_theme: ThemeMode) -> Vec<GlassButton> {
         // Section 4: About — GitHub button right-aligned, vertically centered with the two-line block
         GlassButton::new(
             BTN_OPEN_GITHUB,
-            UiRect::new(CONTENT_W_LOGICAL - MARGIN_X - 82.0, 426.0, 82.0, 32.0),
+            UiRect::new(right_edge - 82.0, 520.0, 82.0, 32.0),
             "GitHub",
             GlassButtonTone::Neutral,
         ),
@@ -995,6 +1100,11 @@ unsafe extern "system" fn window_wndproc(
                         BTN_THEME_SYSTEM => m.apply_theme(ThemeMode::System),
                         BTN_THEME_CLEAR => m.apply_theme(ThemeMode::Clear),
                         BTN_THEME_DARK => m.apply_theme(ThemeMode::Dark),
+                        BTN_ALIGN_LEFT => m.apply_alignment(TaskbarAlignment::Left),
+                        BTN_ALIGN_CENTER => m.apply_alignment(TaskbarAlignment::Center),
+                        BTN_COMBINE_ALWAYS => m.apply_combine_mode(CombineMode::Always),
+                        BTN_COMBINE_WHEN_FULL => m.apply_combine_mode(CombineMode::WhenFull),
+                        BTN_COMBINE_NEVER => m.apply_combine_mode(CombineMode::Never),
                         BTN_OPEN_CONFIG_DIR => open_dir = true,
                         BTN_RESET_DEFAULTS => m.reset_defaults(),
                         BTN_OPEN_GITHUB => open_github = true,

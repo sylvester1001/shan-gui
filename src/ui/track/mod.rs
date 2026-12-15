@@ -3,6 +3,8 @@
 mod cards;
 mod drag_chrome;
 
+pub(in crate::ui) use cards::adaptive_task_card_width;
+
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, IntoElement, Pixels, Point};
