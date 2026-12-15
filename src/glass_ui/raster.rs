@@ -1,12 +1,10 @@
-//! Reusable CPU premultiplied-BGRA helpers for `glass_ui` (Pass 2 tracks/cards and Pass 4
-//! crisp DirectWrite `NATURAL_SYMMETRIC` labels).
+//! Minimal CPU premultiplied-BGRA helpers for static `bg_overlay` (rasterized once on open/theme change).
 
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
 };
 
-use super::primitive::{TrackPaint, UiLabelPaint, UiRect};
-use super::spring::lerp_rgba;
+use super::primitive::{UiLabelPaint, UiRect};
 use crate::{
     config::UiFontPreset,
     dwrite::{self, FontPair, LayoutOptions, correct_alpha, unpack_rgba},
@@ -37,72 +35,13 @@ pub fn paint_card(
         r,
         b,
         corner_dp * scale,
-        2.8,
+        2.45,
         fill_rgba,
         over_rounded,
     );
 }
 
-/// Paints a Toggle or Slider pill track into Pass 2 (`bg_overlay`) so Pass 3's HLSL droplet
-/// lens refracts the real track pixels directly on the GPU.
-pub fn paint_track(pixels: &mut [u32], width: i32, height: i32, track: &TrackPaint, scale: f32) {
-    let l = (track.rect.x * scale).round() as i32;
-    let t = (track.rect.y * scale).round() as i32;
-    let r = ((track.rect.x + track.rect.w) * scale).round() as i32;
-    let b = ((track.rect.y + track.rect.h) * scale).round() as i32;
-    let radius = (track.rect.h * 0.5 * scale).max(1.0);
-
-    if track.full_pill_crossfade {
-        let color = lerp_rgba(track.track_rgba, track.active_rgba, track.fill_fraction);
-        fill_squircle(
-            pixels,
-            width,
-            height,
-            l,
-            t,
-            r,
-            b,
-            radius,
-            2.0,
-            color,
-            over_rounded,
-        );
-    } else {
-        fill_squircle(
-            pixels,
-            width,
-            height,
-            l,
-            t,
-            r,
-            b,
-            radius,
-            2.0,
-            track.track_rgba,
-            over_rounded,
-        );
-        let fill_w = (track.rect.w * track.fill_fraction.clamp(0.0, 1.0) * scale).round() as i32;
-        let min_w = (track.rect.h * scale).round() as i32;
-        if fill_w > 1 {
-            let active_r = (l + fill_w.max(min_w)).min(r);
-            fill_squircle(
-                pixels,
-                width,
-                height,
-                l,
-                t,
-                active_r,
-                b,
-                radius,
-                2.0,
-                track.active_rgba,
-                over_rounded,
-            );
-        }
-    }
-}
-
-/// Paints DirectWrite `NATURAL_SYMMETRIC` crisp labels (Google Sans + MiSans) into `pixels`.
+/// Paints DirectWrite `NATURAL_SYMMETRIC` crisp static labels (Google Sans + MiSans) into `pixels`.
 pub fn paint_labels(
     pixels: &mut [u32],
     width: i32,

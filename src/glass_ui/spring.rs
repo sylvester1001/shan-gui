@@ -1,4 +1,4 @@
-//! 144Hz-ready 1D damped harmonic oscillator springs and color interpolation helpers.
+//! 144Hz-ready 1D damped harmonic oscillator springs.
 
 /// 1D second-order damped harmonic oscillator integrated via 4-substep semi-implicit Euler
 /// so spring motion stays identical across 60Hz, 144Hz, and 240Hz+ monitors.
@@ -41,17 +41,6 @@ impl Spring1D {
 #[inline]
 pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
-}
-
-#[inline]
-pub fn lerp_rgba(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |shift: u32| -> u32 {
-        let ca = ((a >> shift) & 0xff) as f32;
-        let cb = ((b >> shift) & 0xff) as f32;
-        lerp_f32(ca, cb, t).round().clamp(0.0, 255.0) as u32
-    };
-    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
 #[cfg(test)]

@@ -33,12 +33,35 @@ pub fn current_theme() -> GlassThemeKind {
 pub enum PlateSlot {
     Primary = 0,
     Secondary = 1,
+    Settings = 2,
 }
 
 impl PlateSlot {
     pub const fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Live render frame produced for the D3D11 glass thread.
+#[derive(Clone, Debug)]
+pub struct SettingsSurfaceFrame {
+    pub content: PhysRect,
+    pub plate: PhysRect,
+    pub corner_logical: f32,
+    pub blur_logical: f32,
+    pub scale: f32,
+    pub cursor_px: [f32; 2],
+    pub animating: bool,
+    pub tracks: Vec<crate::glass_ui::primitive::GlassControlGpu>,
+    pub controls: Vec<crate::glass_ui::primitive::GlassControlGpu>,
+}
+
+#[derive(Clone)]
+pub struct SettingsOverlayBitmap {
+    pub rev: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +189,7 @@ static SECONDARY_BRIDGE: Mutex<Bridge> = Mutex::new(empty_bridge());
 fn lock_slot(slot: PlateSlot) -> std::sync::MutexGuard<'static, Bridge> {
     let target = match slot {
         PlateSlot::Primary => &PRIMARY_BRIDGE,
-        PlateSlot::Secondary => &SECONDARY_BRIDGE,
+        PlateSlot::Secondary | PlateSlot::Settings => &SECONDARY_BRIDGE,
     };
     target.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -444,7 +467,7 @@ pub fn wake_glass_loop() {
     signal_menu();
 }
 
-fn signal_menu() {
+pub fn signal_menu() {
     let raw = menu_event_raw();
     if raw != 0 {
         unsafe {

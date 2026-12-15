@@ -31,7 +31,7 @@ mod focus;
 pub(crate) mod palette;
 mod poll;
 mod right_zone;
-mod settings;
+pub(crate) mod settings;
 pub(crate) mod text_shadow;
 mod track;
 pub(crate) mod typography;

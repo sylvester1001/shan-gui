@@ -10,6 +10,7 @@ mod lifecycle;
 mod pacing;
 pub mod params;
 mod plate;
+pub(crate) mod settings_plate;
 pub(crate) mod shaders;
 mod timing;
 mod window;
@@ -36,6 +37,7 @@ use crate::{
         },
         params::{GlassParams, GlassStyle, ParamsWatcher},
         plate::GlassPlate,
+        settings_plate::SettingsGlass,
         window::create_glass_window,
     },
     layout::{BarLayout, PhysRect, ResolvedGeometry},
@@ -303,6 +305,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     if let Err(err) = sub_plate.precreate(&renderer) {
         log::warn!("glass submenu plate precreate failed: {err:#}");
     }
+    let mut settings_glass = SettingsGlass::new();
 
     let mut click_fx = match fx::ClickFxEngine::new(&renderer.device, &renderer.context) {
         Ok(engine) => Some(engine),
@@ -407,8 +410,12 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         diag::glass_heartbeat(diag::GLASS_PHASE_PLATE);
         menu_plate.begin_frame(&renderer, &mut capture);
         sub_plate.begin_frame(&renderer, &mut capture);
+        settings_glass.begin_frame(&renderer, &mut capture);
         let menu_fading = menu_plate.is_fading() || sub_plate.is_fading();
-        let menu_active = menu_fading || menu_plate.needs_redraw() || sub_plate.needs_redraw();
+        let menu_active = menu_fading
+            || menu_plate.needs_redraw()
+            || sub_plate.needs_redraw()
+            || settings_glass.needs_redraw();
         let fx_tick_now = Instant::now();
         let (fx_active, fx_clear) = click_fx
             .as_mut()
@@ -433,6 +440,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let fx_shader_changed = click_fx
             .as_mut()
             .is_some_and(|engine| engine.poll_hot_reload());
+        let controls_shader_changed = settings_glass.poll_hot_reload(&renderer);
         let theme_kind = bridge::current_theme();
         let theme_changed = theme_kind != last_theme;
         if theme_changed {
@@ -445,7 +453,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         // click FX clear, or initial backdrop), poll capture non-blockingly (`timeout = 0`) and
         // render immediately without sleeping behind a capture wait.
         let pre_cap_clock = select_frame_clock(
-            menu_plate.can_pace_vsync(&capture) || sub_plate.can_pace_vsync(&capture),
+            menu_plate.can_pace_vsync(&capture)
+                || sub_plate.can_pace_vsync(&capture)
+                || settings_glass.can_pace_vsync(&capture),
             fx_active,
         );
         let bar_immediate_render = !rendered_initial
@@ -460,6 +470,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     || fx_shader_changed));
         let has_immediate_render = menu_plate.has_ready_render(&capture)
             || sub_plate.has_ready_render(&capture)
+            || settings_glass.has_ready_render(&capture)
             || bar_immediate_render;
         let cap_timeout = select_capture_wait_ms(
             pre_cap_clock,
@@ -477,7 +488,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
             pre_cap_clock,
             capture.is_wgc(),
             capture.has_frame(),
-            menu_plate.visible() || sub_plate.visible(),
+            menu_plate.visible() || sub_plate.visible() || settings_glass.visible(),
             yield_ctrl.resume_settle.is_active(fx_tick_now),
         );
         let cap = if defer_wgc_capture {
@@ -495,7 +506,10 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         // immediately without rendering. During active popup motion or tab click FX, skip the
         // synchronous `SHQueryUserNotificationState` RPC (`8-10ms`) and `EnumWindows` backdrop
         // cleanliness scans, relying on the <1ms `fullscreen-watch` WinEventHook atomic state.
-        let animating_glass = menu_plate.is_animating() || sub_plate.is_animating() || fx_active;
+        let animating_glass = menu_plate.is_animating()
+            || sub_plate.is_animating()
+            || settings_glass.is_animating()
+            || fx_active;
         if fullscreen::is_fullscreen_hidden()
             || (!animating_glass
                 && cap.any_updated()
@@ -534,7 +548,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         // Re-evaluate after `capture.update()` so if a fresh WGC frame just populated
         // `plate_sources`, the menu plate takes over VSync on this very frame.
         let frame_clock = select_frame_clock(
-            menu_plate.can_pace_vsync(&capture) || sub_plate.can_pace_vsync(&capture),
+            menu_plate.can_pace_vsync(&capture)
+                || sub_plate.can_pace_vsync(&capture)
+                || settings_glass.can_pace_vsync(&capture),
             fx_active,
         );
 
@@ -626,6 +642,12 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let plate_backdrop_updated = cap.plate_updated || plate_refreshed;
         let plate_style_updated = (params_changed || theme_changed) && menu_plate.visible();
         let sub_style_updated = (params_changed || theme_changed) && sub_plate.visible();
+        let settings_style_updated = (params_changed
+            || theme_changed
+            || glass_shader_changed
+            || blur_shader_changed
+            || controls_shader_changed)
+            && settings_glass.visible();
         let mut plate_present_status: Option<PresentStatus> = None;
         if menu_plate.is_fading()
             || plate_backdrop_updated
@@ -663,16 +685,36 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 capture.note_plate_present();
             }
         }
+        let mut settings_present_status: Option<PresentStatus> = None;
+        if settings_glass.visible()
+            && (plate_backdrop_updated
+                || settings_style_updated
+                || settings_glass.needs_redraw())
+        {
+            settings_present_status = settings_glass.draw(
+                &renderer,
+                &mut capture,
+                &cb,
+                params_watcher.params(),
+                theme_kind,
+                plate_backdrop_updated,
+            );
+            if settings_present_status.is_some() {
+                capture.note_plate_present();
+            }
+        }
 
         // State-driven VBlank fallback (symmetric across `BarVsync` and `PlateVsync`):
         // triggers only when DXGI explicitly reports `DXGI_STATUS_OCCLUDED`, the pacing
         // swap chain lacks a valid waitable handle, or `BarVsync` could not render this tick
         // (e.g. during post-fullscreen settle). Never uses `DwmFlush()` or guessed thresholds.
         let any_plate_presented = plate_present_status == Some(PresentStatus::Presented)
-            || sub_present_status == Some(PresentStatus::Presented);
+            || sub_present_status == Some(PresentStatus::Presented)
+            || settings_present_status == Some(PresentStatus::Presented);
         let any_plate_waitable = (menu_plate.can_pace_vsync(&capture)
             && menu_plate.has_waitable_object())
-            || (sub_plate.can_pace_vsync(&capture) && sub_plate.has_waitable_object());
+            || (sub_plate.can_pace_vsync(&capture) && sub_plate.has_waitable_object())
+            || (settings_glass.can_pace_vsync(&capture) && settings_glass.has_waitable_object());
         let needs_vblank_fallback = match frame_clock {
             FrameClock::BarVsync => {
                 !should_render

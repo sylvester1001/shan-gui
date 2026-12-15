@@ -415,41 +415,6 @@ pub fn light() -> Material {
     clear_light_ink_menu()
 }
 
-/// Semantic colors for opaque windows (the upcoming Settings window).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SettingsPalette {
-    pub window_bg: u32,
-    pub card_bg: u32,
-    pub card_border: u32,
-    pub text_primary: u32,
-    pub text_secondary: u32,
-    pub accent: u32,
-}
-
-impl SettingsPalette {
-    pub const fn for_light(is_light: bool) -> Self {
-        if is_light {
-            Self {
-                window_bg: 0xf5f6f8ff,
-                card_bg: 0xffffffff,
-                card_border: 0x0f172a14,
-                text_primary: 0x14161aff,
-                text_secondary: 0x57606aff,
-                accent: 0x2563ebff,
-            }
-        } else {
-            Self {
-                window_bg: 0x12141aff,
-                card_bg: 0x1b1f29ff,
-                card_border: 0xffffff14,
-                text_primary: 0xf4f6faff,
-                text_secondary: 0x9aa3b2ff,
-                accent: 0x60a5faff,
-            }
-        }
-    }
-}
-
 fn dim(color: u32) -> u32 {
     let alpha = ((color & 0xff) as f32 * 0.55).round() as u32;
     (color & 0xffff_ff00) | alpha.min(255)
