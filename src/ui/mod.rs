@@ -180,7 +180,7 @@ impl IslandUiView {
     }
 
     fn card_height(&self) -> f32 {
-        (self.bar_height - 10.0).max(36.0)
+        (self.bar_height - 14.0).max(36.0)
     }
 
     fn card_radius(&self) -> f32 {

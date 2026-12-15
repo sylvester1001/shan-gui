@@ -25,8 +25,8 @@ use gpui::{
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_LINE_METRICS, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
 
 pub(crate) use blur::composite_clear_text_layer_bgra;
@@ -483,7 +483,25 @@ fn rasterize_shadowed_label(
             TextAlign::Leading | TextAlign::Center => pad_phys as f32,
             TextAlign::Trailing => (pad_phys + content_w - max_w_phys) as f32,
         };
-        let draw_y = pad_phys as f32 + ((h_phys as f32 - metrics.height) * 0.5).round();
+        let mut line_metrics = DWRITE_LINE_METRICS::default();
+        let mut line_count = 0u32;
+        let baseline = if unsafe {
+            layout.GetLineMetrics(
+                Some(std::slice::from_mut(&mut line_metrics)),
+                &mut line_count,
+            )
+        }
+        .is_ok()
+            && line_count > 0
+        {
+            line_metrics.baseline
+        } else {
+            metrics.height * 0.78
+        };
+        // Center the optical glyph body (`baseline - 0.28 * em`, balanced between cap-height and
+        // lowercase x-height) at `h_phys * 0.5` instead of centering raw `metrics.height`, so icons
+        // align cleanly with lowercase-heavy titles and all tabs lock onto the exact same baseline.
+        let draw_y = pad_phys as f32 + (h_phys as f32 * 0.5 - (baseline - size * 0.28)).round();
 
         draw.rasterize_glyph_runs(
             &layout,

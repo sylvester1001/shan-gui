@@ -65,7 +65,7 @@ impl IslandUiView {
             text,
             color,
             spec,
-            18.0,
+            20.0,
             TextAlign::Leading,
             None,
             dst_alpha,
