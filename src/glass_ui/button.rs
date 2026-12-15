@@ -177,9 +177,9 @@ impl GlassButton {
             }
             GlassButtonTone::Accent => {
                 if is_light_surface {
-                    ([0.32, 0.54, 1.0, lerp_f32(0.32, 0.40, h)], 1.0, 0.58)
+                    ([0.0, 0.48, 1.0, lerp_f32(0.86, 0.93, h)], 1.0, 0.56)
                 } else {
-                    ([0.08, 0.50, 1.0, lerp_f32(0.50, 0.60, h)], 1.0, 0.60)
+                    ([0.04, 0.52, 1.0, lerp_f32(0.82, 0.90, h)], 1.0, 0.58)
                 }
             }
             GlassButtonTone::WindowControl => {
@@ -236,7 +236,6 @@ impl GlassButton {
             GlassButtonTone::WindowControl | GlassButtonTone::WindowClose
         );
         let color = match self.tone {
-            GlassButtonTone::Accent if is_light_surface => 0x111318ff,
             GlassButtonTone::Accent => 0xffffffff,
             GlassButtonTone::WindowClose if self.hovered || self.pressed => 0xffffffff,
             _ if is_light_surface => 0x14161aff,
