@@ -7,16 +7,20 @@
 
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering},
 };
 
-use windows::Win32::{
-    Foundation::{HWND, RECT},
-    System::SystemInformation::GetTickCount64,
-    UI::WindowsAndMessaging::{
-        FindWindowExW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-        IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+use windows::{
+    Win32::{
+        Foundation::{HWND, RECT},
+        System::SystemInformation::GetTickCount64,
+        UI::WindowsAndMessaging::{
+            FindWindowExW, FindWindowW, GetForegroundWindow, GetWindowRect,
+            GetWindowThreadProcessId, IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, SetWindowPos,
+        },
     },
+    core::w,
 };
 
 use crate::win32::{
@@ -85,7 +89,51 @@ pub fn take_flyout_at_press(within_ms: u64) -> u8 {
 
 static CACHED_START_HWND: AtomicIsize = AtomicIsize::new(0);
 static CACHED_QUICK_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+static CACHED_TRAY_OVERFLOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_START_SCAN_TICK: AtomicU64 = AtomicU64::new(0);
+/// Desired physical right edge for right-anchored shell flyouts (Quick Settings) when in
+/// compact Dock mode (`i32::MIN` = full-width bar; restore native monitor right edge).
+static DOCK_RIGHT_EDGE_PHYS: AtomicI32 = AtomicI32::new(i32::MIN);
+/// Desired physical center X for the native tray overflow popup (`TopLevelWindowForOverflowXamlIsland`),
+/// matching our bar's `^` chevron button (`i32::MIN` = restore native X).
+static TRAY_OVERFLOW_ANCHOR_X_PHYS: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// Updates the resting physical right edge of the bar pill for Quick Settings alignment.
+/// Pass `Some(right_phys)` in Dock mode and `None` in full-width Standard mode.
+pub fn set_dock_right_edge_phys(right_edge: Option<i32>) {
+    DOCK_RIGHT_EDGE_PHYS.store(right_edge.unwrap_or(i32::MIN), Ordering::Release);
+}
+
+/// Updates the resting physical center X of our `^` tray overflow chevron button so
+/// `TopLevelWindowForOverflowXamlIsland` stays pre-aligned even before the first click.
+pub fn set_tray_overflow_anchor_x_phys(anchor_x: Option<i32>) {
+    TRAY_OVERFLOW_ANCHOR_X_PHYS.store(anchor_x.unwrap_or(i32::MIN), Ordering::Release);
+}
+
+/// Caches `TopLevelWindowForOverflowXamlIsland` so the 12ms background guard thread keeps
+/// it aligned across cold-start XAML creation and layout/resize passes.
+pub fn cache_tray_overflow_hwnd(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        CACHED_TRAY_OVERFLOW_HWND.store(hwnd.0 as isize, Ordering::Release);
+    }
+}
+
+fn dock_right_edge_phys() -> Option<i32> {
+    let v = DOCK_RIGHT_EDGE_PHYS.load(Ordering::Acquire);
+    (v != i32::MIN).then_some(v)
+}
+
+fn tray_overflow_anchor_x_phys() -> Option<i32> {
+    let v = TRAY_OVERFLOW_ANCHOR_X_PHYS.load(Ordering::Acquire);
+    (v != i32::MIN).then_some(v)
+}
+
+fn saved_orig_left(hwnd_raw: isize) -> Option<i32> {
+    saved_rects()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.iter().find(|i| i.hwnd_raw == hwnd_raw).map(|i| i.orig.left))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct SavedFlyoutRect {
@@ -111,6 +159,7 @@ fn save_orig_rect_once(hwnd_raw: isize, orig: RECT) {
 pub(crate) fn clear_cached_flyouts() {
     CACHED_START_HWND.store(0, Ordering::Release);
     CACHED_QUICK_SETTINGS_HWND.store(0, Ordering::Release);
+    CACHED_TRAY_OVERFLOW_HWND.store(0, Ordering::Release);
     if let Ok(mut guard) = saved_rects().lock() {
         guard.retain(|item| unsafe { IsWindow(Some(HWND(item.hwnd_raw as *mut _))).as_bool() });
     }
@@ -203,14 +252,15 @@ pub fn quick_settings_shown() -> bool {
 
 /// Fast O(1) alignment check for cached Start Menu and Quick Settings HWNDs.
 /// Called frequently on the background guard thread so keyboard `Win` / `Win+A` openings
-/// also start cleanly at `bar_top` without scanning all desktop windows every tick.
+/// also start cleanly at `bar_top` (and Quick Settings aligns above the Dock right edge).
 pub fn fast_lift_cached_flyouts(max_bottom: i32) {
     if crate::taskbar::fullscreen::is_fullscreen_hidden() {
         return;
     }
-    for (cache, exe) in [
-        (&CACHED_START_HWND, "startmenuexperiencehost.exe"),
-        (&CACHED_QUICK_SETTINGS_HWND, "shellhost.exe"),
+    let dock_right = dock_right_edge_phys();
+    for (cache, exe, align_right) in [
+        (&CACHED_START_HWND, "startmenuexperiencehost.exe", false),
+        (&CACHED_QUICK_SETTINGS_HWND, "shellhost.exe", true),
     ] {
         let raw = cache.load(Ordering::Acquire);
         if raw == 0 {
@@ -223,35 +273,136 @@ pub fn fast_lift_cached_flyouts(max_bottom: i32) {
                 continue;
             }
             let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc).is_ok() && rc.bottom > max_bottom {
-                adjust_flyout_rect(hwnd, exe, "", rc, max_bottom);
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let desired_right = if align_right { dock_right } else { None };
+                adjust_flyout_rect(hwnd, exe, "", rc, max_bottom, desired_right, align_right);
             }
+        }
+    }
+    let overflow_raw = CACHED_TRAY_OVERFLOW_HWND.load(Ordering::Acquire);
+    if overflow_raw != 0 {
+        let hwnd = HWND(overflow_raw as *mut _);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            align_hwnd_above_anchor(
+                hwnd,
+                "TopLevelWindowForOverflowXamlIsland",
+                tray_overflow_anchor_x_phys(),
+                max_bottom,
+                true,
+            );
+        } else {
+            CACHED_TRAY_OVERFLOW_HWND.store(0, Ordering::Release);
         }
     }
 }
 
 /// Aligns an external popup HWND (such as `TopLevelWindowForOverflowXamlIsland`) above
-/// `max_bottom` and records its original rect for clean restoration on exit.
-pub fn lift_hwnd_above_bar(hwnd: HWND, label: &str, max_bottom: i32) {
+/// `max_bottom` and optionally horizontally centered over `anchor_center_x`, recording its
+/// original rect for clean restoration on exit. Returns `false` if the window is not yet
+/// measured (`<= 20px` wide or tall) so cold-start callers keep waiting for XAML layout.
+pub fn align_hwnd_above_anchor(
+    hwnd: HWND,
+    label: &str,
+    anchor_center_x: Option<i32>,
+    max_bottom: i32,
+    restore_x_when_none: bool,
+) -> bool {
     let mut rc = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() && rc.bottom > max_bottom {
-        adjust_flyout_rect(hwnd, label, "", rc, max_bottom);
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return false;
     }
-}
-
-fn adjust_flyout_rect(hwnd: HWND, exe: &str, title: &str, rc: RECT, max_bottom: i32) {
-    if rc.bottom <= max_bottom {
-        return;
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 20 || h <= 20 {
+        return false;
+    }
+    let target_left = if let Some(cx) = anchor_center_x {
+        let mut left = cx - w / 2;
+        if let Some(wa) = crate::win32::window::work_area_at(cx, max_bottom) {
+            let margin = 8;
+            let lo = wa.left + margin;
+            let hi = (wa.right - margin - w).max(lo);
+            left = left.clamp(lo, hi);
+        }
+        left
+    } else if restore_x_when_none {
+        saved_orig_left(hwnd.0 as isize).unwrap_or(rc.left)
+    } else {
+        rc.left
+    };
+    let target_top = if rc.bottom > max_bottom {
+        rc.top - (rc.bottom - max_bottom)
+    } else {
+        rc.top
+    };
+    if (rc.left - target_left).abs() <= 1 && (rc.top - target_top).abs() <= 1 {
+        return true;
     }
     save_orig_rect_once(hwnd.0 as isize, rc);
-
-    let delta = rc.bottom - max_bottom;
     let res = unsafe {
         SetWindowPos(
             hwnd,
             None,
-            rc.left,
-            rc.top - delta,
+            target_left,
+            target_top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    log::info!(
+        "Aligned flyout exe={label} ({},{},{},{}) -> ({},{}) res={:?}",
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        target_left,
+        target_top,
+        res
+    );
+    true
+}
+
+fn adjust_flyout_rect(
+    hwnd: HWND,
+    exe: &str,
+    title: &str,
+    rc: RECT,
+    max_bottom: i32,
+    desired_right_x: Option<i32>,
+    restore_x_when_none: bool,
+) {
+    let w = (rc.right - rc.left).max(1);
+    let target_left = if let Some(right_x) = desired_right_x {
+        let mut left = right_x - w;
+        if let Some(wa) = crate::win32::window::work_area_at(right_x, max_bottom) {
+            let margin = 8;
+            let lo = wa.left + margin;
+            let hi = (wa.right - margin - w).max(lo);
+            left = left.clamp(lo, hi);
+        }
+        left
+    } else if restore_x_when_none {
+        saved_orig_left(hwnd.0 as isize).unwrap_or(rc.left)
+    } else {
+        rc.left
+    };
+    let target_top = if rc.bottom > max_bottom {
+        rc.top - (rc.bottom - max_bottom)
+    } else {
+        rc.top
+    };
+    if (rc.left - target_left).abs() <= 2 && rc.top == target_top {
+        return;
+    }
+    save_orig_rect_once(hwnd.0 as isize, rc);
+
+    let res = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            target_left,
+            target_top,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -261,7 +412,7 @@ fn adjust_flyout_rect(hwnd: HWND, exe: &str, title: &str, rc: RECT, max_bottom: 
     let mut after = RECT::default();
     let _ = unsafe { GetWindowRect(hwnd, &mut after) };
     log::info!(
-        "Aligned flyout exe={exe} title=\"{title}\" shift (-{delta}px) ({},{},{},{}) -> ({},{},{},{}) res={:?}",
+        "Aligned flyout exe={exe} title=\"{title}\" ({},{},{},{}) -> ({},{},{},{}) res={:?}",
         rc.left,
         rc.top,
         rc.right,
@@ -281,10 +432,11 @@ pub fn lift_start_menu_if_needed(max_bottom: i32) {
     if crate::taskbar::fullscreen::is_fullscreen_hidden() {
         return;
     }
+    let dock_right = dock_right_edge_phys();
     for (hwnd, exe, class_name, title, rc, shown) in find_shell_flyout_windows() {
         if exe == "startmenuexperiencehost.exe" && class_name == "Windows.UI.Core.CoreWindow" {
             CACHED_START_HWND.store(hwnd.0 as isize, Ordering::Release);
-            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom, None, false);
         } else if exe == "shellhost.exe"
             && matches!(
                 class_name.as_str(),
@@ -292,9 +444,23 @@ pub fn lift_start_menu_if_needed(max_bottom: i32) {
             )
         {
             CACHED_QUICK_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Release);
-            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom, dock_right, true);
         } else if shown && exe == "controlcenter.exe" {
-            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom, dock_right, true);
+        }
+    }
+    if let Ok(overflow_hwnd) =
+        unsafe { FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) }
+    {
+        if !overflow_hwnd.is_invalid() {
+            CACHED_TRAY_OVERFLOW_HWND.store(overflow_hwnd.0 as isize, Ordering::Release);
+            align_hwnd_above_anchor(
+                overflow_hwnd,
+                "TopLevelWindowForOverflowXamlIsland",
+                tray_overflow_anchor_x_phys(),
+                max_bottom,
+                true,
+            );
         }
     }
 }
@@ -303,15 +469,17 @@ pub fn lift_start_menu_if_needed(max_bottom: i32) {
 /// Returns `true` if at least one known shell flyout window was currently shown.
 pub fn align_and_log_active_panel(tag: &str, max_bottom: i32, log_details: bool) -> bool {
     let mut matched = false;
+    let dock_right = dock_right_edge_phys();
     for (hwnd, exe, class_name, title, rc, shown) in find_shell_flyout_windows() {
         if shown {
             matched = true;
-            if exe == "shellhost.exe"
+            let is_quick_settings = (exe == "shellhost.exe"
                 && matches!(
                     class_name.as_str(),
                     "ControlCenterWindow" | "Windows.UI.Core.CoreWindow"
-                )
-            {
+                ))
+                || exe == "controlcenter.exe";
+            if is_quick_settings && exe == "shellhost.exe" {
                 CACHED_QUICK_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Release);
             }
             if log_details {
@@ -328,7 +496,16 @@ pub fn align_and_log_active_panel(tag: &str, max_bottom: i32, log_details: bool)
             if tag == "notif-center" || (exe == "shellexperiencehost.exe" && rc.top == 0) {
                 continue;
             }
-            adjust_flyout_rect(hwnd, &exe, &title, rc, max_bottom);
+            let desired_right = if is_quick_settings { dock_right } else { None };
+            adjust_flyout_rect(
+                hwnd,
+                &exe,
+                &title,
+                rc,
+                max_bottom,
+                desired_right,
+                is_quick_settings,
+            );
         }
     }
     // If Win+A is hosted by another process/window (not in the list above), dump nearby shown

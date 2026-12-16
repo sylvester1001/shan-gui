@@ -107,6 +107,8 @@ pub struct IslandUiView {
     menu_pinned_wave_x: Option<f32>,
     last_compact_icons: bool,
     right_zone_width_log: Arc<Mutex<f32>>,
+    /// Distance in logical dp from the bar pill's right edge to the exact center of `^`.
+    tray_chevron_from_pill_right_log: Arc<Mutex<Option<f32>>>,
 }
 
 impl IslandUiView {
@@ -191,6 +193,7 @@ impl IslandUiView {
             menu_pinned_wave_x: None,
             last_compact_icons: false,
             right_zone_width_log: Arc::new(Mutex::new(266.0)),
+            tray_chevron_from_pill_right_log: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -230,6 +233,42 @@ impl IslandUiView {
         if self.dock_wave.clear_hover() {
             cx.notify();
         }
+    }
+
+    fn resting_pill_right_phys(&self, is_dock: bool, base_bar_w: f32) -> i32 {
+        if is_dock {
+            let resting_w_phys = (base_bar_w * self.scale_factor)
+                .round()
+                .clamp(120.0, self.bar_width_phys as f32);
+            let resting_left = self.bar_left_phys
+                + ((self.bar_width_phys as f32 - resting_w_phys) * 0.5).round() as i32;
+            resting_left + resting_w_phys.round() as i32
+        } else {
+            self.bar_left_phys + self.bar_width_phys
+        }
+    }
+
+    pub(super) fn tray_overflow_anchor_x_phys(&self) -> Option<i32> {
+        let is_dock = self.config_watcher.config().is_dock_mode();
+        let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
+        if let Ok(guard) = self.tray_chevron_from_pill_right_log.lock() {
+            if let Some(dist_log) = *guard {
+                let pill_right = self.resting_pill_right_phys(is_dock, base_bar_w);
+                return Some(pill_right - (dist_log * self.scale_factor).round() as i32);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok()
+                && pt.x >= self.bar_left_phys
+                && pt.x <= self.bar_left_phys + self.bar_width_phys
+            {
+                return Some(pt.x);
+            }
+        }
+        None
     }
 
     pub(super) fn is_actively_animating(&self) -> bool {
@@ -506,6 +545,8 @@ impl Render for IslandUiView {
                 .flex_shrink_0()
         };
 
+        let chevron_dist_slot = self.tray_chevron_from_pill_right_log.clone();
+        let bar_inset_for_chevron = self.bar_inset();
         let right_capsule = div()
             .h(px(self.card_height()))
             .px(px(4.0))
@@ -518,13 +559,31 @@ impl Render for IslandUiView {
             .items_center()
             .gap(px(2.0))
             .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let (Some(chevron_b), Some(clock_b)) = (bounds.first(), bounds.last()) {
+                    let chevron_cx =
+                        f32::from(chevron_b.origin.x) + f32::from(chevron_b.size.width) * 0.5;
+                    let capsule_right =
+                        f32::from(clock_b.origin.x) + f32::from(clock_b.size.width) + 5.0;
+                    let dist = (capsule_right - chevron_cx) + bar_inset_for_chevron;
+                    if dist > 20.0 {
+                        if let Ok(mut slot) = chevron_dist_slot.lock() {
+                            if slot.map_or(true, |prev| (prev - dist).abs() >= 0.5) {
+                                *slot = Some(dist);
+                            }
+                        }
+                    }
+                }
+            })
             .child(self.render_utility_button(
                 "btn-tray-overflow",
                 self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
                 |_| "显示隐藏的图标".to_string(),
                 |view, _, _| {
+                    let anchor_x = view.tray_overflow_anchor_x_phys();
                     crate::taskbar::shell::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
+                        anchor_x,
                     );
                 },
                 cx,
@@ -1153,6 +1212,20 @@ impl Render for IslandUiView {
         {
             window.request_animation_frame();
         }
+
+        // Publish the resting Dock pill's right edge and `^` chevron center X (independent of
+        // 120Hz hover wave) so native Quick Settings and Tray Overflow stay pre-aligned even
+        // before the first click, and cleanly restore in Standard mode.
+        let resting_pill_right = self.resting_pill_right_phys(is_dock, base_bar_w);
+        let dock_flyout_right_phys = is_dock.then_some(resting_pill_right);
+        crate::taskbar::shell::flyout::set_dock_right_edge_phys(dock_flyout_right_phys);
+        let tray_anchor_x_phys = self
+            .tray_chevron_from_pill_right_log
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|dist_log| resting_pill_right - (dist_log * self.scale_factor).round() as i32);
+        crate::taskbar::shell::flyout::set_tray_overflow_anchor_x_phys(tray_anchor_x_phys);
 
         let is_compact_pill = is_dock || (self.bar_logical_w - live_bar_w) > 0.5;
         let pill_publish = if is_compact_pill {
