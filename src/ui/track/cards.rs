@@ -157,11 +157,6 @@ impl IslandUiView {
         };
 
         let side = self.card_height();
-        let slot_h = if compact_large {
-            (self.bar_height - 6.0).max(side)
-        } else {
-            side
-        };
         let is_floating = anim.floating_size.is_some();
         let radius = self.card_radius();
         let button = div()
@@ -173,7 +168,7 @@ impl IslandUiView {
             .when_else(
                 is_floating,
                 |this| this.size_full(),
-                |this| this.w(px(side)).h(px(slot_h)).flex_shrink_0(),
+                |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
             )
             .rounded(px(radius))
             .when(!is_floating, |this| {
@@ -355,9 +350,13 @@ impl IslandUiView {
                     spread_radius: px(0.5),
                 }])
             });
+        // In compact/merged mode the icon hit-box stays an exact `card_height × card_height`
+        // square (so click GlassWave ripples stay square), while the indicator dot sits slightly
+        // below the box (`-2dp`) near the glass bar's bottom rim for crisp clearance under icons.
+        let bottom_offset = if compact_dot { px(-2.0) } else { px(2.0) };
         div()
             .absolute()
-            .bottom(px(2.0))
+            .bottom(bottom_offset)
             .left_0()
             .right_0()
             .flex()
@@ -562,7 +561,6 @@ impl IslandUiView {
         let group_elem_id = hasher.finish() as usize;
 
         let side = self.card_height();
-        let slot_h = (self.bar_height - 6.0).max(side);
         let is_floating = anim.floating_size.is_some();
         let radius = self.card_radius();
         let base = div().id(("app-group", group_elem_id));
@@ -582,10 +580,9 @@ impl IslandUiView {
         .when_else(
             is_floating,
             |this| this.size_full(),
-            |this| this.w(px(side)).h(px(slot_h)).flex_shrink_0(),
+            |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
         )
         .rounded(px(radius))
-        .overflow_hidden()
         .when(!is_floating, |this| this.cursor_pointer())
         .flex()
         .items_center()

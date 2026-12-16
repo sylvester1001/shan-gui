@@ -299,7 +299,8 @@ impl Render for IslandUiView {
             pinned_els.push(self.render_pinned_button(item, None, false, compact_icons, cx));
         }
         let system_els = pinned_els;
-        let task_gap_px = if compact_icons { 4.0 } else { 6.0 };
+        let sys_gap_px = if compact_icons { 6.0 } else { 4.0 };
+        let task_gap_px = if compact_icons { 8.0 } else { 6.0 };
         let track = self.render_app_track(
             compact_icons,
             centered,
@@ -316,7 +317,7 @@ impl Render for IslandUiView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(sys_gap_px))
             .flex_shrink_0()
             .children(system_els);
 
@@ -332,6 +333,7 @@ impl Render for IslandUiView {
         let keys_snapshot = self.slot_keys.clone();
         let offsets_snapshot = track.applied_offsets;
         let task_zone = div()
+            .h_full()
             .min_w_0()
             .flex()
             .flex_row()
@@ -440,7 +442,7 @@ impl Render for IslandUiView {
 
         let side = self.card_height();
         let pinned_w = sys_btn_count as f32 * side
-            + (sys_btn_count.saturating_sub(1)) as f32 * 4.0;
+            + (sys_btn_count.saturating_sub(1)) as f32 * sys_gap_px;
         let right_w = self
             .right_zone_width_log
             .lock()
