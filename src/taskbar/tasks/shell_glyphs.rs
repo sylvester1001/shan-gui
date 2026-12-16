@@ -4,6 +4,7 @@
 //! use the pictures checked in under `assets/icons`.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub fn search_icon_file_name(active: bool, light: bool) -> &'static str {
     match (active, light) {
@@ -15,12 +16,27 @@ pub fn search_icon_file_name(active: bool, light: bool) -> &'static str {
 }
 
 pub fn search_icon_png(active: bool, light: bool) -> Option<PathBuf> {
-    client_core_file(
-        Path::new("StartMenu")
-            .join("Assets")
-            .join("SearchIcons")
-            .join(search_icon_file_name(active, light)),
-    )
+    static CACHE: OnceLock<[Option<PathBuf>; 4]> = OnceLock::new();
+    let table = CACHE.get_or_init(|| {
+        let base = client_core_dir();
+        let resolve = |a, l| {
+            let p = base
+                .as_ref()?
+                .join("StartMenu")
+                .join("Assets")
+                .join("SearchIcons")
+                .join(search_icon_file_name(a, l));
+            p.is_file().then_some(p)
+        };
+        [
+            resolve(false, false),
+            resolve(true, false),
+            resolve(false, true),
+            resolve(true, true),
+        ]
+    });
+    let idx = (usize::from(light) << 1) | usize::from(active);
+    table[idx].clone()
 }
 
 /// Windows mode from `HKCU\...\Themes\Personalize\SystemUsesLightTheme`.
@@ -60,19 +76,15 @@ pub fn bundled_icon(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn client_core_file(relative: PathBuf) -> Option<PathBuf> {
+fn client_core_dir() -> Option<PathBuf> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let apps = Path::new(&root).join("SystemApps");
     let dir = std::fs::read_dir(&apps).ok()?;
     for ent in dir.flatten() {
         let name = ent.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with("MicrosoftWindows.Client.Core_") {
-            continue;
-        }
-        let path = ent.path().join(&relative);
-        if path.is_file() {
-            return Some(path);
+        if name.starts_with("MicrosoftWindows.Client.Core_") {
+            return Some(ent.path());
         }
     }
     None

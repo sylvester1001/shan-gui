@@ -141,18 +141,28 @@ impl IslandUiView {
         let Some(press) = self.slot_presses.get(index).cloned() else {
             return;
         };
-        let fx_token = crate::glass::fx::trigger_tab_click(
-            self.config_watcher.config().click_effect,
-            [
+        let card_h = self.card_height();
+        let compact = self.effective_compact_icons();
+        let (fx_x, fx_y, fx_w, fx_h) = if compact {
+            let cx = f32::from(slot_bounds.origin.x) + f32::from(slot_bounds.size.width) * 0.5;
+            (cx - card_h * 0.5, self.bar_inset(), card_h, card_h)
+        } else {
+            (
                 f32::from(slot_bounds.origin.x),
-                f32::from(slot_bounds.origin.y),
+                (f32::from(slot_bounds.origin.y) - self.overflow_top_logical).max(0.0),
                 f32::from(slot_bounds.size.width),
                 f32::from(slot_bounds.size.height),
-            ],
+            )
+        };
+        let click_y =
+            (f32::from(ev.position.y) - self.overflow_top_logical).clamp(fx_y, fx_y + fx_h);
+        let fx_token = crate::glass::fx::trigger_tab_click(
+            self.config_watcher.config().click_effect,
+            [fx_x, fx_y, fx_w, fx_h],
             self.card_radius(),
-            [f32::from(ev.position.x), f32::from(ev.position.y)],
+            [f32::from(ev.position.x), click_y],
         );
-        let mode = if self.effective_compact_icons() {
+        let mode = if compact {
             TrackMode::Group
         } else {
             TrackMode::Separate
@@ -201,6 +211,7 @@ impl IslandUiView {
         if let Some(drag) = self.drag.as_mut() {
             if !drag.dragging {
                 drag.dragging = true;
+                self.dock_wave.clear_hover();
                 crate::glass::fx::cancel_tab_click(drag.fx_token);
                 hover_tip::hide_now();
                 preview::hide_now();
@@ -388,7 +399,10 @@ pub(super) fn install_track_pointer(entity: Entity<IslandUiView>, window: &mut W
             if !phase.bubble() {
                 return;
             }
-            let _ = entity.update(cx, |view, cx| view.track_mouse_move(ev, cx));
+            let _ = entity.update(cx, |view, cx| {
+                view.wave_mouse_move(ev, cx);
+                view.track_mouse_move(ev, cx);
+            });
         }
     });
     window.on_mouse_event({

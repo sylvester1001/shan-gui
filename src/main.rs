@@ -70,7 +70,7 @@ fn main() {
         .run(move |cx: &mut App| {
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(geom.bar_logical)),
+                    window_bounds: Some(WindowBounds::Windowed(geom.ui_logical)),
                     titlebar: None,
                     window_background: WindowBackgroundAppearance::Transparent,
                     focus: false,

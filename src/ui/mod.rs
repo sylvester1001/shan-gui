@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Render,
-    Styled, Window, canvas, div, prelude::FluentBuilder, px, rgba,
+    Bounds, BoxShadow, Context, Corners, InteractiveElement, IntoElement, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, Size, Styled, Window, canvas, div, point,
+    prelude::FluentBuilder, px, rgba,
 };
 
 use crate::{
@@ -14,7 +15,7 @@ use crate::{
     taskbar::{
         fullscreen::FullscreenDetector,
         hover_tip,
-        menu::request_bar_settings_menu,
+        menu::{MenuAnchor, request_bar_settings_menu},
         pinned::{PinnedAction, PinnedItem, items_for_config},
         pins::{ProgramRef, TrackOrder},
         plugin::{PluginRegistry, PluginSlot},
@@ -25,6 +26,7 @@ use crate::{
 
 mod anchor;
 mod components;
+mod dock_wave;
 mod drag_input;
 mod drag_motion;
 mod focus;
@@ -39,9 +41,16 @@ pub(crate) mod typography;
 mod win32_host;
 
 use anchor::SlotLayout;
+use dock_wave::{
+    DockWaveState, WaveAnchor, WaveLayoutInput, solve_settled_peak_item, solve_wave_layout,
+};
 use drag_input::{SlotAction, SlotPress, TrackDrag, install_track_pointer};
 use drag_motion::DragMotionState;
 use focus::{PendingFocus, WindowSnapshot};
+use track::{
+    COMPACT_APP_ICON_SIZE, WaveIconPaint, WaveIndicatorPaint, WaveSlotBox,
+    compact_pinned_icon_size,
+};
 use typography::resolve_typography;
 
 /// Stable identity for one slot in the unified app track, decoupling anchor
@@ -60,6 +69,8 @@ pub struct IslandUiView {
     bar_left_phys: i32,
     bar_width_phys: i32,
     bar_top_phys: i32,
+    overflow_top_phys: i32,
+    overflow_top_logical: f32,
     scale_factor: f32,
     bar_height: f32,
     bar_corner_radius: f32,
@@ -90,6 +101,10 @@ pub struct IslandUiView {
     dock_width_initialized: bool,
     dock_width_animating: bool,
     dock_width_last_tick: Instant,
+    dock_wave: DockWaveState,
+    wave_hit_x_span: (f32, f32),
+    last_wave_input: Option<WaveLayoutInput>,
+    last_compact_icons: bool,
     right_zone_width_log: Arc<Mutex<f32>>,
 }
 
@@ -137,6 +152,8 @@ impl IslandUiView {
             bar_left_phys: geom.bar_phys.left,
             bar_width_phys: geom.bar_phys.width(),
             bar_top_phys: geom.bar_phys.top,
+            overflow_top_phys: geom.overflow_top_phys,
+            overflow_top_logical: geom.overflow_top_logical,
             scale_factor: geom.scale_factor,
             bar_height: layout.height,
             bar_corner_radius: layout.corner_radius,
@@ -167,7 +184,123 @@ impl IslandUiView {
             dock_width_initialized: false,
             dock_width_animating: false,
             dock_width_last_tick: Instant::now(),
+            dock_wave: DockWaveState::new(),
+            wave_hit_x_span: (0.0, 0.0),
+            last_wave_input: None,
+            last_compact_icons: false,
             right_zone_width_log: Arc::new(Mutex::new(266.0)),
+        }
+    }
+
+    pub(super) fn is_actively_animating(&self) -> bool {
+        self.dock_wave.is_animating() || self.dock_width_animating || self.is_dragging()
+    }
+
+    /// Lazily resolves the closed-form settled peak `MenuAnchor` for wave item `wave_idx`
+    /// only when hover/click actually triggers (zero per-frame work during animation).
+    pub(super) fn settled_wave_anchor(
+        &self,
+        wave_idx: usize,
+        base_icon_dp: f32,
+    ) -> Option<MenuAnchor> {
+        let input = self.last_wave_input?;
+        let (settled_cx, settled_w, settled_scale) = solve_settled_peak_item(&input, wave_idx)?;
+        let scale = self.scale_factor.max(1.0);
+        let glass_top = self.overflow_top_logical;
+        let glass_slot_top = glass_top + self.bar_inset();
+        let glass_slot_bottom = glass_slot_top + self.card_height();
+        let rest_bottom = glass_top + (self.bar_height + base_icon_dp) * 0.5;
+        let settled_icon_sz = base_icon_dp * settled_scale;
+        let settled_delta = (settled_icon_sz - base_icon_dp).max(0.0);
+        let settled_icon_top = rest_bottom - settled_delta * 0.20 - settled_icon_sz;
+        let settled_hit_top = glass_slot_top.min(settled_icon_top);
+        let ui_top_phys = self.bar_top_phys - self.overflow_top_phys;
+        let btn_left =
+            self.bar_left_phys + ((settled_cx - settled_w * 0.5) * scale).round() as i32;
+        let btn_right =
+            self.bar_left_phys + ((settled_cx + settled_w * 0.5) * scale).round() as i32;
+        let btn_top = ui_top_phys + (settled_hit_top * scale).round() as i32;
+        let btn_bottom = ui_top_phys + (glass_slot_bottom * scale).round() as i32;
+        Some(MenuAnchor {
+            button: PhysRect {
+                left: btn_left,
+                top: btn_top,
+                right: btn_right.max(btn_left + 1),
+                bottom: btn_bottom.max(btn_top + 1),
+            },
+            bar_left: self.bar_left_phys,
+            bar_right: self.bar_left_phys + self.bar_width_phys,
+            bar_top: self.bar_top_phys.min(btn_top),
+            scale,
+        })
+    }
+
+    pub(super) fn settled_wave_anchor_for_app(&self, app_idx: usize) -> Option<MenuAnchor> {
+        let input = self.last_wave_input?;
+        self.settled_wave_anchor(input.sys_count + app_idx, COMPACT_APP_ICON_SIZE)
+    }
+
+    /// Clean geometric cursor-bounds check run by the 150ms poll loop so fast exits into
+    /// `HTTRANSPARENT` wings always settle cleanly without touching Win32 messages, while
+    /// holding the wave steady whenever the user is interacting with an open preview or menu.
+    pub(super) fn reconcile_wave_cursor_bounds(&mut self) -> bool {
+        if !self.dock_wave.is_hovered() {
+            return false;
+        }
+        if crate::taskbar::preview::is_open() || crate::taskbar::menu::is_open() {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let scale = self.scale_factor.max(1.0);
+                let (x_min, x_max) = self.wave_hit_x_span;
+                let left_phys = self.bar_left_phys + (x_min * scale).floor() as i32;
+                let right_phys = self.bar_left_phys + (x_max * scale).ceil() as i32;
+                let bottom_phys =
+                    self.bar_top_phys + (self.bar_height * scale).ceil() as i32 + 2;
+                let in_glass_band = x_max > x_min
+                    && pt.x >= left_phys
+                    && pt.x <= right_phys
+                    && pt.y >= self.bar_top_phys
+                    && pt.y <= bottom_phys;
+                let in_overflow_head = crate::glass::bridge::bar_overflow_hit_rect_phys()
+                    .is_some_and(|r| {
+                        pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+                    });
+                if !in_glass_band && !in_overflow_head {
+                    return self.dock_wave.clear_hover();
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn wave_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let eligible = self.last_compact_icons
+            && self.config_watcher.config().dock_magnify
+            && !self.is_dragging();
+        if !eligible {
+            if self.dock_wave.clear_hover() {
+                cx.notify();
+            }
+            return;
+        }
+        let px_x = f32::from(ev.position.x);
+        let px_y = f32::from(ev.position.y);
+        let (x_min, x_max) = self.wave_hit_x_span;
+        let inside = x_max > x_min
+            && px_y >= 0.0
+            && px_y <= self.overflow_top_logical + self.bar_height + 2.0
+            && px_x >= x_min
+            && px_x <= x_max;
+        if !inside && (crate::taskbar::preview::is_open() || crate::taskbar::menu::is_open()) {
+            return;
+        }
+        if self.dock_wave.set_hover(inside, px_x) {
+            cx.notify();
         }
     }
 
@@ -264,6 +397,7 @@ impl IslandUiView {
             bar_left_phys: self.bar_left_phys,
             bar_width_phys: self.bar_width_phys,
             bar_top_phys: self.bar_top_phys,
+            overflow_top_phys: self.overflow_top_phys,
             scale_factor: self.scale_factor,
             look: crate::theme::tooltip_look(
                 cfg.font_preset,
@@ -283,6 +417,7 @@ impl Render for IslandUiView {
         let cfg = self.config_watcher.config().clone();
         let alignment = cfg.effective_alignment(self.config_watcher.sys_settings());
         let compact_icons = self.effective_compact_icons();
+        self.last_compact_icons = compact_icons;
         let centered = alignment == ResolvedAlignment::Center;
         let idle_style = cfg.inactive_card_style;
         let typo = resolve_typography(cfg.font_preset, cfg.cjk_font_weight);
@@ -290,72 +425,19 @@ impl Render for IslandUiView {
         let font_weight = ui_font.weight;
 
         let right_plugins = self.plugins.render_slot(PluginSlot::Right, window, cx);
-        let pinned_snapshot = self.pinned.clone();
-        let mut pinned_els = Vec::new();
-        for item in &pinned_snapshot {
-            if matches!(item.action, PinnedAction::LaunchPin(_)) {
-                continue;
-            }
-            pinned_els.push(self.render_pinned_button(item, None, false, compact_icons, cx));
-        }
-        let system_els = pinned_els;
-        let sys_gap_px = if compact_icons { 6.0 } else { 4.0 };
+        let system_items: Vec<PinnedItem> = self
+            .pinned
+            .iter()
+            .filter(|item| !matches!(item.action, PinnedAction::LaunchPin(_)))
+            .cloned()
+            .collect();
+        let sys_btn_count = system_items.len();
+        let sys_gap_px = if compact_icons { 8.0 } else { 4.0 };
         let task_gap_px = if compact_icons { 8.0 } else { 6.0 };
-        let track = self.render_app_track(
-            compact_icons,
-            centered,
-            idle_style,
-            &typo,
-            task_gap_px,
-            anim_now,
-            cx,
-        );
-        let floating_overlay = track.floating_overlay;
-
-        let sys_btn_count = system_els.len();
-        let pinned_zone = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(sys_gap_px))
-            .flex_shrink_0()
-            .children(system_els);
+        let resolved_track = self.resolve_app_track(compact_icons);
+        let app_count = resolved_track.len();
 
         let pal = self.ui_palette();
-        let divider = div()
-            .w(px(1.0))
-            .h(px(26.0))
-            .bg(rgba(pal.divider))
-            .flex_shrink_0();
-
-        let task_gap = px(task_gap_px);
-        let bounds_slot = self.slot_bounds.clone();
-        let keys_snapshot = self.slot_keys.clone();
-        let offsets_snapshot = track.applied_offsets;
-        let task_zone = div()
-            .h_full()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(task_gap)
-            .overflow_hidden()
-            .on_children_prepainted(move |bounds, _, _| {
-                if let Ok(mut slot) = bounds_slot.lock() {
-                    *slot = keys_snapshot
-                        .iter()
-                        .cloned()
-                        .zip(bounds)
-                        .zip(offsets_snapshot.iter().copied())
-                        .map(|((key, mut bounds), applied_x)| {
-                            bounds.origin.x -= px(applied_x);
-                            SlotLayout { key, bounds }
-                        })
-                        .collect();
-                }
-            })
-            .children(track.items);
-
         let capsule_divider = || {
             div()
                 .w(px(1.0))
@@ -449,20 +531,31 @@ impl Render for IslandUiView {
             .map(|g| *g)
             .unwrap_or(266.0);
         let is_dock = cfg.is_dock_mode();
-        let target_bar_w = if is_dock {
-            let track_n = self.slot_keys.len();
-            let task_w = track_n as f32 * side
-                + (track_n.saturating_sub(1)) as f32 * task_gap_px;
-            let gaps = 24.0; // 3 gaps of 8dp between [pinned_zone, divider, task_zone, right_zone]
-            let content_w = self.bar_inset() * 2.0 + pinned_w + 1.0 + task_w + right_w + gaps;
+        let divider_span = if compact_icons { 13.0f32 } else { 17.0f32 }; // compact 6+1+6 macOS hairline in merged/Dock mode
+        let base_target_bar_w = if is_dock {
+            let task_w = app_count as f32 * side
+                + (app_count.saturating_sub(1)) as f32 * task_gap_px;
+            let between_sys_and_app = if sys_btn_count > 0 && app_count > 0 {
+                divider_span
+            } else {
+                0.0
+            };
+            let right_gap = 8.0;
+            let content_w = self.bar_inset() * 2.0
+                + pinned_w
+                + between_sys_and_app
+                + task_w
+                + right_gap
+                + right_w;
             content_w.clamp(280.0, self.bar_logical_w)
         } else {
             self.bar_logical_w
         };
 
-        // Strictly monotonic analytic exponential ease (`1 - exp(-k * dt)`): guaranteed zero
-        // overshoot and zero end-of-motion jitter at any refresh rate or frame drop, while
-        // starting smoothly from rest without a stale idle-time jump.
+        // Strictly monotonic analytic exponential ease (`1 - exp(-k * dt)`): drives ONLY the
+        // resting base bar width (mode switching and window count changes). Hover wave expansion
+        // is added algebraically on the exact same frame (`live_bar_w = base + wave.extra_width`)
+        // so the glass edges never lag behind the magnified icons.
         let dt = if self.dock_width_animating {
             anim_now
                 .saturating_duration_since(self.dock_width_last_tick)
@@ -475,18 +568,18 @@ impl Render for IslandUiView {
 
         let dock_width_animating = if !self.dock_width_initialized {
             self.dock_width_initialized = true;
-            self.dock_width_current = target_bar_w;
+            self.dock_width_current = base_target_bar_w;
             false
         } else {
-            let diff = target_bar_w - self.dock_width_current;
+            let diff = base_target_bar_w - self.dock_width_current;
             if diff.abs() < 0.4 {
-                self.dock_width_current = target_bar_w;
+                self.dock_width_current = base_target_bar_w;
                 false
             } else {
                 let alpha = 1.0 - (-16.0 * dt).exp();
                 self.dock_width_current += diff * alpha;
-                if (target_bar_w - self.dock_width_current).abs() < 0.4 {
-                    self.dock_width_current = target_bar_w;
+                if (base_target_bar_w - self.dock_width_current).abs() < 0.4 {
+                    self.dock_width_current = base_target_bar_w;
                     false
                 } else {
                     true
@@ -494,22 +587,22 @@ impl Render for IslandUiView {
             }
         };
         self.dock_width_animating = dock_width_animating;
-        let current_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
-        let is_compact_pill = is_dock || (self.bar_logical_w - current_bar_w) > 0.5;
+        let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
+        let base_is_compact_pill = is_dock || (self.bar_logical_w - base_bar_w) > 0.5;
+        let drag_active = self.is_dragging()
+            || still_animating
+            || self.drag_motion.is_animating(anim_now, self.scale_factor);
+        let wave_mode =
+            compact_icons && cfg.dock_magnify && !drag_active && (is_dock || !base_is_compact_pill);
 
-        let mut root = div()
-            .id("island-ui-root")
-            .relative()
-            .size_full()
+        let bar_backdrop = div()
+            .id("island-bar-backdrop")
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(self.overflow_top_logical))
+            .h(px(self.bar_height))
             .bg(gpui::transparent_black())
-            .font(ui_font)
-            .when(!is_compact_pill, |this| {
-                this.px(px(self.bar_inset())).gap(px(8.0))
-            })
-            .when(is_compact_pill, |this| this.justify_center())
-            .flex()
-            .flex_row()
-            .items_center()
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(|view, ev: &MouseUpEvent, _, _| {
@@ -529,39 +622,437 @@ impl Render for IslandUiView {
                 }),
             );
 
-        if is_compact_pill {
-            let mut shell = div()
-                .w(px(current_bar_w))
+        let mut root = div()
+            .id("island-ui-root")
+            .relative()
+            .size_full()
+            .bg(gpui::transparent_black())
+            .font(ui_font)
+            .child(bar_backdrop);
+
+        let mut wave_animating = false;
+        let mut live_bar_w = base_bar_w;
+        let mut overflow_hit_phys: Option<PhysRect> = None;
+        let floating_overlay;
+
+        if wave_mode {
+            wave_animating = self.dock_wave.tick(anim_now);
+            let min_left = self.bar_inset();
+            let max_right =
+                (self.bar_logical_w - self.bar_inset() - 8.0 - right_w).max(min_left + 120.0);
+            let anchor = if is_dock {
+                WaveAnchor::Center {
+                    center_x: self.bar_logical_w * 0.5 - 0.5 * (8.0 + right_w),
+                    min_left,
+                    max_right,
+                }
+            } else if centered {
+                WaveAnchor::Center {
+                    center_x: self.bar_logical_w * 0.5,
+                    min_left,
+                    max_right,
+                }
+            } else {
+                WaveAnchor::Left {
+                    left_x: min_left,
+                    max_right,
+                }
+            };
+
+            let wave_input = WaveLayoutInput {
+                sys_count: sys_btn_count,
+                app_count,
+                base_slot: side,
+                base_icon_dp: COMPACT_APP_ICON_SIZE,
+                peak_icon_dp: cfg.dock_magnify_size.peak_icon_dp(),
+                sys_gap: sys_gap_px,
+                app_gap: task_gap_px,
+                divider_span,
+                anchor,
+                gain: self.dock_wave.gain(),
+                cursor_x: self.dock_wave.cursor_x(),
+            };
+            let wave = solve_wave_layout(&wave_input);
+            self.last_wave_input = Some(wave_input);
+
+            self.wave_hit_x_span = (
+                wave.strip_left - 4.0,
+                wave.strip_left + wave.strip_width + 4.0,
+            );
+            if is_dock {
+                live_bar_w = (base_bar_w + wave.extra_width).clamp(280.0, self.bar_logical_w);
+            }
+
+            let glass_top = self.overflow_top_logical;
+            let glass_slot_top = glass_top + self.bar_inset();
+            let glass_slot_bottom = glass_slot_top + side;
+            let indicator_bottom_y = glass_slot_bottom + 2.0;
+            let scale = self.scale_factor.max(1.0);
+            let ui_top_phys = self.bar_top_phys - self.overflow_top_phys;
+            let mut overflow_union: Option<(f32, f32, f32, f32)> = None;
+
+            let build_wave_box = |idx: usize, base_icon_dp: f32| -> WaveSlotBox {
+                let item = wave.items[idx];
+                let icon_size = base_icon_dp * item.scale;
+                let delta = (icon_size - base_icon_dp).max(0.0);
+                let rest_bottom = glass_top + (self.bar_height + base_icon_dp) * 0.5;
+                let lift = delta * 0.20;
+                let abs_bottom_y = rest_bottom - lift;
+                let icon_top = abs_bottom_y - icon_size;
+                let left_rel = item.center_x - item.slot_width * 0.5;
+                let hit_top = glass_slot_top.min(icon_top);
+                let hit_h = (glass_slot_bottom - hit_top).max(side);
+                WaveSlotBox {
+                    left_rel,
+                    slot_w: item.slot_width,
+                    hit_top,
+                    hit_h,
+                    icon_size,
+                    icon_top,
+                    abs_center_x: wave.strip_left + item.center_x,
+                    abs_bottom_y,
+                    indicator_bottom_y,
+                    wave_idx: idx,
+                    base_icon_dp,
+                }
+            };
+
+            let mut extend_overflow = |wb: WaveSlotBox| {
+                if self.dock_wave.gain() <= 0.01 || wb.icon_top >= glass_top {
+                    return;
+                }
+                let l = wb.abs_center_x - wb.icon_size * 0.5 - 2.0;
+                let r = wb.abs_center_x + wb.icon_size * 0.5 + 2.0;
+                let t = (wb.icon_top - 2.0).max(0.0);
+                let b = glass_top + 1.0;
+                overflow_union = Some(match overflow_union {
+                    Some((ul, ut, ur, ub)) => (ul.min(l), ut.min(t), ur.max(r), ub.max(b)),
+                    None => (l, t, r, b),
+                });
+            };
+
+            let mut wave_paints: Vec<WaveIconPaint> =
+                Vec::with_capacity(sys_btn_count + app_count);
+            let mut wave_indicators: Vec<WaveIndicatorPaint> = Vec::with_capacity(app_count);
+            let mut sys_els = Vec::with_capacity(sys_btn_count);
+            for (idx, item) in system_items.iter().enumerate() {
+                let wb = build_wave_box(idx, compact_pinned_icon_size(&item.action));
+                extend_overflow(wb);
+                sys_els.push(self.render_pinned_button_wave(
+                    item,
+                    None,
+                    false,
+                    wb,
+                    &mut wave_paints,
+                    cx,
+                ));
+            }
+
+            let mut app_wave_boxes = Vec::with_capacity(app_count);
+            for j in 0..app_count {
+                let wb = build_wave_box(sys_btn_count + j, COMPACT_APP_ICON_SIZE);
+                extend_overflow(wb);
+                app_wave_boxes.push(wb);
+            }
+
+            let track = self.render_resolved_app_track(
+                resolved_track,
+                compact_icons,
+                centered,
+                idle_style,
+                &typo,
+                task_gap_px,
+                anim_now,
+                Some(&app_wave_boxes),
+                Some(&mut wave_paints),
+                Some(&mut wave_indicators),
+                cx,
+            );
+            floating_overlay = track.floating_overlay;
+
+            if let Ok(mut slot) = self.slot_bounds.lock() {
+                *slot = self
+                    .slot_keys
+                    .iter()
+                    .cloned()
+                    .zip(app_wave_boxes.iter())
+                    .map(|(key, wb)| SlotLayout {
+                        key,
+                        bounds: Bounds {
+                            origin: point(px(wave.strip_left + wb.left_rel), px(wb.hit_top)),
+                            size: Size {
+                                width: px(wb.slot_w),
+                                height: px(wb.hit_h),
+                            },
+                        },
+                    })
+                    .collect();
+            }
+
+            if let Some((ul, ut, ur, ub)) = overflow_union {
+                overflow_hit_phys = Some(PhysRect {
+                    left: self.bar_left_phys + (ul * scale).floor() as i32,
+                    top: ui_top_phys + (ut * scale).floor() as i32,
+                    right: self.bar_left_phys + (ur * scale).ceil() as i32,
+                    bottom: ui_top_phys + (ub * scale).ceil() as i32,
+                });
+            }
+
+            let wave_icons_canvas = canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    for p in &wave_paints {
+                        let w_phys = (p.size_log * scale).round().max(1.0) as i32;
+                        let x_phys = (p.abs_center_x * scale - w_phys as f32 * 0.5).round();
+                        let y_phys = (p.abs_bottom_y * scale - w_phys as f32).round();
+                        let bounds = text_shadow::exact_paint_bounds(
+                            x_phys, y_phys, w_phys, w_phys, scale,
+                        );
+                        let _ = window.paint_image(
+                            bounds,
+                            Corners::default(),
+                            p.image.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                    for ind in &wave_indicators {
+                        let w_phys = (ind.width_log * scale).round().max(2.0);
+                        let h_phys = (ind.height_log * scale).round().max(2.0);
+                        let x_phys = (ind.abs_center_x * scale - w_phys * 0.5).round();
+                        let y_phys = (ind.abs_bottom_y * scale - h_phys).round();
+                        let quad_bounds = Bounds {
+                            origin: point(px(x_phys / scale), px(y_phys / scale)),
+                            size: Size {
+                                width: px(w_phys / scale),
+                                height: px(h_phys / scale),
+                            },
+                        };
+                        // Clamp radius to exact half of the smaller side so tiny 4dp dots render
+                        // as true circles rather than over-curved SDF diamonds.
+                        let radius_log = (ind.width_log.min(ind.height_log) * 0.5).min(3.0);
+                        let radii = Corners::all(px(radius_log));
+                        if let Some(glow_col) = ind.glow_color {
+                            window.paint_shadows(
+                                quad_bounds,
+                                radii,
+                                &[BoxShadow {
+                                    color: rgba(glow_col).into(),
+                                    offset: point(px(0.0), px(0.0)),
+                                    blur_radius: px(7.0),
+                                    spread_radius: px(0.5),
+                                }],
+                            );
+                        }
+                        let mut q = gpui::fill(quad_bounds, rgba(ind.color));
+                        q.corner_radii = radii;
+                        window.paint_quad(q);
+                    }
+                },
+            )
+            .absolute()
+            .size_full();
+
+            let divider_el = wave.divider_x.map(|div_x| {
+                div()
+                    .absolute()
+                    .left(px(div_x))
+                    .top(px(glass_top + (self.bar_height - 26.0) * 0.5))
+                    .w(px(1.0))
+                    .h(px(26.0))
+                    .bg(rgba(pal.divider))
+            });
+
+            let wave_strip = div()
+                .absolute()
+                .left(px(wave.strip_left))
+                .top_0()
+                .w(px(wave.strip_width))
                 .h_full()
-                .px(px(self.bar_inset()))
+                .children(sys_els)
+                .children(divider_el)
+                .children(track.items)
+                .child(wave_icons_canvas)
+                .children(track.wave_badges);
+
+            // Match right-capsule inset to the exact physical right edge of `pill_publish`
+            // (including odd-pixel parity!) so right-zone & clock/date stay locked to the pill.
+            let right_inset_from_window = if is_dock {
+                let w_phys = (live_bar_w * scale)
+                    .round()
+                    .clamp(120.0, self.bar_width_phys as f32);
+                let left_offset_phys = ((self.bar_width_phys as f32 - w_phys) * 0.5).round();
+                let pill_right_gap_phys =
+                    (self.bar_width_phys as f32 - left_offset_phys - w_phys).max(0.0);
+                let inset_phys = (self.bar_inset() * scale).round();
+                (pill_right_gap_phys + inset_phys) / scale
+            } else {
+                (self.bar_inset() * scale).round() / scale
+            };
+            let placed_right = div()
+                .absolute()
+                .right(px(right_inset_from_window))
+                .top(px(glass_top))
+                .h(px(self.bar_height))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .overflow_hidden();
+                .child(right_zone);
 
-            if is_dock {
-                shell = shell
-                    .child(pinned_zone)
-                    .child(divider)
-                    .child(task_zone.flex_1())
-                    .child(right_zone);
+            root = root.child(wave_strip).child(placed_right);
+        } else {
+            self.dock_wave.clear_hover();
+            self.wave_hit_x_span = (0.0, 0.0);
+            self.last_wave_input = None;
+
+            let system_els: Vec<_> = system_items
+                .iter()
+                .map(|item| self.render_pinned_button(item, None, false, compact_icons, cx))
+                .collect();
+            let track = self.render_resolved_app_track(
+                resolved_track,
+                compact_icons,
+                centered,
+                idle_style,
+                &typo,
+                task_gap_px,
+                anim_now,
+                None,
+                None,
+                None,
+                cx,
+            );
+            floating_overlay = track.floating_overlay;
+
+            let pinned_zone = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(sys_gap_px))
+                .flex_shrink_0()
+                .children(system_els);
+
+            let divider = div()
+                .w(px(1.0))
+                .h(px(26.0))
+                .bg(rgba(pal.divider))
+                .flex_shrink_0();
+
+            let task_gap = px(task_gap_px);
+            let bounds_slot = self.slot_bounds.clone();
+            let keys_snapshot = self.slot_keys.clone();
+            let offsets_snapshot = track.applied_offsets;
+            let task_zone = div()
+                .h_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(task_gap)
+                .overflow_hidden()
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Ok(mut slot) = bounds_slot.lock() {
+                        *slot = keys_snapshot
+                            .iter()
+                            .cloned()
+                            .zip(bounds)
+                            .zip(offsets_snapshot.iter().copied())
+                            .map(|((key, mut bounds), applied_x)| {
+                                bounds.origin.x -= px(applied_x);
+                                SlotLayout { key, bounds }
+                            })
+                            .collect();
+                    }
+                })
+                .children(track.items);
+
+            let is_compact_pill = base_is_compact_pill;
+            let mut bar_row = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(self.overflow_top_logical))
+                .h(px(self.bar_height))
+                .when(!is_compact_pill, |this| {
+                    this.px(px(self.bar_inset())).gap(px(8.0))
+                })
+                .when(is_compact_pill, |this| this.justify_center())
+                .flex()
+                .flex_row()
+                .items_center();
+
+            if is_compact_pill {
+                let mut shell = div()
+                    .w(px(base_bar_w))
+                    .h_full()
+                    .px(px(self.bar_inset()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .overflow_hidden();
+
+                if is_dock {
+                    shell = shell
+                        .child(pinned_zone)
+                        .child(divider)
+                        .child(task_zone.flex_1())
+                        .child(right_zone);
+                } else if centered {
+                    let final_task_max_w = (self.bar_logical_w
+                        - self.bar_inset() * 2.0
+                        - pinned_w
+                        - 1.0
+                        - right_w * 2.0
+                        - 32.0)
+                        .max(120.0);
+                    let frozen_task = div()
+                        .min_w_0()
+                        .flex_shrink()
+                        .overflow_hidden()
+                        .child(task_zone.max_w(px(final_task_max_w)).flex_shrink_0());
+                    let cluster = div()
+                        .min_w_0()
+                        .flex_shrink()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pinned_zone)
+                        .child(divider)
+                        .child(frozen_task);
+                    let right_slot = div()
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .child(right_zone);
+                    shell = shell
+                        .child(div().flex_1().min_w_0())
+                        .child(cluster)
+                        .child(right_slot);
+                } else {
+                    let final_task_w = (self.bar_logical_w
+                        - self.bar_inset() * 2.0
+                        - pinned_w
+                        - 1.0
+                        - right_w
+                        - 24.0)
+                        .max(120.0);
+                    let frozen_task = div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(task_zone.w(px(final_task_w)).flex_shrink_0());
+                    shell = shell
+                        .child(pinned_zone)
+                        .child(divider)
+                        .child(frozen_task)
+                        .child(right_zone);
+                }
+                bar_row = bar_row.child(shell);
             } else if centered {
-                // Keep centered taskbar icons locked dead-center AND lay out `task_zone` at its
-                // exact final steady-state max width while `shell` smoothly unmasks outward so
-                // ellipsis (`...`) labels never re-truncate or flash extra characters on any frame.
-                let final_task_max_w = (self.bar_logical_w
-                    - self.bar_inset() * 2.0
-                    - pinned_w
-                    - 1.0
-                    - right_w * 2.0
-                    - 32.0)
-                    .max(120.0);
-                let frozen_task = div()
-                    .min_w_0()
-                    .flex_shrink()
-                    .overflow_hidden()
-                    .child(task_zone.max_w(px(final_task_max_w)).flex_shrink_0());
                 let cluster = div()
                     .min_w_0()
                     .flex_shrink()
@@ -571,7 +1062,8 @@ impl Render for IslandUiView {
                     .gap(px(8.0))
                     .child(pinned_zone)
                     .child(divider)
-                    .child(frozen_task);
+                    .child(task_zone.flex_shrink());
+
                 let right_slot = div()
                     .flex_1()
                     .flex()
@@ -579,77 +1071,32 @@ impl Render for IslandUiView {
                     .items_center()
                     .justify_end()
                     .child(right_zone);
-                shell = shell
+
+                bar_row = bar_row
                     .child(div().flex_1().min_w_0())
                     .child(cluster)
                     .child(right_slot);
             } else {
-                // Lay out `task_zone` at its exact final full-bar width inside an `overflow_hidden`
-                // viewport so tags render at their exact steady-state widths from frame 0 with zero
-                // `...` re-truncation while `shell` glides open to full width.
-                let final_task_w = (self.bar_logical_w
-                    - self.bar_inset() * 2.0
-                    - pinned_w
-                    - 1.0
-                    - right_w
-                    - 24.0)
-                    .max(120.0);
-                let frozen_task = div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(task_zone.w(px(final_task_w)).flex_shrink_0());
-                shell = shell
+                bar_row = bar_row
                     .child(pinned_zone)
                     .child(divider)
-                    .child(frozen_task)
+                    .child(task_zone.flex_1())
                     .child(right_zone);
             }
-            root = root.child(shell);
-        } else if centered {
-            let cluster = div()
-                .min_w_0()
-                .flex_shrink()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(pinned_zone)
-                .child(divider)
-                .child(task_zone.flex_shrink());
-
-            // True full-bar centering: equal `flex_1()` left/right wings center `cluster` on the
-            // bar's exact geometric midpoint, while `right_slot` keeps its intrinsic min-width so
-            // wide window sets gracefully push left instead of ever colliding with `right_zone`.
-            let right_slot = div()
-                .flex_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .child(right_zone);
-
-            root = root
-                .child(div().flex_1().min_w_0())
-                .child(cluster)
-                .child(right_slot);
-        } else {
-            root = root
-                .child(pinned_zone)
-                .child(divider)
-                .child(task_zone.flex_1())
-                .child(right_zone);
+            root = root.child(bar_row);
         }
 
         if still_animating
             || dock_width_animating
+            || wave_animating
             || self.drag_motion.is_animating(anim_now, self.scale_factor)
         {
             window.request_animation_frame();
         }
 
+        let is_compact_pill = is_dock || (self.bar_logical_w - live_bar_w) > 0.5;
         let pill_publish = if is_compact_pill {
-            let w_phys = (current_bar_w * self.scale_factor)
+            let w_phys = (live_bar_w * self.scale_factor)
                 .round()
                 .clamp(120.0, self.bar_width_phys as f32);
             let left_phys =
@@ -678,6 +1125,7 @@ impl Render for IslandUiView {
                         pill_publish.0,
                         pill_publish.1,
                     );
+                    crate::glass::bridge::publish_bar_overflow_hit_rect(overflow_hit_phys);
                     if let Some(theme) = pending_theme {
                         crate::glass::bridge::publish_theme(theme);
                     }

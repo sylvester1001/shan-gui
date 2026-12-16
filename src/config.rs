@@ -105,6 +105,27 @@ impl Default for SystemTaskbarSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IconMagnifySize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl IconMagnifySize {
+    /// Peak logical icon size (dp) at the crest of the hover magnification wave.
+    /// Base merged app icon size is `32.0dp`.
+    pub const fn peak_icon_dp(self) -> f32 {
+        match self {
+            Self::Small => 46.0,
+            Self::Medium => 54.0,
+            Self::Large => 62.0,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -144,9 +165,12 @@ pub struct BarConfig {
     /// Task view stays visible until the bar menu hides it. Missing keys in old files stay on.
     #[serde(default = "default_true")]
     pub show_task_view_button: bool,
-    /// Hover icon magnification in `DockIsland` mode (enabled by default).
-    #[serde(default = "default_true")]
+    /// Hover icon magnification wave in merged icon modes (`DockIsland` and merged `FullWidth`).
+    #[serde(default = "default_true", alias = "icon_magnify")]
     pub dock_magnify: bool,
+    /// Peak icon magnification tier (`small` / `medium` / `large`).
+    #[serde(default, alias = "icon_magnify_size")]
+    pub dock_magnify_size: IconMagnifySize,
     /// Set after the first import of the Windows taskbar pins. Stays false until that import runs.
     pub pinned_apps_initialized: bool,
     pub pinned_apps: Vec<PinnedAppConfig>,
@@ -171,6 +195,7 @@ impl Default for BarConfig {
             show_search_button: true,
             show_task_view_button: true,
             dock_magnify: true,
+            dock_magnify_size: IconMagnifySize::Medium,
             pinned_apps_initialized: false,
             pinned_apps: Vec::new(),
         }
@@ -231,6 +256,11 @@ impl BarConfig {
 
     pub fn is_dock_mode(&self) -> bool {
         self.bar_mode == BarShellMode::DockIsland
+    }
+
+    /// Whether icon magnification applies to the current shell / combine configuration.
+    pub fn supports_icon_magnify(&self, sys: SystemTaskbarSettings) -> bool {
+        self.is_dock_mode() || self.effective_combine_mode(sys) != ResolvedCombineMode::Never
     }
 
     pub fn effective_alignment(&self, sys: SystemTaskbarSettings) -> ResolvedAlignment {

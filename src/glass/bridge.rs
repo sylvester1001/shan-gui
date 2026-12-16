@@ -4,7 +4,7 @@
 //! `signal_menu` wakes the capture wait so a fade does not sit behind the
 //! idle timeout.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
@@ -22,6 +22,14 @@ static BAR_WIDTH_PHYS: AtomicU32 = AtomicU32::new(0);
 /// (`0` = entire `ui_hwnd` accepts input). Used by `ui_hwnd`'s `WM_NCHITTEST` so transparent
 /// wings outside a centered Dock pill pass mouse clicks straight through to the desktop.
 static BAR_HIT_SPAN_PHYS: AtomicU64 = AtomicU64::new(0);
+/// Physical screen Y of the `60dp` glass bar's top edge (`i32::MIN` = unset).
+static BAR_GLASS_TOP_PHYS: AtomicI32 = AtomicI32::new(i32::MIN);
+/// Whether any magnified icon is currently protruding into `ui_hwnd`'s top overflow band.
+static BAR_OVERFLOW_HIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Packed physical screen X span `(left << 32) | right` of the live protruding icon head rect.
+static BAR_OVERFLOW_HIT_X: AtomicU64 = AtomicU64::new(0);
+/// Packed physical screen Y span `(top << 32) | bottom` of the live protruding icon head rect.
+static BAR_OVERFLOW_HIT_Y: AtomicU64 = AtomicU64::new(0);
 
 /// Publishes the resolved glass theme to the D3D11 render thread and wakes it immediately.
 pub fn publish_theme(kind: GlassThemeKind) {
@@ -84,6 +92,52 @@ pub fn bar_hit_span_phys() -> Option<(i32, i32)> {
     let left = (packed >> 32) as u32 as i32;
     let right = (packed & 0xffff_ffff) as u32 as i32;
     (right > left).then_some((left, right))
+}
+
+/// Records the physical screen Y of the visible `60dp` glass bar's top edge so `ui_hwnd`'s
+/// `WM_NCHITTEST` can distinguish the top transparent overflow strip from the glass bar band.
+pub fn set_bar_glass_top_phys(top_phys: i32) {
+    BAR_GLASS_TOP_PHYS.store(top_phys, Ordering::Release);
+}
+
+pub fn bar_glass_top_phys() -> Option<i32> {
+    let v = BAR_GLASS_TOP_PHYS.load(Ordering::Acquire);
+    (v != i32::MIN).then_some(v)
+}
+
+/// Publishes the tight physical screen bounding box of currently protruding magnified icon heads
+/// inside `ui_hwnd`'s top overflow band (`None` = entire top overflow band passes through).
+pub fn publish_bar_overflow_hit_rect(rect: Option<PhysRect>) {
+    match rect {
+        Some(r) if r.right > r.left && r.bottom > r.top => {
+            let x = ((r.left as u32 as u64) << 32) | (r.right as u32 as u64);
+            let y = ((r.top as u32 as u64) << 32) | (r.bottom as u32 as u64);
+            BAR_OVERFLOW_HIT_X.store(x, Ordering::Release);
+            BAR_OVERFLOW_HIT_Y.store(y, Ordering::Release);
+            BAR_OVERFLOW_HIT_ACTIVE.store(true, Ordering::Release);
+        }
+        _ => {
+            BAR_OVERFLOW_HIT_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub fn bar_overflow_hit_rect_phys() -> Option<PhysRect> {
+    if !BAR_OVERFLOW_HIT_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let x = BAR_OVERFLOW_HIT_X.load(Ordering::Acquire);
+    let y = BAR_OVERFLOW_HIT_Y.load(Ordering::Acquire);
+    let left = (x >> 32) as u32 as i32;
+    let right = (x & 0xffff_ffff) as u32 as i32;
+    let top = (y >> 32) as u32 as i32;
+    let bottom = (y & 0xffff_ffff) as u32 as i32;
+    (right > left && bottom > top).then_some(PhysRect {
+        left,
+        top,
+        right,
+        bottom,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

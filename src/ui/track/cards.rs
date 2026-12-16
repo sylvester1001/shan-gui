@@ -29,7 +29,65 @@ const TASK_CARD_MAX_W_CENTERED: f32 = 164.0;
 /// Horizontal non-text chrome inside a task card: 2px border + 24px padding + 24px icon + 8px gap + 2px cushion.
 const TASK_CARD_CHROME_W: f32 = 60.0;
 /// Enlarged borderless icon size used in merged (`TrackMode::Group`) mode.
-const COMPACT_APP_ICON_SIZE: f32 = 32.0;
+pub(in crate::ui) const COMPACT_APP_ICON_SIZE: f32 = 32.0;
+
+/// Exact continuous geometry for one icon rendered inside the magnified wave strip.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::ui) struct WaveSlotBox {
+    /// Horizontal left edge relative to `strip_left` (logical dp).
+    pub left_rel: f32,
+    /// Horizontal slot width (logical dp).
+    pub slot_w: f32,
+    /// Window-space logical Y of the interactive hit box top (`<= glass_slot_top`).
+    pub hit_top: f32,
+    /// Interactive hit box height (extends down to the fixed glass slot bottom).
+    pub hit_h: f32,
+    /// Magnified icon logical size (dp).
+    pub icon_size: f32,
+    /// Window-space logical Y of the magnified icon top.
+    pub icon_top: f32,
+    /// Window-space logical X of the magnified icon center.
+    pub abs_center_x: f32,
+    /// Window-space logical Y of the magnified icon bottom.
+    pub abs_bottom_y: f32,
+    /// Window-space logical Y of the fixed bottom indicator dot/pill bottom edge.
+    pub indicator_bottom_y: f32,
+    /// Wave index of this item (`0..sys_count + app_count`) for lazy settled-anchor lookup.
+    pub wave_idx: usize,
+    /// Resting icon size (dp) for lazy settled-anchor calculation on hover.
+    pub base_icon_dp: f32,
+}
+
+/// One GPU image draw command emitted by wave mode for symmetric physical-pixel painting.
+#[derive(Clone)]
+pub(in crate::ui) struct WaveIconPaint {
+    pub image: Arc<RenderImage>,
+    pub abs_center_x: f32,
+    pub abs_bottom_y: f32,
+    pub size_log: f32,
+}
+
+/// One GPU indicator dot/pill draw command painted on the exact same physical center X as the
+/// icon above it, eliminating Taffy sub-pixel rounding & width boiling on tiny `3.5dp` dots.
+#[derive(Clone, Copy)]
+pub(in crate::ui) struct WaveIndicatorPaint {
+    pub abs_center_x: f32,
+    pub abs_bottom_y: f32,
+    pub width_log: f32,
+    pub height_log: f32,
+    pub color: u32,
+    pub glow_color: Option<u32>,
+}
+
+/// Resting icon size (logical dp) for a system or pinned item in compact/merged mode.
+pub(in crate::ui) fn compact_pinned_icon_size(action: &PinnedAction) -> f32 {
+    match action {
+        PinnedAction::StartMenu => 30.0,
+        PinnedAction::TaskView => 28.0,
+        PinnedAction::Search => 24.0,
+        PinnedAction::LaunchPin(_) => COMPACT_APP_ICON_SIZE,
+    }
+}
 
 pub(in crate::ui) fn adaptive_task_card_width(text_w: f32, centered: bool) -> f32 {
     let max_w = if centered {
@@ -73,6 +131,24 @@ impl IslandUiView {
         }
     }
 
+    fn resolve_pinned_image(&self, item: &PinnedItem) -> Option<Arc<RenderImage>> {
+        if let Some(render_img) = &item.icon {
+            return Some(render_img.clone());
+        }
+        match &item.action {
+            PinnedAction::StartMenu => {
+                load_picture(&bundled_icon("Windows_11_start_button_icon.svg"))
+            }
+            PinnedAction::Search => search_icon_png(
+                self.search_open,
+                self.resolved_glass_theme().uses_dark_ink(),
+            )
+            .and_then(|path| load_picture(&path)),
+            PinnedAction::TaskView => load_picture(&bundled_icon("icons8-task-view-96.png")),
+            PinnedAction::LaunchPin(_) => None,
+        }
+    }
+
     pub(in crate::ui) fn render_pinned_button(
         &self,
         item: &PinnedItem,
@@ -87,10 +163,35 @@ impl IslandUiView {
             gesture,
             compact_large,
             SlotAnim::default(),
+            None,
+            None,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn render_pinned_button_wave(
+        &self,
+        item: &PinnedItem,
+        slot_key: Option<SlotKey>,
+        gesture: bool,
+        wave: WaveSlotBox,
+        paints: &mut Vec<WaveIconPaint>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_pinned_button_anim(
+            item,
+            slot_key,
+            gesture,
+            true,
+            SlotAnim::default(),
+            Some(wave),
+            Some(paints),
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_pinned_button_anim(
         &self,
         item: &PinnedItem,
@@ -98,6 +199,8 @@ impl IslandUiView {
         gesture: bool,
         compact_large: bool,
         anim: SlotAnim,
+        wave: Option<WaveSlotBox>,
+        wave_paints: Option<&mut Vec<WaveIconPaint>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = self.ui_palette();
@@ -108,22 +211,47 @@ impl IslandUiView {
         let tip_label = item.label.clone();
         let tip_key = item.id.clone();
         let elem_id = SharedString::new(item.id.clone());
-        let icon_size = if compact_large {
+        let icon_size = if let Some(wb) = wave {
+            wb.icon_size
+        } else if compact_large {
             COMPACT_APP_ICON_SIZE
         } else {
             24.0
         };
 
-        let icon_el: AnyElement = if let Some(render_img) = &item.icon {
-            img(render_img.clone())
-                .w(px(icon_size))
-                .h(px(icon_size))
-                .into_any_element()
+        let mut painted_in_canvas = false;
+        if let (Some(wb), Some(paints)) = (wave, wave_paints) {
+            if let Some(image) = self.resolve_pinned_image(item) {
+                paints.push(WaveIconPaint {
+                    image,
+                    abs_center_x: wb.abs_center_x,
+                    abs_bottom_y: wb.abs_bottom_y,
+                    size_log: wb.icon_size,
+                });
+                painted_in_canvas = true;
+            }
+        }
+
+        let icon_el: Option<AnyElement> = if painted_in_canvas {
+            None
+        } else if let Some(render_img) = &item.icon {
+            Some(
+                img(render_img.clone())
+                    .w(px(icon_size))
+                    .h(px(icon_size))
+                    .into_any_element(),
+            )
         } else {
-            match &item.action {
+            Some(match &item.action {
                 PinnedAction::StartMenu => {
                     let path = bundled_icon("Windows_11_start_button_icon.svg");
-                    let sz = if compact_large { 30.0 } else { 24.0 };
+                    let sz = if wave.is_some() {
+                        icon_size
+                    } else if compact_large {
+                        30.0
+                    } else {
+                        24.0
+                    };
                     if path.is_file() {
                         self.file_icon(&path, sz)
                     } else {
@@ -135,25 +263,63 @@ impl IslandUiView {
                         self.search_open,
                         self.resolved_glass_theme().uses_dark_ink(),
                     ) {
-                        self.file_icon(&path, if compact_large { 24.0 } else { 20.0 })
+                        let sz = if wave.is_some() {
+                            icon_size
+                        } else if compact_large {
+                            24.0
+                        } else {
+                            20.0
+                        };
+                        self.file_icon(&path, sz)
                     } else {
-                        self.fluent_glyph('\u{E721}', if compact_large { 20.0 } else { 16.0 })
+                        self.fluent_glyph(
+                            '\u{E721}',
+                            if wave.is_some() {
+                                (icon_size * 0.82).round()
+                            } else if compact_large {
+                                20.0
+                            } else {
+                                16.0
+                            },
+                        )
                     }
                 }
                 PinnedAction::TaskView => {
                     let path = bundled_icon("icons8-task-view-96.png");
                     if path.is_file() {
-                        self.file_icon(&path, if compact_large { 28.0 } else { 24.0 })
+                        let sz = if wave.is_some() {
+                            icon_size
+                        } else if compact_large {
+                            28.0
+                        } else {
+                            24.0
+                        };
+                        self.file_icon(&path, sz)
                     } else {
-                        self.fluent_glyph('\u{E7C4}', if compact_large { 20.0 } else { 16.0 })
+                        self.fluent_glyph(
+                            '\u{E7C4}',
+                            if wave.is_some() {
+                                (icon_size * 0.72).round()
+                            } else if compact_large {
+                                20.0
+                            } else {
+                                16.0
+                            },
+                        )
                     }
                 }
                 PinnedAction::LaunchPin(_) => div()
-                    .text_size(px(if compact_large { 24.0 } else { 20.0 }))
+                    .text_size(px(if wave.is_some() {
+                        (icon_size * 0.75).round()
+                    } else if compact_large {
+                        24.0
+                    } else {
+                        20.0
+                    }))
                     .text_color(rgba(pal.text_primary))
                     .child("📁")
                     .into_any_element(),
-            }
+            })
         };
 
         let side = self.card_height();
@@ -166,7 +332,7 @@ impl IslandUiView {
                 this.left(px(anim.offset_x))
             })
             .when_else(
-                is_floating,
+                is_floating || wave.is_some(),
                 |this| this.size_full(),
                 |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
             )
@@ -181,7 +347,7 @@ impl IslandUiView {
             .flex()
             .items_center()
             .justify_center()
-            .child(icon_el)
+            .children(icon_el)
             .children(render_landing_glow_overlay(anim.landing_glow, radius, pal));
 
         if is_floating {
@@ -223,7 +389,30 @@ impl IslandUiView {
             PinnedAction::Search | PinnedAction::TaskView => button.into_any_element(),
         };
 
-        glass_tooltip_text(tip_key, trigger, tip_label, self.tooltip_host(), cx).into_any_element()
+        let host = self.tooltip_host();
+        let tip_wrap = if let Some(wb) = wave {
+            crate::ui::components::tooltip::glass_tooltip_with_anchor(
+                tip_key,
+                trigger,
+                move |_| tip_label.clone(),
+                move |view| view.settled_wave_anchor(wb.wave_idx, wb.base_icon_dp),
+                host,
+                cx,
+            )
+        } else {
+            glass_tooltip_text(tip_key, trigger, tip_label, host, cx)
+        };
+        if let Some(wb) = wave {
+            tip_wrap
+                .absolute()
+                .left(px(wb.left_rel))
+                .top(px(wb.hit_top))
+                .w(px(wb.slot_w))
+                .h(px(wb.hit_h))
+                .into_any_element()
+        } else {
+            tip_wrap.into_any_element()
+        }
     }
 
     pub(in crate::ui) fn render_app_icon(
@@ -535,12 +724,17 @@ impl IslandUiView {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_group_button(
         &self,
         group: &TaskAppGroup,
         pinned: Option<PinnedAppConfig>,
         slot_key: SlotKey,
         anim: SlotAnim,
+        wave: Option<WaveSlotBox>,
+        wave_paints: Option<&mut Vec<WaveIconPaint>>,
+        wave_indicators: Option<&mut Vec<WaveIndicatorPaint>>,
+        wave_badges: Option<&mut Vec<AnyElement>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_multi = group.windows.len() > 1;
@@ -555,7 +749,24 @@ impl IslandUiView {
         let hover_key = format!("grp:{}", group.app_key);
 
         let pal = self.ui_palette();
-        let icon_el = self.render_app_icon(&group.icon, &group.label, COMPACT_APP_ICON_SIZE);
+        let mut painted_in_canvas = false;
+        if let (Some(wb), Some(paints)) = (wave, wave_paints) {
+            if let Some(image) = &group.icon {
+                paints.push(WaveIconPaint {
+                    image: image.clone(),
+                    abs_center_x: wb.abs_center_x,
+                    abs_bottom_y: wb.abs_bottom_y,
+                    size_log: wb.icon_size,
+                });
+                painted_in_canvas = true;
+            }
+        }
+        let icon_el: Option<AnyElement> = if painted_in_canvas {
+            None
+        } else {
+            let sz = wave.map_or(COMPACT_APP_ICON_SIZE, |wb| wb.icon_size);
+            Some(self.render_app_icon(&group.icon, &group.label, sz))
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         group.app_key.hash(&mut hasher);
         let group_elem_id = hasher.finish() as usize;
@@ -572,77 +783,128 @@ impl IslandUiView {
             // Merged (`TrackMode::Group`) icons sit directly on the liquid glass bar with no
             // outer card box fill; running/active state is conveyed by the bottom dot/pill + glow.
             base.bg(gpui::transparent_black())
+        };
+        if let Some(wb) = wave {
+            btn = btn
+                .absolute()
+                .left(px(wb.left_rel))
+                .top(px(wb.hit_top))
+                .w(px(wb.slot_w))
+                .h(px(wb.hit_h));
+        } else {
+            btn = btn
+                .relative()
+                .when(anim.offset_x.abs() > 1e-3, |this| {
+                    this.left(px(anim.offset_x))
+                })
+                .when_else(
+                    is_floating,
+                    |this| this.size_full(),
+                    |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
+                );
         }
-        .relative()
-        .when(anim.offset_x.abs() > 1e-3, |this| {
-            this.left(px(anim.offset_x))
-        })
-        .when_else(
-            is_floating,
-            |this| this.size_full(),
-            |this| this.w(px(side)).h(px(side)).flex_shrink_0(),
-        )
-        .rounded(px(radius))
-        .when(!is_floating, |this| this.cursor_pointer())
-        .flex()
-        .items_center()
-        .justify_center()
-        .children(self.render_active_under_glow(is_active, group.has_uac, true))
-        .child(icon_el)
-        .child(self.render_window_indicator(is_active, group.has_uac, true))
-        .children(render_landing_glow_overlay(anim.landing_glow, radius, pal))
-        .when(!is_floating, |this| {
-            this.on_hover(cx.listener(move |view, hovered, _, _| {
-                if *hovered {
-                    if view.is_dragging() {
-                        return;
+        let mut indicator_in_canvas = false;
+        if let (Some(wb), Some(indicators)) = (wave, wave_indicators) {
+            let (width_log, height_log, color, glow_color) = if group.has_uac {
+                (
+                    16.0,
+                    2.5,
+                    pal.indicator_uac,
+                    Some(pal.indicator_uac_glow),
+                )
+            } else if is_active {
+                (
+                    16.0,
+                    2.5,
+                    pal.indicator_active,
+                    Some(pal.indicator_active_glow),
+                )
+            } else {
+                (4.0, 4.0, pal.indicator_open, None)
+            };
+            indicators.push(WaveIndicatorPaint {
+                abs_center_x: wb.abs_center_x,
+                abs_bottom_y: wb.indicator_bottom_y,
+                width_log,
+                height_log,
+                color,
+                glow_color,
+            });
+            indicator_in_canvas = true;
+        }
+        btn = btn
+            .rounded(px(radius))
+            .when(!is_floating, |this| this.cursor_pointer())
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(self.render_active_under_glow(is_active, group.has_uac, true))
+            .children(icon_el)
+            .when(!indicator_in_canvas, |this| {
+                this.child(self.render_window_indicator(is_active, group.has_uac, true))
+            })
+            .children(render_landing_glow_overlay(anim.landing_glow, radius, pal))
+            .when(!is_floating, |this| {
+                this.on_hover(cx.listener(move |view, hovered, _, _| {
+                    if *hovered {
+                        if view.is_dragging() {
+                            return;
+                        }
+                        let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
+                        let target = view.build_preview_target(
+                            hover_key.clone(),
+                            &hover_windows,
+                            hover_pin.clone(),
+                            hover_icon.as_ref(),
+                            anchor,
+                        );
+                        crate::taskbar::preview::hover_enter(target);
+                    } else {
+                        crate::taskbar::preview::hover_leave(&hover_key);
                     }
-                    let anchor = view.menu_anchor_for_slot_key(&hover_slot_key);
-                    let target = view.build_preview_target(
-                        hover_key.clone(),
-                        &hover_windows,
-                        hover_pin.clone(),
-                        hover_icon.as_ref(),
-                        anchor,
-                    );
-                    crate::taskbar::preview::hover_enter(target);
-                } else {
-                    crate::taskbar::preview::hover_leave(&hover_key);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
-                    cx.stop_propagation();
-                    hover_tip::hide_now();
-                    // Keep any open hover preview alive until `glass_menu` rasterizes and
-                    // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
-                    view.open_track_menu(
-                        menu_pin.clone(),
-                        &menu_windows,
-                        Some(&slot_key),
-                        ev.position,
-                    );
-                }),
-            )
-        });
+                }))
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        hover_tip::hide_now();
+                        // Keep any open hover preview alive until `glass_menu` rasterizes and
+                        // hands off atomically so `GlassPlate` morphs straight from preview -> menu.
+                        view.open_track_menu(
+                            menu_pin.clone(),
+                            &menu_windows,
+                            Some(&slot_key),
+                            ev.position,
+                        );
+                    }),
+                )
+            });
 
         if is_multi {
-            btn = btn.child(
-                div()
-                    .absolute()
-                    .top(px(2.0))
-                    .right(px(2.0))
-                    .px(px(3.5))
-                    .rounded(px(5.0))
-                    .bg(rgba(pal.badge_bg))
-                    .border_1()
-                    .border_color(rgba(pal.badge_border))
-                    .text_color(rgba(pal.badge_text))
-                    .text_size(px(9.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{win_count}")),
-            );
+            let badge_pill = div()
+                .px(px(3.5))
+                .rounded(px(5.0))
+                .bg(rgba(pal.badge_bg))
+                .border_1()
+                .border_color(rgba(pal.badge_border))
+                .text_color(rgba(pal.badge_text))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{win_count}"));
+            if let (Some(wb), Some(badges)) = (wave, wave_badges) {
+                let badge_right_x = wb.left_rel + wb.slot_w * 0.5 + wb.icon_size * 0.5;
+                let badge_left = (badge_right_x - 14.0).max(wb.left_rel);
+                badges.push(
+                    div()
+                        .absolute()
+                        .left(px(badge_left))
+                        .top(px((wb.icon_top - 1.0).max(0.0)))
+                        .child(badge_pill)
+                        .into_any_element(),
+                );
+            } else {
+                btn = btn.child(badge_pill.absolute().top(px(2.0)).right(px(2.0)));
+            }
         }
 
         btn

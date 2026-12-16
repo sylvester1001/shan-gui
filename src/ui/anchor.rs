@@ -23,7 +23,13 @@ pub(super) struct SlotLayout {
 
 impl IslandUiView {
     pub(super) fn menu_anchor_for_slot_key(&self, slot_key: &SlotKey) -> MenuAnchor {
-        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        if let Some(app_idx) = self.slot_keys.iter().position(|k| k == slot_key) {
+            if let Some(settled) = self.settled_wave_anchor_for_app(app_idx) {
+                return settled;
+            }
+        }
+        let (ui_x, ui_y) = self.live_ui_origin_phys();
+        let glass_top = ui_y + self.overflow_top_phys;
         let button = self
             .slot_bounds
             .lock()
@@ -34,13 +40,13 @@ impl IslandUiView {
                     .find(|slot| &slot.key == slot_key)
                     .map(|slot| slot.bounds)
             })
-            .map(|bounds| self.bounds_to_phys_at(bounds, origin_x, origin_y))
-            .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
+            .map(|bounds| self.bounds_to_phys_at(bounds, ui_x, ui_y))
+            .unwrap_or_else(|| self.fallback_button(ui_x, glass_top));
         MenuAnchor {
             button,
-            bar_left: origin_x,
-            bar_right: origin_x + self.bar_width_phys,
-            bar_top: origin_y,
+            bar_left: ui_x,
+            bar_right: ui_x + self.bar_width_phys,
+            bar_top: glass_top.min(button.top),
             scale: self.scale_factor.max(1.0),
         }
     }
@@ -71,20 +77,21 @@ impl IslandUiView {
     }
 
     pub(super) fn menu_anchor_for_point(&self, at: Point<Pixels>) -> MenuAnchor {
-        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        let (ui_x, ui_y) = self.live_ui_origin_phys();
+        let glass_top = ui_y + self.overflow_top_phys;
         let scale = self.scale_factor.max(1.0);
-        let x = origin_x + (f32::from(at.x) * scale).round() as i32;
+        let x = ui_x + (f32::from(at.x) * scale).round() as i32;
         let bar_h = (self.bar_height * scale).round().max(1.0) as i32;
         MenuAnchor {
             button: PhysRect {
                 left: x,
-                top: origin_y,
+                top: glass_top,
                 right: x + 1,
-                bottom: origin_y + bar_h,
+                bottom: glass_top + bar_h,
             },
-            bar_left: origin_x,
-            bar_right: origin_x + self.bar_width_phys,
-            bar_top: origin_y,
+            bar_left: ui_x,
+            bar_right: ui_x + self.bar_width_phys,
+            bar_top: glass_top,
             scale,
         }
     }
@@ -94,7 +101,8 @@ impl IslandUiView {
         slot_key: Option<&SlotKey>,
         at: Point<Pixels>,
     ) -> (MenuAnchor, String) {
-        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        let (ui_x, ui_y) = self.live_ui_origin_phys();
+        let glass_top = ui_y + self.overflow_top_phys;
         let (bounds, matched, slots_len, last_span) = self
             .slot_bounds
             .lock()
@@ -107,19 +115,31 @@ impl IslandUiView {
                         f32::from(s.bounds.origin.x + s.bounds.size.width),
                     )
                 });
-                let (b, m) = resolve_slot_anchor_bounds(&slots, slot_key, at, self.bar_height);
+                let (b, m) = resolve_slot_anchor_bounds(
+                    &slots,
+                    slot_key,
+                    at,
+                    self.bar_height,
+                    self.overflow_top_logical,
+                );
                 (b, m, len, last_span)
             })
             .unwrap_or_else(|| {
-                let (b, m) = resolve_slot_anchor_bounds(&[], slot_key, at, self.bar_height);
+                let (b, m) = resolve_slot_anchor_bounds(
+                    &[],
+                    slot_key,
+                    at,
+                    self.bar_height,
+                    self.overflow_top_logical,
+                );
                 (b, m, 0, None)
             });
-        let button = self.bounds_to_phys_at(bounds, origin_x, origin_y);
+        let button = self.bounds_to_phys_at(bounds, ui_x, ui_y);
         let anchor = MenuAnchor {
             button,
-            bar_left: origin_x,
-            bar_right: origin_x + self.bar_width_phys,
-            bar_top: origin_y,
+            bar_left: ui_x,
+            bar_right: ui_x + self.bar_width_phys,
+            bar_top: glass_top.min(button.top),
             scale: self.scale_factor.max(1.0),
         };
         let summary = if crate::diag::is_enabled() {
@@ -127,7 +147,7 @@ impl IslandUiView {
                 .map(|(l, r)| format!("{l:.1}..{r:.1}"))
                 .unwrap_or_else(|| "none".to_string());
             format!(
-                "key={slot_key:?} matched={matched:?}/{slots_len} btn=({},{},{},{}) last_slot={last_str} origin=({origin_x},{origin_y})",
+                "key={slot_key:?} matched={matched:?}/{slots_len} btn=({},{},{},{}) last_slot={last_str} origin=({ui_x},{glass_top})",
                 button.left, button.top, button.right, button.bottom
             )
         } else {
@@ -137,26 +157,30 @@ impl IslandUiView {
     }
 
     pub(super) fn menu_anchor_for_index(&self, index: usize) -> MenuAnchor {
-        let (origin_x, origin_y) = self.live_bar_origin_phys();
+        if let Some(settled) = self.settled_wave_anchor_for_app(index) {
+            return settled;
+        }
+        let (ui_x, ui_y) = self.live_ui_origin_phys();
+        let glass_top = ui_y + self.overflow_top_phys;
         let button = self
             .slot_bounds
             .lock()
             .ok()
             .and_then(|slots| slots.get(index).map(|s| s.bounds))
-            .map(|bounds| self.bounds_to_phys_at(bounds, origin_x, origin_y))
-            .unwrap_or_else(|| self.fallback_button(origin_x, origin_y));
+            .map(|bounds| self.bounds_to_phys_at(bounds, ui_x, ui_y))
+            .unwrap_or_else(|| self.fallback_button(ui_x, glass_top));
         MenuAnchor {
             button,
-            bar_left: origin_x,
-            bar_right: origin_x + self.bar_width_phys,
-            bar_top: origin_y,
+            bar_left: ui_x,
+            bar_right: ui_x + self.bar_width_phys,
+            bar_top: glass_top.min(button.top),
             scale: self.scale_factor.max(1.0),
         }
     }
 
-    fn live_bar_origin_phys(&self) -> (i32, i32) {
+    fn live_ui_origin_phys(&self) -> (i32, i32) {
         crate::win32::window::client_origin_phys(self.ui_hwnd_raw)
-            .unwrap_or((self.bar_left_phys, self.bar_top_phys))
+            .unwrap_or((self.bar_left_phys, self.bar_top_phys - self.overflow_top_phys))
     }
 
     fn bounds_to_phys_at(
@@ -192,6 +216,7 @@ fn resolve_slot_anchor_bounds(
     slot_key: Option<&SlotKey>,
     at: Point<Pixels>,
     fallback_side: f32,
+    fallback_top: f32,
 ) -> (Bounds<Pixels>, Option<usize>) {
     if let Some(key) = slot_key {
         if let Some((idx, slot)) = slots
@@ -219,7 +244,7 @@ fn resolve_slot_anchor_bounds(
     let fallback = Bounds {
         origin: Point {
             x: px(left),
-            y: px(0.0),
+            y: px(fallback_top),
         },
         size: gpui::Size {
             width: px(side),
@@ -266,6 +291,7 @@ mod tests {
                 y: px(30.0),
             },
             60.0,
+            0.0,
         );
         assert_eq!(idx, Some(2));
         assert_eq!(f32::from(b.origin.x), 512.0);
@@ -279,6 +305,7 @@ mod tests {
                 y: px(1.0),
             },
             60.0,
+            0.0,
         );
         assert_eq!(idx, Some(2));
         assert_eq!(f32::from(b.origin.x), 512.0);
@@ -292,6 +319,7 @@ mod tests {
                 y: px(30.0),
             },
             60.0,
+            0.0,
         );
         assert_eq!(idx, None);
         assert_eq!(f32::from(b.origin.x), 770.0);

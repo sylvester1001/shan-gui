@@ -371,7 +371,7 @@ pub(super) fn shadowed_label_element(
 /// Compute logical `Bounds<Pixels>` that survive GPUI's `paint_image` physical-pixel snapping
 /// (`bounds.scale(scale).map_origin(floor).map_size(ceil)`) with 100% exact 1:1 texel alignment
 /// at fractional DPI scales (1.25, 1.5, 1.75, 2.25, etc.) — preventing +1px bilinear stretching.
-fn exact_paint_bounds(
+pub(in crate::ui) fn exact_paint_bounds(
     origin_x_phys: f32,
     origin_y_phys: f32,
     img_w: i32,

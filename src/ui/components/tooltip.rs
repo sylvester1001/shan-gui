@@ -29,6 +29,7 @@ pub(in crate::ui) struct TooltipHost {
     pub bar_left_phys: i32,
     pub bar_width_phys: i32,
     pub bar_top_phys: i32,
+    pub overflow_top_phys: i32,
     pub scale_factor: f32,
     pub look: MenuLook,
     pub suppressed: bool,
@@ -36,11 +37,12 @@ pub(in crate::ui) struct TooltipHost {
 
 impl TooltipHost {
     fn anchor_for_bounds(&self, bounds: Bounds<Pixels>) -> MenuAnchor {
-        let (origin_x, origin_y) = crate::win32::window::client_origin_phys(self.ui_hwnd_raw)
-            .unwrap_or((self.bar_left_phys, self.bar_top_phys));
+        let (origin_x, ui_origin_y) = crate::win32::window::client_origin_phys(self.ui_hwnd_raw)
+            .unwrap_or((self.bar_left_phys, self.bar_top_phys - self.overflow_top_phys));
+        let glass_top = ui_origin_y + self.overflow_top_phys;
         let scale = self.scale_factor.max(1.0);
         let left = origin_x + (f32::from(bounds.origin.x) * scale).round() as i32;
-        let top = origin_y + (f32::from(bounds.origin.y) * scale).round() as i32;
+        let top = ui_origin_y + (f32::from(bounds.origin.y) * scale).round() as i32;
         let width = (f32::from(bounds.size.width) * scale).round().max(1.0) as i32;
         let height = (f32::from(bounds.size.height) * scale).round().max(1.0) as i32;
         MenuAnchor {
@@ -52,7 +54,7 @@ impl TooltipHost {
             },
             bar_left: origin_x,
             bar_right: origin_x + self.bar_width_phys,
-            bar_top: origin_y,
+            bar_top: glass_top.min(top),
             scale,
         }
     }
@@ -64,6 +66,19 @@ pub(in crate::ui) fn glass_tooltip<V: 'static>(
     key: impl Into<String>,
     trigger: impl IntoElement,
     label: impl Fn(&V) -> String + 'static,
+    host: TooltipHost,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    glass_tooltip_with_anchor(key, trigger, label, |_| None, host, cx)
+}
+
+/// Variant of [`glass_tooltip`] that optionally resolves a custom anchor lazily on hover
+/// (used by magnified wave icons so zero per-frame anchor calculation happens during animation).
+pub(in crate::ui) fn glass_tooltip_with_anchor<V: 'static>(
+    key: impl Into<String>,
+    trigger: impl IntoElement,
+    label: impl Fn(&V) -> String + 'static,
+    anchor_override: impl Fn(&V) -> Option<MenuAnchor> + 'static,
     host: TooltipHost,
     cx: &mut Context<V>,
 ) -> Stateful<Div> {
@@ -88,14 +103,18 @@ pub(in crate::ui) fn glass_tooltip<V: 'static>(
                 if host.suppressed {
                     return;
                 }
-                let Some(bounds) = own_bounds.lock().ok().and_then(|slot| *slot) else {
-                    return;
+                let anchor = if let Some(fixed) = anchor_override(view) {
+                    fixed
+                } else {
+                    let Some(bounds) = own_bounds.lock().ok().and_then(|slot| *slot) else {
+                        return;
+                    };
+                    host.anchor_for_bounds(bounds)
                 };
                 let text = label(view);
                 if text.trim().is_empty() {
                     return;
                 }
-                let anchor = host.anchor_for_bounds(bounds);
                 hover_tip::hover_enter(HoverTipTarget {
                     key: hover_key.clone(),
                     text,
