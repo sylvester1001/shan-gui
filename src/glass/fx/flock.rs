@@ -63,15 +63,20 @@ struct FlockBurst {
     corner_r: f32,
     dpi_scale: f32,
     seed: f32,
+    borderless: bool,
 }
 
 impl FlockBurst {
     fn new(trigger: FxTriggerPhys, now: Instant) -> Self {
-        let w_px = (trigger.rect_px[2] - trigger.rect_px[0]).max(1.0);
-        let w_log = w_px / trigger.dpi_scale.max(1.0);
-        let width_t = ((w_log - 40.0) / 140.0).clamp(0.0, 1.15);
-        // Snappy, crisp duration (~0.46s on compact icon tabs, ~0.58s on wide window pills).
-        let total_dur = 0.46 + width_t * 0.12;
+        let total_dur = if trigger.borderless {
+            0.44
+        } else {
+            let w_px = (trigger.rect_px[2] - trigger.rect_px[0]).max(1.0);
+            let w_log = w_px / trigger.dpi_scale.max(1.0);
+            let width_t = ((w_log - 40.0) / 140.0).clamp(0.0, 1.15);
+            // Snappy, crisp duration (~0.46s on compact icon tabs, ~0.58s on wide window pills).
+            0.46 + width_t * 0.12
+        };
 
         let mixed = splitmix64(
             trigger
@@ -91,6 +96,7 @@ impl FlockBurst {
             corner_r: trigger.corner_radius_px,
             dpi_scale: trigger.dpi_scale,
             seed,
+            borderless: trigger.borderless,
         }
     }
 
@@ -113,18 +119,28 @@ impl FlockBurst {
         }
     }
 
-    fn to_gpu(&self, now: Instant) -> Option<FlockBurstGpu> {
+    fn to_gpu(
+        &self,
+        now: Instant,
+        pill_rect_px: [f32; 4],
+        pill_corner_r_px: f32,
+    ) -> Option<FlockBurstGpu> {
         let age = now.saturating_duration_since(self.started).as_secs_f32();
         let fade_mul = self.cancel_fade(now);
         if fade_mul <= 0.002 || age >= self.total_dur {
             return None;
         }
+        let (tab_rect, corner_r) = if self.borderless {
+            (pill_rect_px, -(pill_corner_r_px.max(1.0)))
+        } else {
+            (self.tab_rect, self.corner_r)
+        };
         Some(FlockBurstGpu {
-            tab_rect: self.tab_rect,
+            tab_rect,
             click_px: self.click_px,
             progress: (age / self.total_dur).clamp(0.0, 1.0),
             age_secs: age,
-            corner_r: self.corner_r,
+            corner_r,
             dpi_scale: self.dpi_scale,
             seed: self.seed,
             fade_mul,
@@ -292,7 +308,7 @@ impl TabClickEffect for FlockEffect {
             if self.scratch.len() >= MAX_ACTIVE_BURSTS {
                 break;
             }
-            if let Some(gpu) = burst.to_gpu(now) {
+            if let Some(gpu) = burst.to_gpu(now, ctx.pill_rect_px, ctx.pill_corner_r_px) {
                 self.scratch.push(gpu);
             }
         }
@@ -401,6 +417,7 @@ mod tests {
             corner_radius_px: 10.0,
             click_px: [140.0, 40.0],
             dpi_scale: 1.0,
+            borderless: false,
         }
     }
 
@@ -411,15 +428,16 @@ mod tests {
         assert!(burst.is_alive(t0));
         assert!(burst.total_dur > 0.42 && burst.total_dur < 0.70);
 
+        let pill = [0.0, 0.0, 1920.0, 60.0];
         let mid = burst
-            .to_gpu(t0 + Duration::from_millis(240))
+            .to_gpu(t0 + Duration::from_millis(240), pill, 20.0)
             .expect("burst should be active mid-flight");
         assert!(mid.progress > 0.30 && mid.progress < 0.70);
         assert!((mid.fade_mul - 1.0).abs() < 0.001);
 
         let after_end = t0 + Duration::from_secs(1);
         assert!(!burst.is_alive(after_end));
-        assert!(burst.to_gpu(after_end).is_none());
+        assert!(burst.to_gpu(after_end, pill, 20.0).is_none());
     }
 
     #[test]

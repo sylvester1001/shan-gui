@@ -45,17 +45,24 @@ VSOut vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float2 pad = float2(2.0, 2.0);
     float2 min_p = b.tab_rect.xy - pad;
     float2 max_p = b.tab_rect.zw + pad;
+    if (b.corner_r < -0.5) {
+        float reach = 58.0 * max(b.dpi_scale, 1.0);
+        min_p = max(min_p, b.click_px - reach);
+        max_p = min(max_p, b.click_px + reach);
+    }
     float2 world_px = lerp(min_p, max_p, c);
 
     float2 ndc = (world_px / max(win_size, float2(1.0, 1.0))) * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float2 tab_size = max(b.tab_rect.zw - b.tab_rect.xy, float2(1.0, 1.0));
-    float2 click_uv = saturate((b.click_px - b.tab_rect.xy) / tab_size);
+    float2 click_meta = (b.corner_r < -0.5)
+        ? b.click_px
+        : saturate((b.click_px - b.tab_rect.xy) / tab_size);
 
     VSOut o;
     o.pos = float4(ndc, 0.0, 1.0);
     o.tab_rect = b.tab_rect;
     o.timing = float4(b.progress, b.age_secs, b.corner_r, b.dpi_scale);
-    o.meta = float4(b.seed, b.fade_mul, click_uv.x, click_uv.y);
+    o.meta = float4(b.seed, b.fade_mul, click_meta.x, click_meta.y);
     return o;
 }
 
@@ -181,7 +188,9 @@ float4 ps_main(VSOut inp) : SV_Target {
     float2 tab_center = 0.5 * (tab_min + tab_max);
     float2 tab_half   = 0.5 * tab_size;
 
-    float d_tab = sdRoundedBox(inp.pos.xy - tab_center, tab_half, corner_r);
+    bool  borderless   = (corner_r < -0.5);
+    float eff_corner_r = borderless ? (-corner_r) : corner_r;
+    float d_tab = sdRoundedBox(inp.pos.xy - tab_center, tab_half, eff_corner_r);
     float tab_mask = saturate(0.5 - d_tab);
     if (tab_mask <= 0.001 || fade_mul <= 0.002) {
         discard;
@@ -192,10 +201,41 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     // Snappy entrance, decisive clean fade-out as the stream exits the right edge.
     float env_in  = smoothstep(0.0, 0.07, progress);
-    float env_out = smoothstep(1.0, 0.72, progress);
+    float env_out = smoothstep(1.0, borderless ? 0.62 : 0.72, progress);
     float master  = env_in * env_out * fade_mul;
     if (master <= 0.002) {
         discard;
+    }
+
+    // Borderless compact-icon mode: localized circular micro-grain bloom around click_px,
+    // strictly clipped to the glass pill with zero rectangular box outline.
+    if (borderless) {
+        float2 click_px = inp.meta.zw;
+        float  max_r    = 52.0 * dpi;
+        float2 rel      = inp.pos.xy - click_px;
+        float  dist     = length(rel);
+        float  rad_env  = smoothstep(max_r, max_r * 0.28, dist);
+        if (rad_env <= 0.002) {
+            discard;
+        }
+        float r_ease   = 1.0 - pow(1.0 - progress, 2.0);
+        float wave_r   = r_ease * max_r;
+        float dr       = dist - wave_r;
+        float ring_sig = (dr > 0.0) ? (9.0 * dpi) : (16.0 * dpi);
+        float ring     = exp(-(dr * dr) / (2.0 * ring_sig * ring_sig));
+        float density  = saturate((ring * 0.85 + 0.15 * exp(-(dist * dist) / (2.0 * 18.0 * dpi * 18.0 * dpi))) * master * rad_env);
+
+        float2 local_p = rel + float2(max_r, max_r);
+        float base_phase = seed * 6.28318;
+        float g1 = evalGrainLayer(local_p, age_secs, 150.0 * dpi, float2(6.0, 4.4) * dpi, 2.2 * dpi, 0.052 / dpi, base_phase, density * 0.78, 0.48 * dpi, 0.84 * dpi, 1.45, 0x11A3u);
+        float g2 = evalGrainLayer(local_p + float2(2.3, 1.7) * dpi, age_secs, 95.0 * dpi, float2(4.6, 3.6) * dpi, 2.6 * dpi, 0.068 / dpi, base_phase * 1.7 + 1.4, density * 0.62, 0.40 * dpi, 0.70 * dpi, 1.30, 0x59F1u);
+        float grain = saturate(g1 * 0.92 + g2 * 0.68);
+
+        float soft_glow = pow(saturate(ring * master * rad_env), 2.2) * 0.10;
+        float3 silver_col = lerp(float3(0.84, 0.91, 1.0), float3(1.0, 1.0, 1.0), grain);
+        float3 out_rgb = (silver_col * grain * 0.92 + float3(0.90, 0.96, 1.0) * soft_glow) * tab_mask;
+        float  out_a   = saturate(grain * 0.36) * tab_mask;
+        return float4(out_rgb, out_a);
     }
 
     // -------------------------------------------------------------------------

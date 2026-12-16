@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseUpEvent, ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled,
-    div, img, point, prelude::FluentBuilder, px, rgba,
+    MouseDownEvent, MouseUpEvent, ParentElement, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, div, img, point, prelude::FluentBuilder, px, rgba,
 };
 
 use super::drag_chrome::{SlotAnim, render_landing_glow_overlay};
@@ -19,7 +19,8 @@ use crate::{
         tasks::{TaskAppGroup, TaskWindowItem, bundled_icon, load_picture, search_icon_png},
     },
     ui::{
-        IslandUiView, SlotKey, components::tooltip::glass_tooltip_text, typography::Typography,
+        IconPressKey, IslandUiView, SlotKey, components::tooltip::glass_tooltip_text,
+        typography::Typography,
     },
 };
 
@@ -211,10 +212,19 @@ impl IslandUiView {
         let tip_label = item.label.clone();
         let tip_key = item.id.clone();
         let elem_id = SharedString::new(item.id.clone());
+        let non_wave_press_scale = if wave.is_none() && compact_large {
+            if let Some(ref key) = slot_key {
+                self.icon_press_scale_for_slot(key)
+            } else {
+                self.icon_press_scale_for_system(&item.id)
+            }
+        } else {
+            1.0
+        };
         let icon_size = if let Some(wb) = wave {
             wb.icon_size
         } else if compact_large {
-            COMPACT_APP_ICON_SIZE
+            COMPACT_APP_ICON_SIZE * non_wave_press_scale
         } else {
             24.0
         };
@@ -248,7 +258,7 @@ impl IslandUiView {
                     let sz = if wave.is_some() {
                         icon_size
                     } else if compact_large {
-                        30.0
+                        30.0 * non_wave_press_scale
                     } else {
                         24.0
                     };
@@ -266,7 +276,7 @@ impl IslandUiView {
                         let sz = if wave.is_some() {
                             icon_size
                         } else if compact_large {
-                            24.0
+                            24.0 * non_wave_press_scale
                         } else {
                             20.0
                         };
@@ -277,7 +287,7 @@ impl IslandUiView {
                             if wave.is_some() {
                                 (icon_size * 0.82).round()
                             } else if compact_large {
-                                20.0
+                                (20.0 * non_wave_press_scale).round()
                             } else {
                                 16.0
                             },
@@ -290,7 +300,7 @@ impl IslandUiView {
                         let sz = if wave.is_some() {
                             icon_size
                         } else if compact_large {
-                            28.0
+                            28.0 * non_wave_press_scale
                         } else {
                             24.0
                         };
@@ -301,7 +311,7 @@ impl IslandUiView {
                             if wave.is_some() {
                                 (icon_size * 0.72).round()
                             } else if compact_large {
-                                20.0
+                                (20.0 * non_wave_press_scale).round()
                             } else {
                                 16.0
                             },
@@ -358,9 +368,30 @@ impl IslandUiView {
             button
         } else {
             let action = action.clone();
-            button.on_click(cx.listener(move |_, _, _, _| {
-                execute_pinned_action(&action);
-            }))
+            let sys_press_id = item.id.clone();
+            let wave_cx = wave.map(|wb| wb.abs_center_x);
+            button
+                .when(compact_large, |this| {
+                    this.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
+                            view.begin_icon_press(IconPressKey::System(sys_press_id.clone()), cx);
+                            let fx_cx = wave_cx.unwrap_or_else(|| f32::from(ev.position.x));
+                            let fx_cy = view.bar_height * 0.5;
+                            let card_h = view.card_height();
+                            crate::glass::fx::trigger_tab_click(
+                                view.config_watcher.config().click_effect,
+                                [fx_cx - card_h * 0.5, view.bar_inset(), card_h, card_h],
+                                view.card_radius(),
+                                [fx_cx, fx_cy],
+                                true,
+                            );
+                        }),
+                    )
+                })
+                .on_click(cx.listener(move |_, _, _, _| {
+                    execute_pinned_action(&action);
+                }))
         };
 
         // Start button opens the Win+X quick-link menu; app pins open their app/jump-list menu;
@@ -772,7 +803,10 @@ impl IslandUiView {
         let icon_el: Option<AnyElement> = if painted_in_canvas {
             None
         } else {
-            let sz = wave.map_or(COMPACT_APP_ICON_SIZE, |wb| wb.icon_size);
+            let sz = wave.map_or_else(
+                || COMPACT_APP_ICON_SIZE * self.icon_press_scale_for_slot(&slot_key),
+                |wb| wb.icon_size,
+            );
             Some(self.render_app_icon(&group.icon, &group.label, sz))
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

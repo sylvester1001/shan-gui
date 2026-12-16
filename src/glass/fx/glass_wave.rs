@@ -70,34 +70,42 @@ struct GlassWaveBurst {
     max_radius: f32,
     corner_r: f32,
     dpi_scale: f32,
+    borderless: bool,
 }
 
 impl GlassWaveBurst {
     fn new(trigger: FxTriggerPhys, now: Instant) -> Self {
         let [l, t, r, b] = trigger.rect_px;
         let dpi = trigger.dpi_scale.max(1.0);
-        let w_log = (r - l).max(1.0) / dpi;
-        let width_t = ((w_log - 40.0) / 140.0).clamp(0.0, 1.15);
+        let (total_dur, origin_px, max_radius) = if trigger.borderless {
+            // Compact icon-only / Dock surface ripple: restrained 54dp circular radius &
+            // brisk 0.44s cadence so it reads clearly right beneath the icon without
+            // stealing attention across neighboring icons.
+            (0.44, trigger.click_px, 54.0 * dpi)
+        } else {
+            let w_log = (r - l).max(1.0) / dpi;
+            let width_t = ((w_log - 40.0) / 140.0).clamp(0.0, 1.15);
 
-        // Matches the reference video's crisp cadence (~0.54s narrow .. ~0.62s wide):
-        // brisk wavefront sweep (~0.42..0.48s) followed by soft corner rim afterglow.
-        let total_dur = 0.54 + width_t * 0.08;
+            // Matches the reference video's crisp cadence (~0.54s narrow .. ~0.62s wide):
+            // brisk wavefront sweep (~0.42..0.48s) followed by soft corner rim afterglow.
+            let total_dur = 0.54 + width_t * 0.08;
 
-        // Clamp origin cleanly inside the clicked tab so edge clicks still expand smoothly.
-        let ox = trigger.click_px[0].clamp(l, r);
-        let oy = trigger.click_px[1].clamp(t, b);
+            // Clamp origin cleanly inside the clicked tab so edge clicks still expand smoothly.
+            let ox = trigger.click_px[0].clamp(l, r);
+            let oy = trigger.click_px[1].clamp(t, b);
 
-        // Compute elliptical distance (matching shader's 1.16:1 horizontal glide) to farthest corner.
-        let corners = [[l, t], [r, t], [l, b], [r, b]];
-        let farthest = corners
-            .iter()
-            .map(|c| {
-                let dx = (c[0] - ox) / 1.16;
-                let dy = c[1] - oy;
-                (dx * dx + dy * dy).sqrt()
-            })
-            .fold(0.0_f32, f32::max);
-        let max_radius = farthest + 18.0 * dpi;
+            // Compute elliptical distance (matching shader's 1.16:1 horizontal glide) to farthest corner.
+            let corners = [[l, t], [r, t], [l, b], [r, b]];
+            let farthest = corners
+                .iter()
+                .map(|c| {
+                    let dx = (c[0] - ox) / 1.16;
+                    let dy = c[1] - oy;
+                    (dx * dx + dy * dy).sqrt()
+                })
+                .fold(0.0_f32, f32::max);
+            (total_dur, [ox, oy], farthest + 18.0 * dpi)
+        };
 
         Self {
             token: trigger.token,
@@ -105,10 +113,11 @@ impl GlassWaveBurst {
             cancelled_at: None,
             total_dur,
             tab_rect: trigger.rect_px,
-            origin_px: [ox, oy],
+            origin_px,
             max_radius,
             corner_r: trigger.corner_radius_px,
             dpi_scale: dpi,
+            borderless: trigger.borderless,
         }
     }
 
@@ -131,20 +140,31 @@ impl GlassWaveBurst {
         }
     }
 
-    fn to_gpu(&self, now: Instant, tint_rgb_a: [f32; 4]) -> Option<GlassWaveBurstGpu> {
+    fn to_gpu(
+        &self,
+        now: Instant,
+        tint_rgb_a: [f32; 4],
+        pill_rect_px: [f32; 4],
+        pill_corner_r_px: f32,
+    ) -> Option<GlassWaveBurstGpu> {
         let age = now.saturating_duration_since(self.started).as_secs_f32();
         let fade_mul = self.cancel_fade(now);
         if fade_mul <= 0.002 || age >= self.total_dur {
             return None;
         }
+        let (tab_rect, corner_r) = if self.borderless {
+            (pill_rect_px, -(pill_corner_r_px.max(1.0)))
+        } else {
+            (self.tab_rect, self.corner_r)
+        };
         Some(GlassWaveBurstGpu {
-            tab_rect: self.tab_rect,
+            tab_rect,
             tint_rgb_a,
             origin_px: self.origin_px,
             progress: (age / self.total_dur).clamp(0.0, 1.0),
             age_secs: age,
             max_radius: self.max_radius,
-            corner_r: self.corner_r,
+            corner_r,
             dpi_scale: self.dpi_scale,
             fade_mul,
         })
@@ -312,7 +332,9 @@ impl TabClickEffect for GlassWaveEffect {
             if self.scratch.len() >= MAX_ACTIVE_BURSTS {
                 break;
             }
-            if let Some(gpu) = burst.to_gpu(now, ctx.wave_tint) {
+            if let Some(gpu) =
+                burst.to_gpu(now, ctx.wave_tint, ctx.pill_rect_px, ctx.pill_corner_r_px)
+            {
                 self.scratch.push(gpu);
             }
         }
@@ -430,6 +452,7 @@ mod tests {
             corner_radius_px: 10.0,
             click_px: [120.0, 40.0],
             dpi_scale: 1.0,
+            borderless: false,
         }
     }
 
@@ -442,14 +465,31 @@ mod tests {
         // Farthest corner is (264, 60) -> dx = 144/1.16 ≈ 124.1, dy = 20 -> dist ≈ 125.7 + 18
         assert!(burst.max_radius > 140.0);
 
+        let pill = [0.0, 0.0, 1920.0, 60.0];
         let mid = burst
-            .to_gpu(t0 + Duration::from_millis(260), DEFAULT_TINT)
+            .to_gpu(t0 + Duration::from_millis(260), DEFAULT_TINT, pill, 20.0)
             .expect("burst should be active mid-sweep");
         assert!(mid.progress > 0.35 && mid.progress < 0.60);
 
         let after_end = t0 + Duration::from_secs(1);
         assert!(!burst.is_alive(after_end));
-        assert!(burst.to_gpu(after_end, DEFAULT_TINT).is_none());
+        assert!(burst.to_gpu(after_end, DEFAULT_TINT, pill, 20.0).is_none());
+    }
+
+    #[test]
+    fn borderless_glass_wave_uses_pill_clip_and_restrained_radius() {
+        let t0 = Instant::now();
+        let mut trig = sample_trigger();
+        trig.borderless = true;
+        let burst = GlassWaveBurst::new(trig, t0);
+        assert!(burst.max_radius <= 60.0);
+        assert!(burst.total_dur <= 0.46);
+        let pill = [400.0, 0.0, 1500.0, 60.0];
+        let gpu = burst
+            .to_gpu(t0 + Duration::from_millis(120), DEFAULT_TINT, pill, 22.0)
+            .expect("borderless burst active");
+        assert_eq!(gpu.tab_rect, pill);
+        assert!(gpu.corner_r < -20.0);
     }
 
     #[test]

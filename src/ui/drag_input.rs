@@ -9,7 +9,7 @@ use gpui::{
     MouseUpEvent, Pixels, Window,
 };
 
-use super::{IslandUiView, SlotKey};
+use super::{IconPressKey, IslandUiView, SlotKey};
 use crate::{
     config::PinnedAppConfig,
     taskbar::{
@@ -122,7 +122,7 @@ impl IslandUiView {
         })
     }
 
-    pub(super) fn track_mouse_down(&mut self, ev: &MouseDownEvent, _cx: &mut Context<Self>) {
+    pub(super) fn track_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
         if ev.button != MouseButton::Left {
             return;
         }
@@ -143,24 +143,39 @@ impl IslandUiView {
         };
         let card_h = self.card_height();
         let compact = self.effective_compact_icons();
-        let (fx_x, fx_y, fx_w, fx_h) = if compact {
-            let cx = f32::from(slot_bounds.origin.x) + f32::from(slot_bounds.size.width) * 0.5;
-            (cx - card_h * 0.5, self.bar_inset(), card_h, card_h)
-        } else {
+        if compact {
+            self.begin_icon_press(IconPressKey::Slot(slot_key.clone()), cx);
+        }
+        let (fx_rect, fx_click, borderless) = if compact {
+            let cx_log = f32::from(slot_bounds.origin.x) + f32::from(slot_bounds.size.width) * 0.5;
+            let cy_log = self.bar_height * 0.5;
             (
-                f32::from(slot_bounds.origin.x),
-                (f32::from(slot_bounds.origin.y) - self.overflow_top_logical).max(0.0),
-                f32::from(slot_bounds.size.width),
-                f32::from(slot_bounds.size.height),
+                [cx_log - card_h * 0.5, self.bar_inset(), card_h, card_h],
+                [cx_log, cy_log],
+                true,
+            )
+        } else {
+            let fx_y = (f32::from(slot_bounds.origin.y) - self.overflow_top_logical).max(0.0);
+            let fx_h = f32::from(slot_bounds.size.height);
+            let click_y =
+                (f32::from(ev.position.y) - self.overflow_top_logical).clamp(fx_y, fx_y + fx_h);
+            (
+                [
+                    f32::from(slot_bounds.origin.x),
+                    fx_y,
+                    f32::from(slot_bounds.size.width),
+                    fx_h,
+                ],
+                [f32::from(ev.position.x), click_y],
+                false,
             )
         };
-        let click_y =
-            (f32::from(ev.position.y) - self.overflow_top_logical).clamp(fx_y, fx_y + fx_h);
         let fx_token = crate::glass::fx::trigger_tab_click(
             self.config_watcher.config().click_effect,
-            [fx_x, fx_y, fx_w, fx_h],
+            fx_rect,
             self.card_radius(),
-            [f32::from(ev.position.x), click_y],
+            fx_click,
+            borderless,
         );
         let mode = if compact {
             TrackMode::Group
@@ -184,6 +199,9 @@ impl IslandUiView {
     }
 
     pub(super) fn track_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !ev.dragging() {
+            self.release_icon_press(false, cx);
+        }
         if self.drag.is_none() {
             return;
         }
@@ -217,6 +235,9 @@ impl IslandUiView {
                 preview::hide_now();
                 just_started = Some((drag.key.clone(), drag.origin_bounds, drag.press_x));
             }
+        }
+        if just_started.is_some() {
+            self.release_icon_press(false, cx);
         }
         if let Some((key, origin_bounds, start_press_x)) = just_started {
             if let Ok(slots) = self.slot_bounds.lock() {
@@ -289,6 +310,8 @@ impl IslandUiView {
         if ev.button != MouseButton::Left {
             return;
         }
+        let was_click = self.drag.as_ref().is_none_or(|d| !d.dragging);
+        self.release_icon_press(was_click, cx);
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -312,6 +335,7 @@ impl IslandUiView {
     }
 
     fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        self.release_icon_press(false, cx);
         if let Some(drag) = self.drag.take() {
             crate::glass::fx::cancel_tab_click(drag.fx_token);
             self.track_order = drag.snapshot;

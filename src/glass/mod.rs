@@ -210,6 +210,14 @@ fn render_backdrop_pass(
     latency::arm_present();
     let res = match fx {
         Some((engine, space, now)) => {
+            let pill_cx = cb.win_size[0] * 0.5 + cb.center_offset[0];
+            let pill_cy = cb.win_size[1] * 0.5 + cb.center_offset[1];
+            let pill_rect_px = [
+                pill_cx - cb.half_size[0],
+                pill_cy - cb.half_size[1],
+                pill_cx + cb.half_size[0],
+                pill_cy + cb.half_size[1],
+            ];
             let fx_ctx = fx::FxRenderCtx {
                 space,
                 cap_origin: cb.cap_origin,
@@ -227,6 +235,8 @@ fn render_backdrop_pass(
                     style_clear: cb.style_clear,
                     is_dark: theme_kind == crate::theme::GlassThemeKind::DarkSmoked,
                 },
+                pill_rect_px,
+                pill_corner_r_px: cb.corner_radius,
             };
             renderer.render_frame_with_overlay(cb, sharp_srv, blur_srv, sync_interval, || {
                 engine.render(&fx_ctx, now);

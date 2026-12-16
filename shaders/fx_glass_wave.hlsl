@@ -61,7 +61,16 @@ VSOut vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float2 c = CORNERS[vid];
 
     float2 pad = float2(2.0, 2.0);
-    float2 world_px = lerp(b.tab_rect.xy - pad, b.tab_rect.zw + pad, c);
+    float2 q_min = b.tab_rect.xy - pad;
+    float2 q_max = b.tab_rect.zw + pad;
+    if (b.corner_r < -0.5) {
+        // Borderless compact-icon ripple: shade only a tight local quad around origin_px,
+        // still clipped to the live glass pill (`b.tab_rect`).
+        float reach = b.max_radius + 20.0 * max(b.dpi_scale, 1.0);
+        q_min = max(q_min, b.origin_px - reach);
+        q_max = min(q_max, b.origin_px + reach);
+    }
+    float2 world_px = lerp(q_min, q_max, c);
     float2 ndc = (world_px / max(win_size, float2(1.0, 1.0))) * float2(2.0, -2.0) + float2(-1.0, 1.0);
 
     VSOut o;
@@ -170,8 +179,10 @@ float4 ps_main(VSOut inp) : SV_Target {
     float2 tab_center = 0.5 * (tab_min + tab_max);
     float2 tab_half   = 0.5 * tab_size;
 
-    float d_tab = sdRoundedBox(inp.pos.xy - tab_center, tab_half, corner_r);
-    float tab_mask = saturate(0.5 - d_tab);
+    bool   borderless   = (corner_r < -0.5);
+    float  eff_corner_r = borderless ? (-corner_r) : corner_r;
+    float  d_tab        = sdRoundedBox(inp.pos.xy - tab_center, tab_half, eff_corner_r);
+    float  tab_mask     = saturate(0.5 - d_tab);
     if (tab_mask <= 0.001 || fade_mul <= 0.002) {
         discard;
     }
@@ -188,17 +199,25 @@ float4 ps_main(VSOut inp) : SV_Target {
     float wave_r = r_ease * max_radius;
 
     float2 rel_o = inp.pos.xy - origin_px;
-    float2 metric_o = float2(rel_o.x / 1.16, rel_o.y);
+    float2 metric_o = borderless ? rel_o : float2(rel_o.x / 1.16, rel_o.y);
     float dist = length(metric_o);
     float2 rad_dir = (dist > 1e-3) ? (rel_o / max(length(rel_o), 1e-3)) : float2(1.0, 0.0);
     float dr = dist - wave_r;
 
+    // In borderless compact-icon mode, smoothly dissolve before `max_radius` so the ripple
+    // remains compact and restrained on the glass surface with zero hard outer boundary.
+    float radial_env = borderless ? smoothstep(max_radius, max_radius * 0.36, dist) : 1.0;
+    if (radial_env <= 0.002) {
+        discard;
+    }
+
     float ring_env = smoothstep(0.0, 0.055, progress)
-                   * smoothstep(0.96, 0.62, progress)
-                   * fade_mul;
+                   * smoothstep(0.96, borderless ? 0.52 : 0.62, progress)
+                   * fade_mul
+                   * radial_env;
 
     // Wavefront width & organic Gaussian surface profile (like a water ripple dome).
-    float ring_w = lerp(8.0, 14.5, r_ease) * dpi;
+    float ring_w = (borderless ? lerp(5.2, 9.5, r_ease) : lerp(8.0, 14.5, r_ease)) * dpi;
     float u_ring = dr / max(ring_w, 1.0);
     float wave_band = exp(-(u_ring * u_ring) * 0.5);
 
@@ -238,7 +257,7 @@ float4 ps_main(VSOut inp) : SV_Target {
 
     if (has_capture > 0.5 && total_wave_zone * ring_env > 0.008) {
         // Strong curved-lens displacement on SHARP+BLUR backdrop so background visibly ripples!
-        float disp_px   = lerp(28.0, 35.0, is_dark);
+        float disp_px   = lerp(28.0, 35.0, is_dark) * (borderless ? 0.65 : 1.0);
         float ca_spread = lerp(0.18, 0.24, is_dark);
         float2 disp = rad_dir * total_slope * (disp_px * dpi) * ring_env;
         float sharp_w = saturate(
@@ -261,7 +280,7 @@ float4 ps_main(VSOut inp) : SV_Target {
             refr = refr * (1.0 + caustic_spec * 0.22 - trough_shade * 0.14);
         }
         refract_rgb = saturate(refr);
-        refract_a = saturate(total_wave_zone * lerp(0.80, 0.88, is_dark) * ring_env);
+        refract_a = saturate(total_wave_zone * lerp(0.80, 0.88, is_dark) * (borderless ? 0.72 : 1.0) * ring_env);
     }
 
     // -------------------------------------------------------------------------
@@ -320,23 +339,35 @@ float4 ps_main(VSOut inp) : SV_Target {
         base_tint  * ((wave_band * 0.024 + ripple_echo * 0.030 + wave_crest * 0.055) * ring_env)
       + core_white * ((caustic_spec * 0.055 + wet_meniscus * 0.135) * ring_env);
 
-    float3 wave_light = lerp(wave_light_clear, wave_light_dark, is_dark);
+    float3 wave_light = lerp(wave_light_clear, wave_light_dark, is_dark) * (borderless ? 0.70 : 1.0);
 
-    // Broad, clean traveling rim caustics: velvety, fluid, tighter & more restrained in Dark.
-    float3 rim_light =
-        core_white * (rim_chamfer * border_lit * lerp(0.18, 0.135, is_dark))
-      + base_tint  * (rim_plush   * plush_lit  * lerp(0.20, 0.085, is_dark));
+    // Subtle localized radial contact bloom right under the pressed icon on touchdown.
+    float3 touch_bloom = float3(0.0, 0.0, 0.0);
+    if (borderless) {
+        float touch_r = 18.0 * dpi;
+        float touch_spot = exp(-(dist * dist) / (2.0 * touch_r * touch_r));
+        float touch_env = smoothstep(0.0, 0.07, progress)
+                        * smoothstep(0.42, 0.08, progress)
+                        * fade_mul;
+        touch_bloom = base_tint * (touch_spot * touch_env * lerp(0.11, 0.06, is_dark));
+    }
 
-    float3 dust_light = core_white * (dust * lerp(0.18, 0.11, is_dark));
+    // Broad, clean traveling rim caustics: disabled in borderless mode so no box outline appears.
+    float3 rim_light = borderless
+        ? float3(0.0, 0.0, 0.0)
+        : (core_white * (rim_chamfer * border_lit * lerp(0.18, 0.135, is_dark))
+         + base_tint  * (rim_plush   * plush_lit  * lerp(0.20, 0.085, is_dark)));
+
+    float3 dust_light = core_white * (dust * lerp(0.18, 0.11, is_dark) * (borderless ? 0.45 : 1.0));
 
     // Premultiplied (ONE, INV_SRC_ALPHA) with alpha preserved:
     // - `refract_a` smoothly replaces the underlying glass pixel with the curved-lens
     //   displaced desktop sample right on the moving ripple dome.
     // - Deeper trough darkening in Dark adds tactile 3D obsidian wave relief even on dark walls.
     // - Restrained luminous caustics add translucent glass gleam without whiteout.
-    float trough_a = trough_shade * lerp(0.10, 0.26, is_dark) * ring_env;
+    float trough_a = trough_shade * lerp(0.10, 0.26, is_dark) * (borderless ? 0.65 : 1.0) * ring_env;
     float out_a = saturate(refract_a + trough_a * (1.0 - refract_a)) * tab_mask;
-    float3 out_rgb = (refract_rgb * refract_a + wave_light + rim_light + dust_light) * tab_mask;
+    float3 out_rgb = (refract_rgb * refract_a + wave_light + touch_bloom + rim_light + dust_light) * tab_mask;
 
     return float4(out_rgb, out_a);
 }

@@ -36,6 +36,10 @@ impl ResolvedAppTrack {
     pub(in crate::ui) fn len(&self) -> usize {
         self.slots.len()
     }
+
+    pub(in crate::ui) fn key_at(&self, index: usize) -> Option<&SlotKey> {
+        self.keys.get(index)
+    }
 }
 
 enum ResolvedSlot {

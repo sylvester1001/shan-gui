@@ -62,6 +62,21 @@ pub(super) enum SlotKey {
     Window(isize),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum IconPressKey {
+    Slot(SlotKey),
+    System(String),
+}
+
+#[derive(Clone, Debug)]
+struct IconPressAnim {
+    key: IconPressKey,
+    pressed: bool,
+    scale: f32,
+    vel: f32,
+    last_tick: Instant,
+}
+
 pub struct IslandUiView {
     ui_hwnd_raw: isize,
     target_workarea: Option<PhysRect>,
@@ -105,6 +120,7 @@ pub struct IslandUiView {
     wave_hit_x_span: (f32, f32),
     last_wave_input: Option<WaveLayoutInput>,
     menu_pinned_wave_x: Option<f32>,
+    icon_press: Option<IconPressAnim>,
     last_compact_icons: bool,
     right_zone_width_log: Arc<Mutex<f32>>,
     /// Distance in logical dp from the bar pill's right edge to the exact center of `^`.
@@ -191,6 +207,7 @@ impl IslandUiView {
             wave_hit_x_span: (0.0, 0.0),
             last_wave_input: None,
             menu_pinned_wave_x: None,
+            icon_press: None,
             last_compact_icons: false,
             right_zone_width_log: Arc::new(Mutex::new(266.0)),
             tray_chevron_from_pill_right_log: Arc::new(Mutex::new(None)),
@@ -271,8 +288,90 @@ impl IslandUiView {
         None
     }
 
+    pub(super) fn begin_icon_press(&mut self, key: IconPressKey, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let initial_scale = match self.icon_press.as_ref() {
+            Some(prev) if prev.key == key => prev.scale,
+            _ => 1.0,
+        };
+        self.icon_press = Some(IconPressAnim {
+            key,
+            pressed: true,
+            scale: initial_scale,
+            vel: -0.6,
+            last_tick: now,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn release_icon_press(&mut self, with_rebound: bool, cx: &mut Context<Self>) {
+        if let Some(anim) = self.icon_press.as_mut() {
+            if anim.pressed {
+                anim.pressed = false;
+                anim.last_tick = Instant::now();
+                anim.vel = if with_rebound {
+                    anim.vel.max(1.35)
+                } else {
+                    0.0
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    fn tick_icon_press(&mut self, now: Instant) -> bool {
+        let Some(anim) = self.icon_press.as_mut() else {
+            return false;
+        };
+        let dt = now
+            .saturating_duration_since(anim.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.033);
+        anim.last_tick = now;
+
+        let (target, stiffness, damping) = if anim.pressed {
+            (0.88_f32, 640.0_f32, 44.0_f32)
+        } else {
+            (1.0_f32, 460.0_f32, 28.0_f32)
+        };
+        let sub_dt = dt * 0.5;
+        for _ in 0..2 {
+            let force = (target - anim.scale) * stiffness - anim.vel * damping;
+            anim.vel += force * sub_dt;
+            anim.scale = (anim.scale + anim.vel * sub_dt).clamp(0.82, 1.08);
+        }
+
+        if !anim.pressed && (anim.scale - 1.0).abs() < 0.0015 && anim.vel.abs() < 0.015 {
+            self.icon_press = None;
+            return false;
+        }
+        if anim.pressed && (anim.scale - target).abs() < 0.001 && anim.vel.abs() < 0.01 {
+            anim.scale = target;
+            anim.vel = 0.0;
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn icon_press_scale_for_slot(&self, key: &SlotKey) -> f32 {
+        match self.icon_press.as_ref() {
+            Some(anim) if matches!(&anim.key, IconPressKey::Slot(k) if k == key) => anim.scale,
+            _ => 1.0,
+        }
+    }
+
+    pub(super) fn icon_press_scale_for_system(&self, id: &str) -> f32 {
+        match self.icon_press.as_ref() {
+            Some(anim) if matches!(&anim.key, IconPressKey::System(k) if k == id) => anim.scale,
+            _ => 1.0,
+        }
+    }
+
     pub(super) fn is_actively_animating(&self) -> bool {
-        self.dock_wave.is_animating() || self.dock_width_animating || self.is_dragging()
+        self.dock_wave.is_animating()
+            || self.dock_width_animating
+            || self.is_dragging()
+            || self.icon_press.is_some()
     }
 
     /// Lazily resolves the closed-form settled peak `MenuAnchor` for wave item `wave_idx`
@@ -511,6 +610,7 @@ impl Render for IslandUiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let anim_now = Instant::now();
         let still_animating = self.drag_motion.tick(anim_now, self.scale_factor);
+        let press_animating = self.tick_icon_press(anim_now);
 
         let cfg = self.config_watcher.config().clone();
         let alignment = cfg.effective_alignment(self.config_watcher.sys_settings());
@@ -810,16 +910,23 @@ impl Render for IslandUiView {
             let ui_top_phys = self.bar_top_phys - self.overflow_top_phys;
             let mut overflow_union: Option<(f32, f32, f32, f32)> = None;
 
-            let build_wave_box = |idx: usize, base_icon_dp: f32| -> WaveSlotBox {
+            let build_wave_box = |idx: usize, base_icon_dp: f32, press_scale: f32| -> WaveSlotBox {
                 let item = wave.items[idx];
-                let icon_size = base_icon_dp * item.scale;
-                let delta = (icon_size - base_icon_dp).max(0.0);
+                let base_mag_size = base_icon_dp * item.scale;
+                let delta = (base_mag_size - base_icon_dp).max(0.0);
                 let rest_bottom = glass_top + (self.bar_height + base_icon_dp) * 0.5;
                 let lift = delta * 0.20;
-                let abs_bottom_y = rest_bottom - lift;
+                let base_bottom_y = rest_bottom - lift;
+                let base_icon_top = base_bottom_y - base_mag_size;
+                // Keep hit area anchored to resting magnified bounds while visually compressing
+                // the icon slightly toward the glass surface during a tactile press.
+                let icon_size = base_mag_size * press_scale;
+                let press_sink = (1.0 - press_scale).max(0.0) * 18.0;
+                let abs_bottom_y =
+                    base_bottom_y - (base_mag_size - icon_size) * 0.5 + press_sink;
                 let icon_top = abs_bottom_y - icon_size;
                 let left_rel = item.center_x - item.slot_width * 0.5;
-                let hit_top = glass_slot_top.min(icon_top);
+                let hit_top = glass_slot_top.min(base_icon_top);
                 let hit_h = (glass_slot_bottom - hit_top).max(side);
                 WaveSlotBox {
                     left_rel,
@@ -855,7 +962,8 @@ impl Render for IslandUiView {
             let mut wave_indicators: Vec<WaveIndicatorPaint> = Vec::with_capacity(app_count);
             let mut sys_els = Vec::with_capacity(sys_btn_count);
             for (idx, item) in system_items.iter().enumerate() {
-                let wb = build_wave_box(idx, compact_pinned_icon_size(&item.action));
+                let press_s = self.icon_press_scale_for_system(&item.id);
+                let wb = build_wave_box(idx, compact_pinned_icon_size(&item.action), press_s);
                 extend_overflow(wb);
                 sys_els.push(self.render_pinned_button_wave(
                     item,
@@ -869,7 +977,10 @@ impl Render for IslandUiView {
 
             let mut app_wave_boxes = Vec::with_capacity(app_count);
             for j in 0..app_count {
-                let wb = build_wave_box(sys_btn_count + j, COMPACT_APP_ICON_SIZE);
+                let press_s = resolved_track
+                    .key_at(j)
+                    .map_or(1.0, |k| self.icon_press_scale_for_slot(k));
+                let wb = build_wave_box(sys_btn_count + j, COMPACT_APP_ICON_SIZE, press_s);
                 extend_overflow(wb);
                 app_wave_boxes.push(wb);
             }
@@ -1206,6 +1317,7 @@ impl Render for IslandUiView {
         }
 
         if still_animating
+            || press_animating
             || dock_width_animating
             || wave_animating
             || self.drag_motion.is_animating(anim_now, self.scale_factor)
