@@ -126,16 +126,8 @@ impl DockWaveState {
         let prev_raw = self.raw_cursor_x;
         self.hovered = hovered;
         if hovered {
-            // Ignore sub-pixel micro hand tremor once settled so icons & Dock edges stay calm.
-            let deadband = if self.animating || !was_hovered {
-                0.2
-            } else {
-                0.55
-            };
-            let moved = (raw_cursor_x - prev_raw).abs() >= deadband;
-            if !was_hovered || moved {
-                self.raw_cursor_x = raw_cursor_x;
-            }
+            let moved = (raw_cursor_x - prev_raw).abs() >= 0.01;
+            self.raw_cursor_x = raw_cursor_x;
             // Fresh entry from rest: snap cursor X directly to the pointer so the wave blooms
             // symmetrically under the hovered icon instead of sweeping in from the last exit X.
             if self.gain <= 0.002 && !was_hovered {
@@ -189,13 +181,13 @@ impl DockWaveState {
 
         let cursor_moving = if self.hovered && self.gain > 0.001 {
             let cx_diff = self.raw_cursor_x - self.cursor_x;
-            if cx_diff.abs() < 0.18 {
+            if cx_diff.abs() < 0.02 {
                 self.cursor_x = self.raw_cursor_x;
                 false
             } else {
-                // Smooth ~25ms low-pass damps subtle mouse tremor while staying snappy on glides.
+                // Smooth ~25ms low-pass keeps slow and fast glides continuous without staircase jumps.
                 self.cursor_x += cx_diff * (1.0 - (-36.0 * dt).exp());
-                if (self.raw_cursor_x - self.cursor_x).abs() < 0.18 {
+                if (self.raw_cursor_x - self.cursor_x).abs() < 0.02 {
                     self.cursor_x = self.raw_cursor_x;
                     false
                 } else {
