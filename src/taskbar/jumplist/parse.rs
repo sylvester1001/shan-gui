@@ -49,9 +49,24 @@ const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
 };
 
 /// `PKEY_AppUserModel_IsDestListSeparator` = `{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 6`
+/// `PKEY_AppUserModel_ID` = `{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5`
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+/// `PKEY_AppUserModel_IsDestListSeparator` = `{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 6`
 const PKEY_IS_SEPARATOR: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 6,
+};
+
+/// `PKEY_AppUserModel_DestListLogoUri` = `{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 29`
+/// Stores `ms-appx:///...png` / image URIs for WinRT & MSIX Jump List entries (Windows Terminal,
+/// Muse, Microsoft Store, etc.).
+const PKEY_DEST_LIST_LOGO_URI: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 29,
 };
 
 pub(super) fn read_automatic_destinations(path: &Path) -> Option<(IStorage, ParsedDestList)> {
@@ -86,6 +101,7 @@ pub(super) fn read_automatic_destinations(path: &Path) -> Option<(IStorage, Pars
 pub(super) fn resolve_auto_entry(
     stg: &IStorage,
     entry: &DestEntry,
+    app_aumid: Option<&str>,
     resolve_icons_now: bool,
 ) -> Option<JumpListItem> {
     let stream_name = format!("{:x}", entry.entry_id);
@@ -101,9 +117,13 @@ pub(super) fn resolve_auto_entry(
     };
 
     if let Some(stream) = stream {
-        if let Some(mut item) =
-            load_shell_link_from_stream(&stream, Some(&entry.path), false, resolve_icons_now)
-        {
+        if let Some(mut item) = load_shell_link_from_stream(
+            &stream,
+            Some(&entry.path),
+            app_aumid,
+            false,
+            resolve_icons_now,
+        ) {
             if item.title.is_empty() {
                 item.title = fallback_title_from_path(&entry.path);
             }
@@ -136,6 +156,7 @@ pub(super) fn resolve_auto_entry(
 
 pub(super) fn read_custom_destinations(
     path: &Path,
+    app_aumid: Option<&str>,
     resolve_icons_now: bool,
 ) -> Option<ParsedCustom> {
     let bytes = std::fs::read(path).ok()?;
@@ -174,7 +195,9 @@ pub(super) fn read_custom_destinations(
                     let Some(clsid) = stream_read_guid(&stream) else {
                         break;
                     };
-                    if let Some(item) = load_custom_object(&stream, clsid, resolve_icons_now) {
+                    if let Some(item) =
+                        load_custom_object(&stream, clsid, app_aumid, resolve_icons_now)
+                    {
                         items.push(item);
                     }
                 }
@@ -210,7 +233,9 @@ pub(super) fn read_custom_destinations(
                     let Some(clsid) = stream_read_guid(&stream) else {
                         break;
                     };
-                    if let Some(item) = load_custom_object(&stream, clsid, resolve_icons_now) {
+                    if let Some(item) =
+                        load_custom_object(&stream, clsid, app_aumid, resolve_icons_now)
+                    {
                         tasks.push(item);
                     }
                 }
@@ -233,10 +258,11 @@ pub(super) fn read_custom_destinations(
 fn load_custom_object(
     stream: &IStream,
     clsid: GUID,
+    app_aumid: Option<&str>,
     resolve_icons_now: bool,
 ) -> Option<JumpListItem> {
     if clsid == CLSID_SHELL_LINK {
-        load_shell_link_from_stream(stream, None, true, resolve_icons_now)
+        load_shell_link_from_stream(stream, None, app_aumid, true, resolve_icons_now)
     } else if clsid == CLSID_SHELL_ITEM {
         load_shell_item_from_stream(stream, resolve_icons_now)
     } else {
@@ -294,9 +320,19 @@ fn load_shell_item_from_stream(
     })
 }
 
+fn prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let mut pv = store.GetValue(key).ok()?;
+        let raw = PropVariantToStringAlloc(&pv).ok().map(take_pwstr);
+        let _ = PropVariantClear(&mut pv);
+        raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+}
+
 fn load_shell_link_from_stream(
     stream: &IStream,
     hint_path: Option<&str>,
+    app_aumid: Option<&str>,
     require_explicit_title: bool,
     resolve_icons_now: bool,
 ) -> Option<JumpListItem> {
@@ -305,8 +341,10 @@ fn load_shell_link_from_stream(
         let persist: IPersistStream = link.cast().ok()?;
         persist.Load(stream).ok()?;
 
+        let prop_store = link.cast::<IPropertyStore>().ok();
+
         // Check `PKEY_AppUserModel_IsDestListSeparator` (task separator rows).
-        if let Ok(store) = link.cast::<IPropertyStore>() {
+        if let Some(ref store) = prop_store {
             if let Ok(mut pv) = store.GetValue(&PKEY_IS_SEPARATOR) {
                 let is_sep = pv.Anonymous.Anonymous.vt == VT_BOOL
                     && pv.Anonymous.Anonymous.Anonymous.boolVal.as_bool();
@@ -317,18 +355,20 @@ fn load_shell_link_from_stream(
             }
         }
 
-        // 1. Read PKEY_Title (required by Windows Shell for CustomDestinations IShellLink entries).
-        let prop_title = link
-            .cast::<IPropertyStore>()
-            .ok()
-            .and_then(|store| {
-                let mut pv = store.GetValue(&PKEY_TITLE).ok()?;
-                let raw = PropVariantToStringAlloc(&pv).ok().map(|p| take_pwstr(p));
-                let _ = PropVariantClear(&mut pv);
-                raw
-            })
+        // 1. Read PKEY_Title, PKEY_AppUserModel_DestListLogoUri, and PKEY_AppUserModel_ID.
+        let prop_title = prop_store
+            .as_ref()
+            .and_then(|store| prop_string(store, &PKEY_TITLE))
             .map(|s| resolve_indirect_string(&s))
             .filter(|s| !s.trim().is_empty());
+        let logo_uri = prop_store
+            .as_ref()
+            .and_then(|store| prop_string(store, &PKEY_DEST_LIST_LOGO_URI))
+            .map(|s| expand_env_vars(&s));
+        let item_aumid = prop_store
+            .as_ref()
+            .and_then(|store| prop_string(store, &PKEY_APP_USER_MODEL_ID))
+            .or_else(|| app_aumid.map(str::to_string));
 
         if require_explicit_title && prop_title.is_none() {
             return None;
@@ -426,16 +466,32 @@ fn load_shell_link_from_stream(
                 (!f.is_empty()).then_some(f)
             })?;
 
-        // 5. Final icon priority: explicit icon_location > PIDL ShellItem icon > safe path/ext icon.
+        // 5. Final icon priority: DestListLogoUri (ms-appx:/image) > explicit icon_location >
+        //    PIDL ShellItem icon > safe path/ext icon.
         let src_path = if !raw_target_path.is_empty() {
             raw_target_path.as_str()
         } else {
             hint
         };
-        let (icon, icon_spec) = if !icon_path.is_empty() {
+        let (icon, icon_spec) = if let Some(uri) = logo_uri {
+            let fallback_path = if !icon_path.is_empty() {
+                icon_path
+            } else {
+                src_path.to_string()
+            };
+            let spec = JumpIconSpec::Resource {
+                icon_path: uri,
+                icon_index: 0,
+                app_aumid: item_aumid,
+                fallback_path,
+            };
+            resolve_or_defer_icon(spec, resolve_icons_now)
+        } else if !icon_path.is_empty() {
             let spec = JumpIconSpec::Resource {
                 icon_path,
                 icon_index,
+                app_aumid: item_aumid,
+                fallback_path: src_path.to_string(),
             };
             resolve_or_defer_icon(spec, resolve_icons_now)
         } else if pidl_icon.is_some() {

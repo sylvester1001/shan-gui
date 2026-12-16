@@ -29,8 +29,7 @@ fn crc64_table() -> &'static [u64; 256] {
     })
 }
 
-/// Computes the 16-character lowercase hex Jump List AppID hash for `app_id`.
-pub fn app_id_hash_hex(app_id: &str) -> String {
+fn app_id_hash_u64(app_id: &str) -> u64 {
     let table = crc64_table();
     let mut hash = u64::MAX;
     for unit in app_id.to_uppercase().encode_utf16() {
@@ -39,7 +38,18 @@ pub fn app_id_hash_hex(app_id: &str) -> String {
         hash = (hash >> 8) ^ table[((hash ^ lo as u64) & 0xff) as usize];
         hash = (hash >> 8) ^ table[((hash ^ hi as u64) & 0xff) as usize];
     }
-    format!("{hash:016x}")
+    hash
+}
+
+/// Computes the 16-character zero-padded lowercase hex Jump List AppID hash for `app_id`.
+pub fn app_id_hash_hex(app_id: &str) -> String {
+    format!("{:016x}", app_id_hash_u64(app_id))
+}
+
+/// Computes the unpadded lowercase hex Jump List AppID filename stem (`%I64x`) that Windows
+/// actually writes on disk (stripping leading zeroes, e.g. `4d58a04e691b191`).
+pub fn app_id_hash_unpadded(app_id: &str) -> String {
+    format!("{:x}", app_id_hash_u64(app_id))
 }
 
 /// Replaces standard Windows Known Folder prefixes with their Shell `{GUID}` form
@@ -67,7 +77,9 @@ pub fn normalize_known_folder_path(exe_path: &str) -> Option<String> {
     None
 }
 
-/// Returns ordered, deduplicated candidate 16-hex Jump List AppID hashes for an application.
+/// Returns ordered, deduplicated candidate Jump List AppID filename hashes for an application.
+/// Includes Windows' real unpadded `%I64x` format first (stripping leading zeroes) and the
+/// 16-char zero-padded form as fallback.
 pub fn candidate_app_id_hashes(aumid: Option<&str>, exe_path: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_id = |id: &str| {
@@ -75,9 +87,15 @@ pub fn candidate_app_id_hashes(aumid: Option<&str>, exe_path: Option<&str>) -> V
         if trimmed.is_empty() {
             return;
         }
-        let h = app_id_hash_hex(trimmed);
-        if !out.contains(&h) {
-            out.push(h);
+        let unpadded = app_id_hash_unpadded(trimmed);
+        if !out.contains(&unpadded) {
+            out.push(unpadded.clone());
+        }
+        if unpadded.len() < 16 {
+            let padded = app_id_hash_hex(trimmed);
+            if !out.contains(&padded) {
+                out.push(padded);
+            }
         }
     };
 
@@ -133,5 +151,14 @@ mod tests {
     fn explorer_exe_includes_explorer_app_id_hash() {
         let hashes = candidate_app_id_hashes(None, Some(r"C:\Windows\explorer.exe"));
         assert!(hashes.contains(&"f01b4d95cf55d32a".to_string()));
+    }
+
+    #[test]
+    fn leading_zero_hash_emits_windows_unpadded_filename_first() {
+        // `E:\Rebased\bin\idea64.exe` hashes to `0x04d58a04e691b191`; Windows stores it as
+        // `4d58a04e691b191.automaticDestinations-ms` (without leading zero).
+        let hashes = candidate_app_id_hashes(None, Some(r"E:\Rebased\bin\idea64.exe"));
+        assert_eq!(hashes.first().map(String::as_str), Some("4d58a04e691b191"));
+        assert!(hashes.contains(&"04d58a04e691b191".to_string()));
     }
 }

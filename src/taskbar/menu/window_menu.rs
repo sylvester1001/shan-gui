@@ -301,8 +301,8 @@ static SHELL_DISPLAY_NAME_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>
 const MAX_SHELL_DISPLAY_NAME_CACHE_ENTRIES: usize = 256;
 
 /// Resolves the localized Windows Shell display name for an AUMID (e.g., `文件资源管理器`
-/// for `Microsoft.Windows.Explorer` on zh-CN Windows).
-fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
+/// for `Microsoft.Windows.Explorer`, `计算器` for `Microsoft.WindowsCalculator_...`).
+pub(crate) fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
     let key = aumid.trim();
     if key.is_empty() {
         return None;
@@ -330,6 +330,37 @@ fn resolve_shell_app_display_name(aumid: &str) -> Option<String> {
         guard.insert(key.to_owned(), resolved.clone());
     }
     resolved
+}
+
+/// Returns the localized Windows Shell display name for a pinned app when its saved `name`
+/// is empty or matches an older auto-derived raw package fallback (e.g. `WindowsCalculator`,
+/// `WindowsTerminal`, `File Explorer`), while preserving any custom user-edited name.
+pub(crate) fn localized_pin_display_name(saved_name: &str, aumid: Option<&str>) -> String {
+    let trimmed = saved_name.trim();
+    let Some(aumid) = aumid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_string();
+    };
+    if is_unlocalized_aumid_fallback(trimmed, aumid) {
+        if let Some(localized) = resolve_shell_app_display_name(aumid) {
+            return localized;
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_unlocalized_aumid_fallback(saved_name: &str, aumid: &str) -> bool {
+    if saved_name.is_empty() {
+        return true;
+    }
+    if aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer")
+        && saved_name.eq_ignore_ascii_case("File Explorer")
+    {
+        return true;
+    }
+    let pkg = aumid.split('!').next().unwrap_or(aumid);
+    let base = pkg.rsplit_once('_').map(|(n, _)| n).unwrap_or(pkg);
+    let short = base.rsplit('.').next().unwrap_or(base);
+    saved_name.eq_ignore_ascii_case(short) || saved_name.eq_ignore_ascii_case(base)
 }
 
 fn save_pins(path: &PathBuf, config: &BarConfig, message: &str) {

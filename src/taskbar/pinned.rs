@@ -71,9 +71,11 @@ fn item_from_pin(app: &PinnedAppConfig) -> PinnedItem {
                 .filter(|path| !path.is_empty())
                 .and_then(extract_file_icon)
         });
+    let label =
+        crate::taskbar::menu::localized_pin_display_name(&app.name, app.aumid.as_deref());
     PinnedItem {
         id: format!("pin-{}", app.id),
-        label: app.name.clone(),
+        label,
         action: PinnedAction::LaunchPin(app.clone()),
         icon,
     }
