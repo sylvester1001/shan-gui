@@ -141,9 +141,12 @@ pub struct BarConfig {
     /// Search stays visible until the bar menu hides it. Missing keys in old files stay on.
     #[serde(default = "default_true")]
     pub show_search_button: bool,
-    /// Task view stays visible until the bar menu hides it.
+    /// Task view stays visible until the bar menu hides it. Missing keys in old files stay on.
     #[serde(default = "default_true")]
     pub show_task_view_button: bool,
+    /// Hover icon magnification in `DockIsland` mode (enabled by default).
+    #[serde(default = "default_true")]
+    pub dock_magnify: bool,
     /// Set after the first import of the Windows taskbar pins. Stays false until that import runs.
     pub pinned_apps_initialized: bool,
     pub pinned_apps: Vec<PinnedAppConfig>,
@@ -167,6 +170,7 @@ impl Default for BarConfig {
             flush_bottom_left: false,
             show_search_button: true,
             show_task_view_button: true,
+            dock_magnify: true,
             pinned_apps_initialized: false,
             pinned_apps: Vec::new(),
         }
@@ -223,6 +227,26 @@ impl BarConfig {
             "# Bar behavior & bottom takeover configuration (hot-reloaded automatically)\n{body}"
         );
         crate::paths::atomic_write(path.as_ref(), content.as_bytes())
+    }
+
+    pub fn is_dock_mode(&self) -> bool {
+        self.bar_mode == BarShellMode::DockIsland
+    }
+
+    pub fn effective_alignment(&self, sys: SystemTaskbarSettings) -> ResolvedAlignment {
+        if self.is_dock_mode() {
+            ResolvedAlignment::Center
+        } else {
+            self.resolve_alignment(sys)
+        }
+    }
+
+    pub fn effective_combine_mode(&self, sys: SystemTaskbarSettings) -> ResolvedCombineMode {
+        if self.is_dock_mode() {
+            ResolvedCombineMode::Always
+        } else {
+            self.resolve_combine_mode(sys)
+        }
     }
 
     pub fn resolve_alignment(&self, sys: SystemTaskbarSettings) -> ResolvedAlignment {

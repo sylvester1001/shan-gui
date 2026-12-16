@@ -193,6 +193,10 @@ thread_local! {
     static LABEL_CACHE: RefCell<BoundedLabelCache> =
         RefCell::new(BoundedLabelCache::new(MAX_CACHE_ENTRIES));
     static WIDTH_CACHE: RefCell<HashMap<WidthKey, f32>> = RefCell::new(HashMap::new());
+    /// Hysteresis memory of the last quantized truncation width per `(text, font, scale)` so
+    /// ±1px Taffy layout rounding jitter during horizontal animations never oscillates across
+    /// a `TRUNCATED_WIDTH_QUANT_PHYS` cliff.
+    static STABLE_TRUNC_WIDTH: RefCell<HashMap<WidthKey, i32>> = RefCell::new(HashMap::new());
 }
 
 fn shadow_font_pair(font: &ShadowFontSpec) -> FontPair<'_> {
@@ -295,7 +299,12 @@ pub(super) fn shadowed_label_element(
                     } else {
                         let intrinsic_log = measure_logical_width(&text_str, &font, scale);
                         let intrinsic_phys = (intrinsic_log * scale).ceil() as i32;
-                        normalize_cache_max_width(intrinsic_phys, max_w_phys)
+                        let wkey = WidthKey {
+                            text: text_str.clone(),
+                            font: font.clone(),
+                            scale_x100: (scale * 100.0).round() as u16,
+                        };
+                        stabilize_cache_max_width(&wkey, intrinsic_phys, max_w_phys)
                     }
                 }
             };
@@ -411,6 +420,37 @@ fn normalize_cache_max_width(intrinsic_w_phys: i32, max_w_phys: i32) -> i32 {
     } else {
         ((max_w_phys / TRUNCATED_WIDTH_QUANT_PHYS) * TRUNCATED_WIDTH_QUANT_PHYS).max(1)
     }
+}
+
+/// Applies Schmitt-trigger hysteresis around `TRUNCATED_WIDTH_QUANT_PHYS` boundaries so
+/// `±1px` layout rounding dither (e.g. `211 <-> 212`) never flips a truncated label's width.
+fn apply_trunc_hysteresis(prev_quant: Option<i32>, intrinsic_w_phys: i32, max_w_phys: i32) -> i32 {
+    if intrinsic_w_phys <= max_w_phys {
+        return 0;
+    }
+    if let Some(prev) = prev_quant {
+        if prev > 0 && max_w_phys >= prev - 1 && max_w_phys <= prev + TRUNCATED_WIDTH_QUANT_PHYS {
+            return prev;
+        }
+    }
+    normalize_cache_max_width(intrinsic_w_phys, max_w_phys)
+}
+
+fn stabilize_cache_max_width(key: &WidthKey, intrinsic_w_phys: i32, max_w_phys: i32) -> i32 {
+    let prev = STABLE_TRUNC_WIDTH.with(|c| c.borrow().get(key).copied());
+    let next = apply_trunc_hysteresis(prev, intrinsic_w_phys, max_w_phys);
+    STABLE_TRUNC_WIDTH.with(|c| {
+        let mut map = c.borrow_mut();
+        if next == 0 {
+            map.remove(key);
+        } else {
+            if map.len() >= MAX_WIDTH_CACHE_ENTRIES && !map.contains_key(key) {
+                map.clear();
+            }
+            map.insert(key.clone(), next);
+        }
+    });
+    next
 }
 
 #[allow(clippy::too_many_arguments)]

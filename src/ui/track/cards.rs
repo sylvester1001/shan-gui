@@ -26,8 +26,8 @@ use crate::{
 const TASK_CARD_MIN_W: f32 = 72.0;
 const TASK_CARD_MAX_W_LEFT: f32 = 200.0;
 const TASK_CARD_MAX_W_CENTERED: f32 = 164.0;
-/// Horizontal non-text chrome inside a task card: 2px border + 24px padding + 24px icon + 9px gap + 2px cushion.
-const TASK_CARD_CHROME_W: f32 = 61.0;
+/// Horizontal non-text chrome inside a task card: 2px border + 24px padding + 24px icon + 8px gap + 2px cushion.
+const TASK_CARD_CHROME_W: f32 = 60.0;
 /// Enlarged borderless icon size used in merged (`TrackMode::Group`) mode.
 const COMPACT_APP_ICON_SIZE: f32 = 32.0;
 
@@ -463,7 +463,7 @@ impl IslandUiView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(8.0))
                 .child(icon_el)
                 .child(label_el)
                 .into_any_element()
@@ -474,7 +474,7 @@ impl IslandUiView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(8.0))
                 .child(icon_el)
                 .child(label_el)
                 .into_any_element()

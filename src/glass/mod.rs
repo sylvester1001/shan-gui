@@ -342,6 +342,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
     )?;
 
     let mut last_theme = bridge::current_theme();
+    let full_bar_w_phys = bar_rect.width() as f32;
+    let mut last_bar_w_phys = bridge::current_bar_width_phys(full_bar_w_phys);
+    let mut bar_width_anim_until: Option<Instant> = None;
 
     let mut params_watcher = ParamsWatcher::new(crate::paths::glass_params_path());
     let mut cb = build_glass_cb(
@@ -352,6 +355,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         geom.scale_factor,
         params_watcher.params(),
     );
+    cb.half_size[0] = last_bar_w_phys * 0.5;
 
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
@@ -426,6 +430,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let half_frame_ms = renderer.half_frame_ms();
         let fast_poll = menu_active
             || fx_active
+            || bar_width_anim_until.is_some_and(|until| fx_tick_now < until)
             || yield_ctrl.resume_settle.is_active(fx_tick_now)
             || yield_ctrl.is_awaiting_uncloak();
         capture.set_idle_wait(if fast_poll {
@@ -446,6 +451,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         if theme_changed {
             last_theme = theme_kind;
         }
+        let target_bar_w_phys = bridge::current_bar_width_phys(full_bar_w_phys);
+        let bar_width_changed = (target_bar_w_phys - last_bar_w_phys).abs() > 0.25;
+        if bar_width_changed {
+            last_bar_w_phys = target_bar_w_phys;
+            cb.half_size[0] = target_bar_w_phys * 0.5;
+            bar_width_anim_until = Some(Instant::now() + Duration::from_millis(250));
+        }
         diag::glass_heartbeat(diag::GLASS_PHASE_CAPTURE);
         // State-driven event wait: only block on `[wgc_frame_event, menu_event, QS_ALLINPUT]`
         // when no swap chain owns VSync AND nothing is already ready to render. Whenever any
@@ -465,6 +477,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     || !rendered_backdrop
                     || params_changed
                     || theme_changed
+                    || bar_width_changed
                     || glass_shader_changed
                     || blur_shader_changed
                     || fx_shader_changed));
@@ -509,6 +522,8 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let animating_glass = menu_plate.is_animating()
             || sub_plate.is_animating()
             || settings_glass.is_animating()
+            || bar_width_changed
+            || bar_width_anim_until.is_some_and(|until| Instant::now() < until)
             || fx_active;
         if fullscreen::is_fullscreen_hidden()
             || (!animating_glass
@@ -572,6 +587,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                     || blur_shader_changed
                     || fx_shader_changed
                     || theme_changed
+                    || bar_width_changed
                     || fx_active
                     || fx_clear
                     || !rendered_backdrop)

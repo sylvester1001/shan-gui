@@ -4,7 +4,7 @@
 //! `signal_menu` wakes the capture wait so a fade does not sit behind the
 //! idle timeout.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
@@ -16,6 +16,12 @@ use crate::layout::PhysRect;
 use crate::theme::{GlassThemeKind, Material};
 
 static BAR_THEME: AtomicU8 = AtomicU8::new(GlassThemeKind::DarkSmoked as u8);
+/// Active glass bar width in physical pixels (`0` bits = full `bar_rect.width()`).
+static BAR_WIDTH_PHYS: AtomicU32 = AtomicU32::new(0);
+/// Packed physical screen X span `(left << 32) | right` of the active interactive pill
+/// (`0` = entire `ui_hwnd` accepts input). Used by `ui_hwnd`'s `WM_NCHITTEST` so transparent
+/// wings outside a centered Dock pill pass mouse clicks straight through to the desktop.
+static BAR_HIT_SPAN_PHYS: AtomicU64 = AtomicU64::new(0);
 
 /// Publishes the resolved glass theme to the D3D11 render thread and wakes it immediately.
 pub fn publish_theme(kind: GlassThemeKind) {
@@ -27,6 +33,57 @@ pub fn publish_theme(kind: GlassThemeKind) {
 
 pub fn current_theme() -> GlassThemeKind {
     GlassThemeKind::from_u8(BAR_THEME.load(Ordering::Acquire))
+}
+
+/// Publishes the active bar pill width (`width_phys`, `0.0` = full bar) and optional screen-X
+/// hit-test span `(left_phys, right_phys)` for click-through outside a centered Dock pill.
+pub fn publish_bar_pill_geometry(width_phys: f32, hit_span_phys: Option<(i32, i32)>) {
+    let span_packed = match hit_span_phys {
+        Some((left, right)) if right > left => {
+            ((left as u32 as u64) << 32) | (right as u32 as u64)
+        }
+        _ => 0,
+    };
+    BAR_HIT_SPAN_PHYS.store(span_packed, Ordering::Release);
+
+    let next_bits = if width_phys > 1.0 {
+        width_phys.to_bits()
+    } else {
+        0
+    };
+    let prev_bits = BAR_WIDTH_PHYS.load(Ordering::Acquire);
+    let prev_w = if prev_bits == 0 {
+        0.0
+    } else {
+        f32::from_bits(prev_bits)
+    };
+    let next_w = if next_bits == 0 { 0.0 } else { width_phys };
+    if (prev_w - next_w).abs() > 0.25 || (prev_bits == 0) != (next_bits == 0) {
+        BAR_WIDTH_PHYS.store(next_bits, Ordering::Release);
+        signal_menu();
+    }
+}
+
+/// Returns the active bar pill width in physical pixels, clamped to `[120.0, full_width_phys]`.
+pub fn current_bar_width_phys(full_width_phys: f32) -> f32 {
+    let bits = BAR_WIDTH_PHYS.load(Ordering::Acquire);
+    if bits == 0 {
+        full_width_phys
+    } else {
+        f32::from_bits(bits).clamp(120.0, full_width_phys)
+    }
+}
+
+/// Returns `Some((left_phys, right_phys))` when the bar is in compact Dock width and pixels
+/// outside `[left_phys, right_phys)` should pass through (`HTTRANSPARENT`).
+pub fn bar_hit_span_phys() -> Option<(i32, i32)> {
+    let packed = BAR_HIT_SPAN_PHYS.load(Ordering::Acquire);
+    if packed == 0 {
+        return None;
+    }
+    let left = (packed >> 32) as u32 as i32;
+    let right = (packed & 0xffff_ffff) as u32 as i32;
+    (right > left).then_some((left, right))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

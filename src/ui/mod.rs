@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Render,
-    Styled, Window, canvas, div, px, rgba,
+    Styled, Window, canvas, div, prelude::FluentBuilder, px, rgba,
 };
 
 use crate::{
@@ -86,6 +86,11 @@ pub struct IslandUiView {
     slot_presses: Vec<SlotPress>,
     drag: Option<TrackDrag>,
     drag_motion: DragMotionState,
+    dock_width_current: f32,
+    dock_width_initialized: bool,
+    dock_width_animating: bool,
+    dock_width_last_tick: Instant,
+    right_zone_width_log: Arc<Mutex<f32>>,
 }
 
 impl IslandUiView {
@@ -158,13 +163,18 @@ impl IslandUiView {
             slot_presses: Vec::new(),
             drag: None,
             drag_motion: DragMotionState::new(),
+            dock_width_current: f32::from(geom.bar_logical.size.width),
+            dock_width_initialized: false,
+            dock_width_animating: false,
+            dock_width_last_tick: Instant::now(),
+            right_zone_width_log: Arc::new(Mutex::new(266.0)),
         }
     }
 
     fn effective_compact_icons(&self) -> bool {
         let cfg = self.config_watcher.config();
         let sys = self.config_watcher.sys_settings();
-        match cfg.resolve_combine_mode(sys) {
+        match cfg.effective_combine_mode(sys) {
             ResolvedCombineMode::Always => true,
             ResolvedCombineMode::Never => false,
             ResolvedCombineMode::WhenFull => {
@@ -186,7 +196,7 @@ impl IslandUiView {
                     - 16.0)
                     .max(180.0);
 
-                let centered = cfg.resolve_alignment(sys) == ResolvedAlignment::Center;
+                let centered = cfg.effective_alignment(sys) == ResolvedAlignment::Center;
                 let typo = resolve_typography(cfg.font_preset, cfg.cjk_font_weight);
                 let mut open_apps = std::collections::HashSet::with_capacity(self.windows.len());
                 let mut required_w = 0.0f32;
@@ -271,7 +281,7 @@ impl Render for IslandUiView {
         let still_animating = self.drag_motion.tick(anim_now, self.scale_factor);
 
         let cfg = self.config_watcher.config().clone();
-        let alignment = cfg.resolve_alignment(self.config_watcher.sys_settings());
+        let alignment = cfg.effective_alignment(self.config_watcher.sys_settings());
         let compact_icons = self.effective_compact_icons();
         let centered = alignment == ResolvedAlignment::Center;
         let idle_style = cfg.inactive_card_style;
@@ -301,6 +311,7 @@ impl Render for IslandUiView {
         );
         let floating_overlay = track.floating_overlay;
 
+        let sys_btn_count = system_els.len();
         let pinned_zone = div()
             .flex()
             .flex_row()
@@ -396,14 +407,93 @@ impl Render for IslandUiView {
             .child(capsule_divider())
             .child(self.render_clock_button(font_weight, &typo, cx));
 
+        let right_w_slot = self.right_zone_width_log.clone();
         let right_zone = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
             .flex_shrink_0()
-            .children(right_plugins)
-            .child(right_capsule);
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(b) = bounds.first() {
+                    let w = f32::from(b.size.width).ceil();
+                    if w > 40.0 {
+                        if let Ok(mut slot) = right_w_slot.lock() {
+                            // Ignore sub-pixel/1px DPI rounding jitter so Dock width never
+                            // micro-oscillates left and right.
+                            if (w - *slot).abs() >= 1.5 {
+                                *slot = w;
+                            }
+                        }
+                    }
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .children(right_plugins)
+                    .child(right_capsule),
+            );
+
+        let side = self.card_height();
+        let pinned_w = sys_btn_count as f32 * side
+            + (sys_btn_count.saturating_sub(1)) as f32 * 4.0;
+        let right_w = self
+            .right_zone_width_log
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(266.0);
+        let is_dock = cfg.is_dock_mode();
+        let target_bar_w = if is_dock {
+            let track_n = self.slot_keys.len();
+            let task_w = track_n as f32 * side
+                + (track_n.saturating_sub(1)) as f32 * task_gap_px;
+            let gaps = 24.0; // 3 gaps of 8dp between [pinned_zone, divider, task_zone, right_zone]
+            let content_w = self.bar_inset() * 2.0 + pinned_w + 1.0 + task_w + right_w + gaps;
+            content_w.clamp(280.0, self.bar_logical_w)
+        } else {
+            self.bar_logical_w
+        };
+
+        // Strictly monotonic analytic exponential ease (`1 - exp(-k * dt)`): guaranteed zero
+        // overshoot and zero end-of-motion jitter at any refresh rate or frame drop, while
+        // starting smoothly from rest without a stale idle-time jump.
+        let dt = if self.dock_width_animating {
+            anim_now
+                .saturating_duration_since(self.dock_width_last_tick)
+                .as_secs_f32()
+                .clamp(0.001, 0.033)
+        } else {
+            1.0 / 120.0
+        };
+        self.dock_width_last_tick = anim_now;
+
+        let dock_width_animating = if !self.dock_width_initialized {
+            self.dock_width_initialized = true;
+            self.dock_width_current = target_bar_w;
+            false
+        } else {
+            let diff = target_bar_w - self.dock_width_current;
+            if diff.abs() < 0.4 {
+                self.dock_width_current = target_bar_w;
+                false
+            } else {
+                let alpha = 1.0 - (-16.0 * dt).exp();
+                self.dock_width_current += diff * alpha;
+                if (target_bar_w - self.dock_width_current).abs() < 0.4 {
+                    self.dock_width_current = target_bar_w;
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        self.dock_width_animating = dock_width_animating;
+        let current_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
+        let is_compact_pill = is_dock || (self.bar_logical_w - current_bar_w) > 0.5;
 
         let mut root = div()
             .id("island-ui-root")
@@ -411,11 +501,13 @@ impl Render for IslandUiView {
             .size_full()
             .bg(gpui::transparent_black())
             .font(ui_font)
-            .px(px(self.bar_inset()))
+            .when(!is_compact_pill, |this| {
+                this.px(px(self.bar_inset())).gap(px(8.0))
+            })
+            .when(is_compact_pill, |this| this.justify_center())
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(|view, ev: &MouseUpEvent, _, _| {
@@ -435,7 +527,84 @@ impl Render for IslandUiView {
                 }),
             );
 
-        if centered {
+        if is_compact_pill {
+            let mut shell = div()
+                .w(px(current_bar_w))
+                .h_full()
+                .px(px(self.bar_inset()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .overflow_hidden();
+
+            if is_dock {
+                shell = shell
+                    .child(pinned_zone)
+                    .child(divider)
+                    .child(task_zone.flex_1())
+                    .child(right_zone);
+            } else if centered {
+                // Keep centered taskbar icons locked dead-center AND lay out `task_zone` at its
+                // exact final steady-state max width while `shell` smoothly unmasks outward so
+                // ellipsis (`...`) labels never re-truncate or flash extra characters on any frame.
+                let final_task_max_w = (self.bar_logical_w
+                    - self.bar_inset() * 2.0
+                    - pinned_w
+                    - 1.0
+                    - right_w * 2.0
+                    - 32.0)
+                    .max(120.0);
+                let frozen_task = div()
+                    .min_w_0()
+                    .flex_shrink()
+                    .overflow_hidden()
+                    .child(task_zone.max_w(px(final_task_max_w)).flex_shrink_0());
+                let cluster = div()
+                    .min_w_0()
+                    .flex_shrink()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pinned_zone)
+                    .child(divider)
+                    .child(frozen_task);
+                let right_slot = div()
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(right_zone);
+                shell = shell
+                    .child(div().flex_1().min_w_0())
+                    .child(cluster)
+                    .child(right_slot);
+            } else {
+                // Lay out `task_zone` at its exact final full-bar width inside an `overflow_hidden`
+                // viewport so tags render at their exact steady-state widths from frame 0 with zero
+                // `...` re-truncation while `shell` glides open to full width.
+                let final_task_w = (self.bar_logical_w
+                    - self.bar_inset() * 2.0
+                    - pinned_w
+                    - 1.0
+                    - right_w
+                    - 24.0)
+                    .max(120.0);
+                let frozen_task = div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(task_zone.w(px(final_task_w)).flex_shrink_0());
+                shell = shell
+                    .child(pinned_zone)
+                    .child(divider)
+                    .child(frozen_task)
+                    .child(right_zone);
+            }
+            root = root.child(shell);
+        } else if centered {
             let cluster = div()
                 .min_w_0()
                 .flex_shrink()
@@ -470,9 +639,24 @@ impl Render for IslandUiView {
                 .child(right_zone);
         }
 
-        if still_animating || self.drag_motion.is_animating(anim_now, self.scale_factor) {
+        if still_animating
+            || dock_width_animating
+            || self.drag_motion.is_animating(anim_now, self.scale_factor)
+        {
             window.request_animation_frame();
         }
+
+        let pill_publish = if is_compact_pill {
+            let w_phys = (current_bar_w * self.scale_factor)
+                .round()
+                .clamp(120.0, self.bar_width_phys as f32);
+            let left_phys =
+                self.bar_left_phys + ((self.bar_width_phys as f32 - w_phys) * 0.5).round() as i32;
+            let right_phys = left_phys + w_phys.round() as i32;
+            (w_phys, Some((left_phys, right_phys)))
+        } else {
+            (0.0, None)
+        };
 
         let pending_theme = self.pending_glass_theme.take();
         if self.startup_ready_armed {
@@ -488,6 +672,10 @@ impl Render for IslandUiView {
                 |_, _, _| (),
                 move |_, (), window, _| {
                     install_track_pointer(entity.clone(), window);
+                    crate::glass::bridge::publish_bar_pill_geometry(
+                        pill_publish.0,
+                        pill_publish.1,
+                    );
                     if let Some(theme) = pending_theme {
                         crate::glass::bridge::publish_theme(theme);
                     }

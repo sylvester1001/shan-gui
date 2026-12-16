@@ -10,11 +10,11 @@ use windows::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
                 GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-                HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
-                RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW,
-                SetWindowPos, WINDOW_EX_STYLE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-                WM_MOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST,
+                HTTRANSPARENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE,
+                PostMessageW, RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WM_ENDSESSION, WM_LBUTTONDOWN,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCRBUTTONUP, WM_RBUTTONUP,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
             },
         },
     },
@@ -67,6 +67,14 @@ unsafe extern "system" fn ui_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some((left, right)) = crate::glass::bridge::bar_hit_span_phys() {
+                let sx = (lparam.0 & 0xffff) as i16 as i32;
+                if sx < left || sx >= right {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+            }
+        }
         WM_MOUSEACTIVATE => {
             capture_shell_flyout_before_dismiss();
             return LRESULT(MA_NOACTIVATE as isize);
