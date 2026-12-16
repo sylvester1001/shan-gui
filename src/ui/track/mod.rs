@@ -475,14 +475,16 @@ impl IslandUiView {
     }
 
     pub(super) fn open_track_menu(
-        &self,
+        &mut self,
         pinned: Option<PinnedAppConfig>,
         windows: &[TaskWindowItem],
         slot_key: Option<&SlotKey>,
         at: Point<Pixels>,
+        cx: &mut Context<Self>,
     ) {
         crate::diag::ui_heartbeat(crate::diag::UI_PHASE_INPUT);
         let (anchor, anchor_summary) = self.menu_anchor_for_click(slot_key, at);
+        self.pin_wave_for_menu_slot(slot_key, f32::from(at.x), cx);
         crate::diag::trace("ui", || {
             let label = windows
                 .first()

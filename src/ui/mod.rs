@@ -104,6 +104,7 @@ pub struct IslandUiView {
     dock_wave: DockWaveState,
     wave_hit_x_span: (f32, f32),
     last_wave_input: Option<WaveLayoutInput>,
+    menu_pinned_wave_x: Option<f32>,
     last_compact_icons: bool,
     right_zone_width_log: Arc<Mutex<f32>>,
 }
@@ -187,8 +188,47 @@ impl IslandUiView {
             dock_wave: DockWaveState::new(),
             wave_hit_x_span: (0.0, 0.0),
             last_wave_input: None,
+            menu_pinned_wave_x: None,
             last_compact_icons: false,
             right_zone_width_log: Arc::new(Mutex::new(266.0)),
+        }
+    }
+
+    /// Pins the magnification wave on the icon whose context menu was just opened (matching
+    /// macOS Dock: the opened icon stays highlighted right beneath its menu until dismissed
+    /// or another icon's menu is opened).
+    pub(super) fn pin_wave_for_menu_at_x(&mut self, cursor_x: f32, cx: &mut Context<Self>) {
+        if self.last_compact_icons && self.config_watcher.config().dock_magnify {
+            self.menu_pinned_wave_x = Some(cursor_x);
+            if self.dock_wave.set_hover(true, cursor_x) {
+                cx.notify();
+            }
+        } else {
+            self.menu_pinned_wave_x = None;
+        }
+    }
+
+    pub(super) fn pin_wave_for_menu_slot(
+        &mut self,
+        slot_key: Option<&SlotKey>,
+        fallback_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let target_x = slot_key
+            .and_then(|key| self.slot_keys.iter().position(|k| k == key))
+            .and_then(|app_idx| {
+                let input = self.last_wave_input?;
+                dock_wave::solve_settled_peak_item(&input, input.sys_count + app_idx)
+                    .map(|(cx_log, _, _)| cx_log)
+            })
+            .unwrap_or(fallback_x);
+        self.pin_wave_for_menu_at_x(target_x, cx);
+    }
+
+    pub(super) fn clear_wave_menu_pin(&mut self, cx: &mut Context<Self>) {
+        self.menu_pinned_wave_x = None;
+        if self.dock_wave.clear_hover() {
+            cx.notify();
         }
     }
 
@@ -242,12 +282,19 @@ impl IslandUiView {
 
     /// Clean geometric cursor-bounds check run by the 150ms poll loop so fast exits into
     /// `HTTRANSPARENT` wings always settle cleanly without touching Win32 messages, while
-    /// holding the wave steady whenever the user is interacting with an open preview or menu.
+    /// holding the wave pinned on the menu-owner icon while a context menu is open.
     pub(super) fn reconcile_wave_cursor_bounds(&mut self) -> bool {
+        if crate::taskbar::menu::is_open() {
+            if let Some(pin_x) = self.menu_pinned_wave_x {
+                return self.dock_wave.set_hover(true, pin_x);
+            }
+            return self.dock_wave.clear_hover();
+        }
+        self.menu_pinned_wave_x = None;
         if !self.dock_wave.is_hovered() {
             return false;
         }
-        if crate::taskbar::preview::is_open() || crate::taskbar::menu::is_open() {
+        if crate::taskbar::preview::is_open() {
             return false;
         }
         #[cfg(target_os = "windows")]
@@ -283,11 +330,23 @@ impl IslandUiView {
             && self.config_watcher.config().dock_magnify
             && !self.is_dragging();
         if !eligible {
+            self.menu_pinned_wave_x = None;
             if self.dock_wave.clear_hover() {
                 cx.notify();
             }
             return;
         }
+        if crate::taskbar::menu::is_open() {
+            if let Some(pin_x) = self.menu_pinned_wave_x {
+                if self.dock_wave.set_hover(true, pin_x) {
+                    cx.notify();
+                }
+            } else if self.dock_wave.clear_hover() {
+                cx.notify();
+            }
+            return;
+        }
+        self.menu_pinned_wave_x = None;
         let px_x = f32::from(ev.position.x);
         let px_y = f32::from(ev.position.y);
         let (x_min, x_max) = self.wave_hit_x_span;
@@ -296,7 +355,7 @@ impl IslandUiView {
             && px_y <= self.overflow_top_logical + self.bar_height + 2.0
             && px_x >= x_min
             && px_x <= x_max;
-        if !inside && (crate::taskbar::preview::is_open() || crate::taskbar::menu::is_open()) {
+        if !inside && crate::taskbar::preview::is_open() {
             return;
         }
         if self.dock_wave.set_hover(inside, px_x) {
@@ -605,8 +664,9 @@ impl Render for IslandUiView {
             .bg(gpui::transparent_black())
             .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(|view, ev: &MouseUpEvent, _, _| {
+                cx.listener(|view, ev: &MouseUpEvent, _, cx| {
                     hover_tip::hide_now();
+                    view.clear_wave_menu_pin(cx);
                     let anchor = view.menu_anchor_for_point(ev.position);
                     let look = view.menu_look();
                     crate::diag::trace("ui", || {

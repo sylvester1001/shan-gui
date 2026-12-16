@@ -128,9 +128,12 @@ impl DockWaveState {
         if hovered {
             let moved = (raw_cursor_x - prev_raw).abs() >= 0.01;
             self.raw_cursor_x = raw_cursor_x;
-            // Fresh entry from rest: snap cursor X directly to the pointer so the wave blooms
-            // symmetrically under the hovered icon instead of sweeping in from the last exit X.
-            if self.gain <= 0.002 && !was_hovered {
+            // Fresh entry from rest (or re-entering from a far side of the Dock while still
+            // settling): snap cursor X directly to the pointer so the wave blooms right under the
+            // new icon instead of whipping all the way across the bar from the previous exit X.
+            if !was_hovered
+                && (self.gain <= 0.002 || (raw_cursor_x - self.cursor_x).abs() > 120.0)
+            {
                 self.cursor_x = raw_cursor_x;
             }
             if !was_hovered || moved || self.gain < 0.999 {

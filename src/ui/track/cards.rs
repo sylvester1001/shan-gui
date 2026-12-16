@@ -371,7 +371,13 @@ impl IslandUiView {
                     MouseButton::Right,
                     cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                         cx.stop_propagation();
-                        view.open_track_menu(Some(app.clone()), &[], slot_key.as_ref(), ev.position);
+                        view.open_track_menu(
+                            Some(app.clone()),
+                            &[],
+                            slot_key.as_ref(),
+                            ev.position,
+                            cx,
+                        );
                     }),
                 )
                 .into_any_element(),
@@ -382,6 +388,7 @@ impl IslandUiView {
                         cx.stop_propagation();
                         crate::taskbar::preview::hide_now();
                         let anchor = view.menu_anchor_for_point(ev.position);
+                        view.pin_wave_for_menu_at_x(f32::from(ev.position.x), cx);
                         crate::taskbar::menu::request_start_context_menu(anchor, view.menu_look());
                     }),
                 )
@@ -718,6 +725,7 @@ impl IslandUiView {
                             std::slice::from_ref(&menu_window),
                             Some(&slot_key),
                             ev.position,
+                            cx,
                         );
                     }),
                 )
@@ -875,6 +883,7 @@ impl IslandUiView {
                             &menu_windows,
                             Some(&slot_key),
                             ev.position,
+                            cx,
                         );
                     }),
                 )

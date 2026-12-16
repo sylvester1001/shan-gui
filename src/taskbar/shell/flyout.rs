@@ -85,6 +85,7 @@ pub fn take_flyout_at_press(within_ms: u64) -> u8 {
 
 static CACHED_START_HWND: AtomicIsize = AtomicIsize::new(0);
 static CACHED_QUICK_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_START_SCAN_TICK: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
 struct SavedFlyoutRect {
@@ -164,6 +165,12 @@ fn cached_start_menu_hwnd() -> Option<HWND> {
         }
         CACHED_START_HWND.store(0, Ordering::Release);
     }
+    let now = unsafe { GetTickCount64() };
+    let prev = LAST_START_SCAN_TICK.load(Ordering::Acquire);
+    if prev != 0 && now.saturating_sub(prev) < 2_000 {
+        return None;
+    }
+    LAST_START_SCAN_TICK.store(now, Ordering::Release);
     for (hwnd, exe, class_name, _, _, _) in find_shell_flyout_windows() {
         if exe == "startmenuexperiencehost.exe" && class_name == "Windows.UI.Core.CoreWindow" {
             CACHED_START_HWND.store(hwnd.0 as isize, Ordering::Release);

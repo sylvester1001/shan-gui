@@ -89,11 +89,13 @@ unsafe extern "system" fn ui_subclass_proc(
             }
         }
         WM_MOUSEACTIVATE => {
-            capture_shell_flyout_before_dismiss();
+            // Only left-clicks on Start/Search/Quick Settings need pre-dismiss flyout capture;
+            // skipping right-clicks prevents unnecessary desktop window scans on context menus.
+            let trigger_msg = ((lparam.0 >> 16) as u16) as u32;
+            if trigger_msg == WM_LBUTTONDOWN {
+                capture_shell_flyout_before_dismiss();
+            }
             return LRESULT(MA_NOACTIVATE as isize);
-        }
-        WM_LBUTTONDOWN => {
-            capture_shell_flyout_before_dismiss();
         }
         WM_RBUTTONUP | WM_NCRBUTTONUP => {
             crate::diag::trace("win32", || {
