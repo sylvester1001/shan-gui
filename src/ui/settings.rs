@@ -40,8 +40,9 @@ use windows::{
 
 use crate::{
     config::{
-        BarConfig, BarShellMode, CombineMode, ResolvedAlignment, ResolvedCombineMode,
-        TaskbarAlignment, ThemeMode, read_system_taskbar_settings,
+        BarConfig, BarShellMode, CombineMode, IconMagnifySize, ResolvedAlignment,
+        ResolvedCombineMode, SystemTaskbarSettings, TaskbarAlignment, ThemeMode,
+        read_system_taskbar_settings,
     },
     glass::{
         bridge::{self, SettingsOverlayBitmap, SettingsSurfaceFrame},
@@ -59,10 +60,12 @@ use crate::{
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
-const CONTENT_H_LOGICAL: f32 = 633.0;
+const CONTENT_H_LOGICAL: f32 = 658.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
 const TITLEBAR_DRAG_H: f32 = 64.0;
+const ROW_START_Y: f32 = 166.0;
+const ROW_STEP: f32 = 44.0;
 const VK_ESCAPE: usize = 0x1B;
 const APP_VERSION: &str = env!("SHANGUI_VERSION");
 const GITHUB_URL: &str = "https://github.com/sylvester1001/shan-gui";
@@ -82,6 +85,9 @@ const BTN_ALIGN_CENTER: usize = 15;
 const BTN_COMBINE_ALWAYS: usize = 16;
 const BTN_COMBINE_WHEN_FULL: usize = 17;
 const BTN_COMBINE_NEVER: usize = 18;
+const BTN_MAGNIFY_SMALL: usize = 23;
+const BTN_MAGNIFY_MEDIUM: usize = 24;
+const BTN_MAGNIFY_LARGE: usize = 25;
 const BTN_OPEN_CONFIG_DIR: usize = 20;
 const BTN_RESET_DEFAULTS: usize = 21;
 const BTN_OPEN_GITHUB: usize = 22;
@@ -89,6 +95,61 @@ const BTN_OPEN_GITHUB: usize = 22;
 const TOGGLE_SEARCH_IDX: usize = 0;
 const TOGGLE_TASK_VIEW_IDX: usize = 1;
 const TOGGLE_DOCK_MAGNIFY_IDX: usize = 2;
+
+#[derive(Clone, Copy)]
+struct TaskbarRowsLayout {
+    is_dock: bool,
+    y_mode: f32,
+    y_search: f32,
+    y_task_view: f32,
+    y_align: Option<f32>,
+    y_combine: Option<f32>,
+    y_magnify: Option<f32>,
+    y_magnify_size: Option<f32>,
+    row_count: usize,
+    y_cfg_section: f32,
+    y_actions: f32,
+    y_about_section: f32,
+}
+
+fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> TaskbarRowsLayout {
+    let is_dock = config.is_dock_mode();
+    let mut next_idx = 0usize;
+    let mut alloc_row = || {
+        let y = ROW_START_Y + next_idx as f32 * ROW_STEP;
+        next_idx += 1;
+        y
+    };
+    let y_mode = alloc_row();
+    let y_search = alloc_row();
+    let y_task_view = alloc_row();
+    let (y_align, y_combine) = if is_dock {
+        (None, None)
+    } else {
+        (Some(alloc_row()), Some(alloc_row()))
+    };
+    let show_magnify = config.supports_icon_magnify(sys);
+    let y_magnify = show_magnify.then(&mut alloc_row);
+    let y_magnify_size = (show_magnify && config.dock_magnify).then(&mut alloc_row);
+    let rows_end = ROW_START_Y + next_idx as f32 * ROW_STEP;
+    let y_cfg_section = rows_end + 18.0;
+    let y_actions = y_cfg_section + 24.0;
+    let y_about_section = y_actions + 54.0;
+    TaskbarRowsLayout {
+        is_dock,
+        y_mode,
+        y_search,
+        y_task_view,
+        y_align,
+        y_combine,
+        y_magnify,
+        y_magnify_size,
+        row_count: next_idx,
+        y_cfg_section,
+        y_actions,
+        y_about_section,
+    }
+}
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static SETTINGS_MODEL: Mutex<Option<SettingsModel>> = Mutex::new(None);
@@ -133,14 +194,9 @@ impl SettingsModel {
         let content_h_phys = (CONTENT_H_LOGICAL * scale).round() as i32;
         let config = BarConfig::load_or_default(crate::paths::config_file_path());
 
-        let toggles = build_toggles(&config);
         let sys = read_system_taskbar_settings();
-        let buttons = build_buttons(
-            config.theme,
-            config.bar_mode,
-            config.resolve_alignment(sys),
-            config.resolve_combine_mode(sys),
-        );
+        let toggles = build_toggles(&config, sys);
+        let buttons = build_buttons(&config, sys);
 
         Self {
             hwnd_raw: hwnd.0 as isize,
@@ -187,6 +243,11 @@ impl SettingsModel {
                 BTN_COMBINE_ALWAYS => Some(active_combine == ResolvedCombineMode::Always),
                 BTN_COMBINE_WHEN_FULL => Some(active_combine == ResolvedCombineMode::WhenFull),
                 BTN_COMBINE_NEVER => Some(active_combine == ResolvedCombineMode::Never),
+                BTN_MAGNIFY_SMALL => Some(self.config.dock_magnify_size == IconMagnifySize::Small),
+                BTN_MAGNIFY_MEDIUM => {
+                    Some(self.config.dock_magnify_size == IconMagnifySize::Medium)
+                }
+                BTN_MAGNIFY_LARGE => Some(self.config.dock_magnify_size == IconMagnifySize::Large),
                 _ => None,
             };
             if let Some(is_active) = selected {
@@ -202,13 +263,8 @@ impl SettingsModel {
 
     fn rebuild_mode_layout(&mut self) {
         let sys = read_system_taskbar_settings();
-        self.toggles = build_toggles(&self.config);
-        self.buttons = build_buttons(
-            self.config.theme,
-            self.config.bar_mode,
-            self.config.resolve_alignment(sys),
-            self.config.resolve_combine_mode(sys),
-        );
+        self.toggles = build_toggles(&self.config, sys);
+        self.buttons = build_buttons(&self.config, sys);
         self.bg_dirty = true;
         self.fg_dirty = true;
         self.dirty = true;
@@ -256,7 +312,23 @@ impl SettingsModel {
         if self.config.combine_mode == mode {
             return;
         }
+        let sys = read_system_taskbar_settings();
+        let prev_magnify = self.config.supports_icon_magnify(sys);
         self.config.combine_mode = mode;
+        self.save_config();
+        if self.config.supports_icon_magnify(sys) != prev_magnify {
+            self.rebuild_mode_layout();
+        } else {
+            self.sync_option_buttons();
+            self.dirty = true;
+        }
+    }
+
+    fn apply_magnify_size(&mut self, size: IconMagnifySize) {
+        if self.config.dock_magnify_size == size {
+            return;
+        }
+        self.config.dock_magnify_size = size;
         self.save_config();
         self.sync_option_buttons();
         self.dirty = true;
@@ -264,7 +336,8 @@ impl SettingsModel {
 
     fn reset_defaults(&mut self) {
         let def = BarConfig::default();
-        let mode_changed = self.config.bar_mode != def.bar_mode;
+        let sys = read_system_taskbar_settings();
+        let prev_layout = compute_taskbar_rows(&self.config, sys);
         self.config.theme = def.theme;
         self.config.bar_mode = def.bar_mode;
         self.config.alignment = def.alignment;
@@ -272,8 +345,12 @@ impl SettingsModel {
         self.config.show_search_button = def.show_search_button;
         self.config.show_task_view_button = def.show_task_view_button;
         self.config.dock_magnify = def.dock_magnify;
+        self.config.dock_magnify_size = def.dock_magnify_size;
         self.save_config();
-        if mode_changed {
+        let next_layout = compute_taskbar_rows(&self.config, sys);
+        if prev_layout.row_count != next_layout.row_count
+            || prev_layout.is_dock != next_layout.is_dock
+        {
             self.rebuild_mode_layout();
         } else {
             self.sync_option_buttons();
@@ -316,16 +393,12 @@ impl SettingsModel {
         let section_col = if is_light { 0x6b7280ff } else { 0x8e929eff };
         let divider_col = if is_light { 0x00000014 } else { 0xffffff14 };
 
-        let is_dock = self.config.is_dock_mode();
-        let shift = if is_dock { 0.0 } else { 47.0 };
+        let sys = read_system_taskbar_settings();
+        let rows = compute_taskbar_rows(&self.config, sys);
 
         // Crisp 1px hairline dividers between rows & sections (zero cards, zero boxes!).
-        let dividers: &[f32] = if is_dock {
-            &[230.0, 277.0, 324.0, 371.0]
-        } else {
-            &[230.0, 277.0, 324.0, 371.0, 418.0]
-        };
-        for &y in dividers {
+        for i in 0..rows.row_count {
+            let y = ROW_START_Y + (i + 1) as f32 * ROW_STEP - 1.0;
             paint_divider(
                 &mut pixels,
                 w,
@@ -337,6 +410,16 @@ impl SettingsModel {
                 self.scale,
             );
         }
+
+        let row_label = |text: &str, y: f32, width: f32| UiLabelPaint {
+            text: text.into(),
+            rect: UiRect::new(MARGIN_X, y, width, ROW_STEP - 1.0),
+            font_px: 13.5,
+            latin_weight: 500,
+            cjk_weight: 400,
+            color: primary_col,
+            centered: false,
+        };
 
         let mut labels = vec![
             // Large clean top-left page title ("设置")
@@ -352,7 +435,7 @@ impl SettingsModel {
             // Section 1: 外观
             UiLabelPaint {
                 text: "外观".into(),
-                rect: UiRect::new(MARGIN_X, 74.0, 200.0, 16.0),
+                rect: UiRect::new(MARGIN_X, 68.0, 200.0, 16.0),
                 font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
@@ -362,76 +445,34 @@ impl SettingsModel {
             // Section 2: 任务栏
             UiLabelPaint {
                 text: "任务栏".into(),
-                rect: UiRect::new(MARGIN_X, 160.0, 200.0, 16.0),
+                rect: UiRect::new(MARGIN_X, 146.0, 200.0, 16.0),
                 font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
                 color: section_col,
                 centered: false,
             },
-            UiLabelPaint {
-                text: "模式".into(),
-                rect: UiRect::new(MARGIN_X, 184.0, 200.0, 46.0),
-                font_px: 13.5,
-                latin_weight: 500,
-                cjk_weight: 400,
-                color: primary_col,
-                centered: false,
-            },
-            UiLabelPaint {
-                text: "显示搜索按钮".into(),
-                rect: UiRect::new(MARGIN_X, 231.0, 320.0, 46.0),
-                font_px: 13.5,
-                latin_weight: 500,
-                cjk_weight: 400,
-                color: primary_col,
-                centered: false,
-            },
-            UiLabelPaint {
-                text: "显示任务视图按钮".into(),
-                rect: UiRect::new(MARGIN_X, 278.0, 320.0, 46.0),
-                font_px: 13.5,
-                latin_weight: 500,
-                cjk_weight: 400,
-                color: primary_col,
-                centered: false,
-            },
+            row_label("模式", rows.y_mode, 200.0),
+            row_label("显示搜索按钮", rows.y_search, 320.0),
+            row_label("显示任务视图按钮", rows.y_task_view, 320.0),
         ];
-        if is_dock {
-            labels.push(UiLabelPaint {
-                text: "悬停放大图标".into(),
-                rect: UiRect::new(MARGIN_X, 325.0, 320.0, 46.0),
-                font_px: 13.5,
-                latin_weight: 500,
-                cjk_weight: 400,
-                color: primary_col,
-                centered: false,
-            });
-        } else {
-            labels.push(UiLabelPaint {
-                text: "对齐方式".into(),
-                rect: UiRect::new(MARGIN_X, 325.0, 200.0, 46.0),
-                font_px: 13.5,
-                latin_weight: 500,
-                cjk_weight: 400,
-                color: primary_col,
-                centered: false,
-            });
-            labels.push(UiLabelPaint {
-                text: "合并按钮".into(),
-                rect: UiRect::new(MARGIN_X, 372.0, 200.0, 46.0),
-                font_px: 13.5,
-                latin_weight: 500,
-                cjk_weight: 400,
-                color: primary_col,
-                centered: false,
-            });
+        if let Some(y) = rows.y_align {
+            labels.push(row_label("对齐方式", y, 200.0));
+        }
+        if let Some(y) = rows.y_combine {
+            labels.push(row_label("合并按钮", y, 200.0));
+        }
+        if let Some(y) = rows.y_magnify {
+            labels.push(row_label("悬停放大图标", y, 320.0));
+        }
+        if let Some(y) = rows.y_magnify_size {
+            labels.push(row_label("放大尺寸", y, 200.0));
         }
         labels.extend([
             // Section 3: 配置
             UiLabelPaint {
                 text: "配置".into(),
-                rect: UiRect::new(MARGIN_X, 398.0 + shift, 200.0, 16.0),
+                rect: UiRect::new(MARGIN_X, rows.y_cfg_section, 200.0, 16.0),
                 font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
@@ -441,7 +482,7 @@ impl SettingsModel {
             // Section 4: 关于 (left-aligned with page axis, GitHub centered vertically on the right)
             UiLabelPaint {
                 text: "关于".into(),
-                rect: UiRect::new(MARGIN_X, 488.0 + shift, 200.0, 16.0),
+                rect: UiRect::new(MARGIN_X, rows.y_about_section, 200.0, 16.0),
                 font_px: 11.5,
                 latin_weight: 600,
                 cjk_weight: 500,
@@ -450,7 +491,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "山鬼".into(),
-                rect: UiRect::new(MARGIN_X, 514.0 + shift, 40.0, 20.0),
+                rect: UiRect::new(MARGIN_X, rows.y_about_section + 24.0, 40.0, 20.0),
                 font_px: 15.0,
                 latin_weight: 600,
                 cjk_weight: 600,
@@ -459,7 +500,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: APP_VERSION.into(),
-                rect: UiRect::new(MARGIN_X + 37.0, 516.0 + shift, 120.0, 18.0),
+                rect: UiRect::new(MARGIN_X + 37.0, rows.y_about_section + 26.0, 120.0, 18.0),
                 font_px: 11.5,
                 latin_weight: 500,
                 cjk_weight: 400,
@@ -468,7 +509,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "「表独立兮山之上，云容容兮而在下」".into(),
-                rect: UiRect::new(MARGIN_X - 5.0, 540.0 + shift, 310.0, 18.0),
+                rect: UiRect::new(MARGIN_X - 5.0, rows.y_about_section + 48.0, 310.0, 18.0),
                 font_px: 12.5,
                 latin_weight: 400,
                 cjk_weight: 400,
@@ -503,25 +544,35 @@ impl SettingsModel {
     }
 }
 
-fn build_toggles(config: &BarConfig) -> Vec<GlassToggle> {
+fn build_toggles(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassToggle> {
+    let rows = compute_taskbar_rows(config, sys);
     let toggle_x = CONTENT_W_LOGICAL - MARGIN_X - TOGGLE_TRACK_W;
-    let pad_y = (46.0 - TOGGLE_TRACK_H) * 0.5;
+    let pad_y = (ROW_STEP - 1.0 - TOGGLE_TRACK_H) * 0.5;
     let mut list = vec![
-        GlassToggle::new(toggle_x, 231.0 + pad_y, config.show_search_button),
-        GlassToggle::new(toggle_x, 278.0 + pad_y, config.show_task_view_button),
+        GlassToggle::new(toggle_x, rows.y_search + pad_y, config.show_search_button),
+        GlassToggle::new(
+            toggle_x,
+            rows.y_task_view + pad_y,
+            config.show_task_view_button,
+        ),
     ];
-    if config.is_dock_mode() {
-        list.push(GlassToggle::new(toggle_x, 325.0 + pad_y, config.dock_magnify));
+    if let Some(y_mag) = rows.y_magnify {
+        list.push(GlassToggle::new(
+            toggle_x,
+            y_mag + pad_y,
+            config.dock_magnify,
+        ));
     }
     list
 }
 
-fn build_buttons(
-    active_theme: ThemeMode,
-    active_mode: BarShellMode,
-    active_align: ResolvedAlignment,
-    active_combine: ResolvedCombineMode,
-) -> Vec<GlassButton> {
+fn build_buttons(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassButton> {
+    let active_theme = config.theme;
+    let active_mode = config.bar_mode;
+    let active_align = config.resolve_alignment(sys);
+    let active_combine = config.resolve_combine_mode(sys);
+    let active_mag_size = config.dock_magnify_size;
+    let rows = compute_taskbar_rows(config, sys);
     let tone_if = |on: bool| {
         if on {
             GlassButtonTone::Accent
@@ -529,8 +580,6 @@ fn build_buttons(
             GlassButtonTone::Neutral
         }
     };
-    let is_dock = active_mode == BarShellMode::DockIsland;
-    let shift = if is_dock { 0.0 } else { 47.0 };
 
     // 3 equal-width theme buttons aligned to `[MARGIN_X .. CONTENT_W - MARGIN_X]` (`412dp`)
     // (`ThemeMode::Frost` intentionally hidden from Settings until its frost optics are polished).
@@ -540,11 +589,10 @@ fn build_buttons(
     let seg_gap = 8.0;
     let pair_w = 64.0;
     let combine_w = 58.0;
-    let y_theme = 100.0;
-    let y_mode = 192.0;
-    let y_align = 333.0;
-    let y_combine = 380.0;
-    let y_actions = 424.0 + shift;
+    let mag_size_w = 48.0;
+    let row_btn_pad = (ROW_STEP - 1.0 - 30.0) * 0.5;
+    let y_theme = 92.0;
+    let y_mode = rows.y_mode + row_btn_pad;
 
     let mut buttons = vec![
         // Single top-right circular Liquid Glass close button (`26×26`, aligned to "设置")
@@ -588,9 +636,9 @@ fn build_buttons(
         ),
     ];
 
-    if !is_dock {
+    if let Some(y_align_row) = rows.y_align {
+        let y_align = y_align_row + row_btn_pad;
         buttons.extend([
-            // Taskbar alignment (`居左` / `居中`)
             GlassButton::new(
                 BTN_ALIGN_LEFT,
                 UiRect::new(right_edge - pair_w * 2.0 - seg_gap, y_align, pair_w, 30.0),
@@ -603,7 +651,12 @@ fn build_buttons(
                 "居中",
                 tone_if(active_align == ResolvedAlignment::Center),
             ),
-            // Combine taskbar buttons (`合并` / `满时` / `不合并`)
+        ]);
+    }
+
+    if let Some(y_combine_row) = rows.y_combine {
+        let y_combine = y_combine_row + row_btn_pad;
+        buttons.extend([
             GlassButton::new(
                 BTN_COMBINE_ALWAYS,
                 UiRect::new(
@@ -635,24 +688,58 @@ fn build_buttons(
         ]);
     }
 
+    if let Some(y_mag_size_row) = rows.y_magnify_size {
+        let y_mag = y_mag_size_row + row_btn_pad;
+        buttons.extend([
+            GlassButton::new(
+                BTN_MAGNIFY_SMALL,
+                UiRect::new(
+                    right_edge - mag_size_w * 3.0 - seg_gap * 2.0,
+                    y_mag,
+                    mag_size_w,
+                    30.0,
+                ),
+                "小",
+                tone_if(active_mag_size == IconMagnifySize::Small),
+            ),
+            GlassButton::new(
+                BTN_MAGNIFY_MEDIUM,
+                UiRect::new(
+                    right_edge - mag_size_w * 2.0 - seg_gap,
+                    y_mag,
+                    mag_size_w,
+                    30.0,
+                ),
+                "中",
+                tone_if(active_mag_size == IconMagnifySize::Medium),
+            ),
+            GlassButton::new(
+                BTN_MAGNIFY_LARGE,
+                UiRect::new(right_edge - mag_size_w, y_mag, mag_size_w, 30.0),
+                "大",
+                tone_if(active_mag_size == IconMagnifySize::Large),
+            ),
+        ]);
+    }
+
     buttons.extend([
         // Section 3: Practical config actions
         GlassButton::new(
             BTN_OPEN_CONFIG_DIR,
-            UiRect::new(MARGIN_X, y_actions, 114.0, 32.0),
+            UiRect::new(MARGIN_X, rows.y_actions, 114.0, 32.0),
             "打开配置目录",
             GlassButtonTone::Neutral,
         ),
         GlassButton::new(
             BTN_RESET_DEFAULTS,
-            UiRect::new(MARGIN_X + 126.0, y_actions, 88.0, 32.0),
+            UiRect::new(MARGIN_X + 126.0, rows.y_actions, 88.0, 32.0),
             "恢复默认",
             GlassButtonTone::Neutral,
         ),
         // Section 4: About — GitHub button right-aligned, vertically centered with the two-line block
         GlassButton::new(
             BTN_OPEN_GITHUB,
-            UiRect::new(right_edge - 82.0, 520.0 + shift, 82.0, 32.0),
+            UiRect::new(right_edge - 82.0, rows.y_about_section + 30.0, 82.0, 32.0),
             "GitHub",
             GlassButtonTone::Neutral,
         ),
@@ -1201,8 +1288,16 @@ unsafe extern "system" fn window_wndproc(
                     .get_mut(TOGGLE_DOCK_MAGNIFY_IDX)
                     .and_then(|t| t.on_pointer_up(lx))
                 {
-                    m.config.dock_magnify = val;
-                    m.save_config();
+                    if m.config.dock_magnify != val {
+                        m.config.dock_magnify = val;
+                        m.save_config();
+                        // Rebuild buttons & background so the `放大尺寸` row appears/hides immediately
+                        // while preserving the toggle's live spring animation in place.
+                        let sys = read_system_taskbar_settings();
+                        m.buttons = build_buttons(&m.config, sys);
+                        m.bg_dirty = true;
+                        m.fg_dirty = true;
+                    }
                 }
 
                 let mut should_close = false;
@@ -1221,6 +1316,9 @@ unsafe extern "system" fn window_wndproc(
                         BTN_COMBINE_ALWAYS => m.apply_combine_mode(CombineMode::Always),
                         BTN_COMBINE_WHEN_FULL => m.apply_combine_mode(CombineMode::WhenFull),
                         BTN_COMBINE_NEVER => m.apply_combine_mode(CombineMode::Never),
+                        BTN_MAGNIFY_SMALL => m.apply_magnify_size(IconMagnifySize::Small),
+                        BTN_MAGNIFY_MEDIUM => m.apply_magnify_size(IconMagnifySize::Medium),
+                        BTN_MAGNIFY_LARGE => m.apply_magnify_size(IconMagnifySize::Large),
                         BTN_OPEN_CONFIG_DIR => open_dir = true,
                         BTN_RESET_DEFAULTS => m.reset_defaults(),
                         BTN_OPEN_GITHUB => open_github = true,

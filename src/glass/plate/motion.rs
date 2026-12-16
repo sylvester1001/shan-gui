@@ -406,8 +406,15 @@ impl LiquidMotion {
     }
 
     pub(super) fn step(&mut self, scale: f32) {
+        self.step_with_min_dt(scale, 0.0);
+    }
+
+    pub(super) fn step_with_min_dt(&mut self, scale: f32, min_dt: f32) {
         let now = std::time::Instant::now();
-        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .max(min_dt);
         self.last_tick = now;
         self.step_dt(scale, dt);
     }
@@ -726,17 +733,26 @@ impl AnimTelemetry {
         self.sum_dt_ms = 0.0;
     }
 
-    pub(super) fn record_present(&mut self) {
+    pub(super) fn has_presented(&self) -> bool {
+        self.active_mode.is_some() && self.frames > 0
+    }
+
+    pub(super) fn record_present(&mut self, is_prefill: bool) {
         if self.active_mode.is_none() {
             return;
         }
         let now = std::time::Instant::now();
         if let Some(prev) = self.last_present {
-            let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
-            self.min_dt_ms = self.min_dt_ms.min(dt_ms);
-            self.max_dt_ms = self.max_dt_ms.max(dt_ms);
-            self.sum_dt_ms += dt_ms;
-            self.intervals += 1;
+            // Skip only the single cold-start queue-prefill slot of a latency-2 swap chain
+            // (~0.3–1ms between frame 0 and frame 1) so steady-state VBlank cadence isn't
+            // skewed upward; every real VBlank interval and every drop is recorded verbatim.
+            if !is_prefill {
+                let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+                self.min_dt_ms = self.min_dt_ms.min(dt_ms);
+                self.max_dt_ms = self.max_dt_ms.max(dt_ms);
+                self.sum_dt_ms += dt_ms;
+                self.intervals += 1;
+            }
         }
         self.last_present = Some(now);
         self.frames += 1;

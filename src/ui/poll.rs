@@ -33,16 +33,12 @@ impl IslandUiView {
             return;
         }
         let bar_phys = geom.bar_phys;
-        let corner_radius_phys = if layout.flush_bottom_left {
-            0
-        } else {
-            (layout.corner_radius * geom.scale_factor).round() as i32
-        };
+        let ui_phys = geom.ui_phys;
         // Configure HWND after `open_window` releases its `RefCell<App>` borrow so
         // synchronous WM_SIZE/WM_MOVE callbacks don't hit `RefCell already borrowed`.
         cx.spawn(async move |this, cx| {
             Timer::after(Duration::from_millis(1)).await;
-            super::win32_host::configure_ui_hwnd(ui_hwnd_raw, bar_phys, corner_radius_phys);
+            super::win32_host::configure_ui_hwnd(ui_hwnd_raw, ui_phys, bar_phys);
             crate::taskbar::fullscreen::register_ui_hwnd(ui_hwnd_raw);
             crate::glass::spawn_glass_thread(ui_hwnd_raw, geom, layout);
             crate::taskbar::fullscreen::spawn_fullscreen_watcher();
@@ -129,6 +125,7 @@ impl IslandUiView {
     pub(super) fn spawn_poll_loop(cx: &mut Context<Self>) {
         // Fallback poll for fullscreen yield + active polling for window list and system status.
         cx.spawn(async move |this, cx| {
+            let mut last_heavy_poll = Instant::now();
             loop {
                 Timer::after(Duration::from_millis(150)).await;
                 let mut open_settings_req = false;
@@ -136,6 +133,19 @@ impl IslandUiView {
                 let ok = this
                     .update(cx, |view, cx| {
                         use crate::diag;
+                        // Defer synchronous Win32 RPC / EnumWindows / disk stat polls while a
+                        // 120Hz UI animation (wave magnification or drag) is actively running,
+                        // preventing 15-35ms UI-thread hitches; still cap deferral at 750ms so
+                        // window state never goes stale during prolonged continuous sweeping.
+                        if view.is_actively_animating()
+                            && last_heavy_poll.elapsed() < Duration::from_millis(750)
+                        {
+                            if view.reconcile_wave_cursor_bounds() {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        last_heavy_poll = Instant::now();
                         diag::ui_heartbeat(diag::UI_PHASE_POLL);
                         let now_hidden = crate::taskbar::fullscreen::sync_with_detector(
                             &view.fullscreen_detector,
@@ -176,6 +186,9 @@ impl IslandUiView {
                         let theme_changed = view.sync_theme_state();
                         if (win_changed || theme_changed) && preview::is_open() {
                             preview::sync_live(&view.windows, view.menu_look());
+                        }
+                        if view.reconcile_wave_cursor_bounds() {
+                            cx.notify();
                         }
                         if cfg_changed || theme_changed {
                             settings_light_sync = Some(crate::theme::resolve_settings_is_light(

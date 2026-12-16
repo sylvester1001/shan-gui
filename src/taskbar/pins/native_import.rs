@@ -283,9 +283,11 @@ fn pin_from_shortcut(shortcut: &ShortcutRecord) -> Option<PinnedAppConfig> {
 }
 
 fn pin_from_aumid(aumid: &str) -> PinnedAppConfig {
+    let name = crate::taskbar::menu::resolve_shell_app_display_name(aumid)
+        .unwrap_or_else(|| aumid_label(aumid));
     PinnedAppConfig {
         id: aumid.to_ascii_lowercase(),
-        name: aumid_label(aumid),
+        name,
         aumid: Some(aumid.to_string()),
         exe_path: None,
         args: None,
@@ -554,14 +556,22 @@ mod tests {
             ),
         ];
         let pins = assemble_pins(&tokens, &shortcuts);
+        let expected_term = crate::taskbar::menu::resolve_shell_app_display_name(
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        )
+        .unwrap_or_else(|| "WindowsTerminal".to_string());
+        let expected_calc = crate::taskbar::menu::resolve_shell_app_display_name(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        )
+        .unwrap_or_else(|| "WindowsCalculator".to_string());
         let names: Vec<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
         assert_eq!(
             names,
             vec![
                 "File Explorer",
-                "WindowsTerminal",
+                expected_term.as_str(),
                 "Antigravity",
-                "WindowsCalculator",
+                expected_calc.as_str(),
                 "Firefox"
             ]
         );
@@ -631,12 +641,16 @@ mod tests {
             ),
         ];
         let pins = assemble_pins(&tokens, &shortcuts);
+        let expected_term = crate::taskbar::menu::resolve_shell_app_display_name(
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        )
+        .unwrap_or_else(|| "WindowsTerminal".to_string());
         let names: Vec<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
         assert_eq!(
             names,
             vec![
                 "File Explorer",
-                "WindowsTerminal",
+                expected_term.as_str(),
                 "Antigravity",
                 "Firefox",
                 "Notepad"

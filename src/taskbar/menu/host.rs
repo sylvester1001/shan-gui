@@ -1,7 +1,7 @@
 //! Persistent `glass-menu-host` Win32 message thread and invisible input/focus carrier
 //! for Liquid Glass popup menus.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -16,15 +16,15 @@ use windows::{
             VK_RIGHT, VK_UP,
         },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-            GetForegroundWindow, GetMessageW, HTCLIENT, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW,
-            IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW,
-            PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-            TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-            WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+            GetMessageW, HTCLIENT, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer,
+            LoadCursorW, MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+            RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor,
+            SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+            WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP,
+            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::w,
@@ -112,6 +112,47 @@ impl Drop for ActiveMenu {
 
 thread_local! {
     static CURRENT_MENU: RefCell<Option<ActiveMenu>> = const { RefCell::new(None) };
+    /// Persistent invisible hit-test carriers created & `WDA_EXCLUDEFROMCAPTURE`-configured once
+    /// on `glass-menu-host` startup (matching `preview/host.rs`) so opening, switching, and
+    /// closing context menus never calls `CreateWindowExW` / `SetWindowDisplayAffinity` /
+    /// `DestroyWindow` and never triggers synchronous DWM WGC exclusion-tree stalls.
+    static MAIN_HIT_HWND: Cell<HWND> = const { Cell::new(HWND(core::ptr::null_mut())) };
+    static SUB_HIT_HWND: Cell<HWND> = const { Cell::new(HWND(core::ptr::null_mut())) };
+}
+
+unsafe fn create_persistent_hit_hwnd(
+    h_inst: windows::Win32::Foundation::HMODULE,
+) -> Result<HWND> {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            w!("LiquidGlassMenu"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(h_inst.into()),
+            None,
+        )
+    }
+    .context("CreateWindowExW persistent glass menu carrier")?;
+    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    Ok(hwnd)
+}
+
+unsafe fn ensure_persistent_hit_hwnd(slot: &'static std::thread::LocalKey<Cell<HWND>>) -> Result<HWND> {
+    let existing = slot.with(Cell::get);
+    if !existing.is_invalid() && unsafe { IsWindow(Some(existing)).as_bool() } {
+        return Ok(existing);
+    }
+    let h_inst = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
+    let created = unsafe { create_persistent_hit_hwnd(h_inst)? };
+    slot.with(|c| c.set(created));
+    Ok(created)
 }
 
 fn ensure_host_hwnd() -> Option<HWND> {
@@ -174,6 +215,12 @@ fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
             let _ = ready_tx.send(0);
             return;
         };
+        if let Ok(main_hit) = create_persistent_hit_hwnd(h_inst) {
+            MAIN_HIT_HWND.with(|c| c.set(main_hit));
+        }
+        if let Ok(sub_hit) = create_persistent_hit_hwnd(h_inst) {
+            SUB_HIT_HWND.with(|c| c.set(sub_hit));
+        }
         let _ = ready_tx.send(host.0 as isize);
         // Pre-initialize COM + DirectWrite on the menu host thread while idle at startup.
         text::warm_draw_context();
@@ -430,29 +477,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
             release_menu_token(token);
             return Ok(false);
         }
-        let h_inst = match GetModuleHandleW(None).context("GetModuleHandleW") {
-            Ok(h) => h,
-            Err(err) => {
-                release_menu_token(token);
-                return Err(err);
-            }
-        };
-        let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-            w!("LiquidGlassMenu"),
-            w!(""),
-            WS_POPUP,
-            state.origin_x,
-            state.origin_y,
-            state.width,
-            state.height,
-            None,
-            None,
-            Some(h_inst.into()),
-            None,
-        )
-        .context("CreateWindowExW glass menu")
-        {
+        let hwnd = match ensure_persistent_hit_hwnd(&MAIN_HIT_HWND) {
             Ok(h) => h,
             Err(err) => {
                 release_menu_token(token);
@@ -460,10 +485,6 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
             }
         };
         let raw_hwnd = hwnd.0 as isize;
-        // Input-only invisible hit carrier: exclude from capture via affinity too so
-        // it never affects WGC even before any list refresh (the visible menu is on
-        // `LiquidGlassMenuPlate`, which stays `WDA_NONE` and visible to screenshots).
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         apply_hit_surface(hwnd, state.origin_x, state.origin_y, state.width, state.height);
 
         // Capture the prior foreground window before showing so focus-loss detection
@@ -498,16 +519,16 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
 
         // Show without activating first so `LiquidGlassMenu` is visible & topmost before
         // `GlassPlate` anchors beneath it.
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            rect.0,
+            rect.1,
+            width,
+            height,
+            SWP_NOACTIVATE,
         );
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
 
         // Publish the new menu onto the shared `GlassPlate` FIRST so any active hover
         // preview stays live (`prev_opacity == 1.0`) and triggers a continuous liquid
@@ -615,14 +636,12 @@ fn close_active_menu_inner(reason: &str, publish_close: bool) -> Option<u64> {
         if let Some(sh) = sub_hwnd {
             if IsWindow(Some(sh)).as_bool() {
                 let _ = ShowWindow(sh, SW_HIDE);
-                let _ = DestroyWindow(sh);
             }
         }
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = KillTimer(Some(hwnd), TIMER_TICK);
             let _ = KillTimer(Some(hwnd), TIMER_SUBMENU);
             let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = DestroyWindow(hwnd);
         }
     }
     (menu_gen != 0).then_some(menu_gen)
@@ -672,7 +691,6 @@ fn close_active_submenu() {
         unsafe {
             if IsWindow(Some(sh)).as_bool() {
                 let _ = ShowWindow(sh, SW_HIDE);
-                let _ = DestroyWindow(sh);
             }
         }
     }
@@ -792,29 +810,10 @@ fn open_submenu_for_row(row_idx: usize, select_first: bool) {
         move_hot(&mut sub_state, 1);
     }
 
-    let Ok(h_inst) = (unsafe { GetModuleHandleW(None) }) else {
-        return;
-    };
-    let Ok(sub_hwnd) = (unsafe {
-        CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-            w!("LiquidGlassMenu"),
-            w!(""),
-            WS_POPUP,
-            sub_state.origin_x,
-            sub_state.origin_y,
-            sub_state.width,
-            sub_state.height,
-            None,
-            None,
-            Some(h_inst.into()),
-            None,
-        )
-    }) else {
+    let Ok(sub_hwnd) = (unsafe { ensure_persistent_hit_hwnd(&SUB_HIT_HWND) }) else {
         return;
     };
     unsafe {
-        let _ = SetWindowDisplayAffinity(sub_hwnd, WDA_EXCLUDEFROMCAPTURE);
         apply_hit_surface(
             sub_hwnd,
             sub_state.origin_x,
@@ -822,16 +821,16 @@ fn open_submenu_for_row(row_idx: usize, select_first: bool) {
             sub_state.width,
             sub_state.height,
         );
-        let _ = ShowWindow(sub_hwnd, SW_SHOWNA);
         let _ = SetWindowPos(
             sub_hwnd,
             Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            sub_state.origin_x,
+            sub_state.origin_y,
+            sub_state.width,
+            sub_state.height,
+            SWP_NOACTIVATE,
         );
+        let _ = ShowWindow(sub_hwnd, SW_SHOWNA);
     }
 
     let width = sub_state.width;
@@ -881,7 +880,6 @@ fn open_submenu_for_row(row_idx: usize, select_first: bool) {
         unsafe {
             if IsWindow(Some(sub_hwnd)).as_bool() {
                 let _ = ShowWindow(sub_hwnd, SW_HIDE);
-                let _ = DestroyWindow(sub_hwnd);
             }
         }
     }

@@ -289,12 +289,22 @@ fn same_pinned_app(left: &PinnedAppConfig, right: &PinnedAppConfig) -> bool {
 }
 
 fn suggest_pin_name(aumid: Option<&str>, exe: Option<&str>, label: &str) -> String {
+    if let Some(aumid) = nonempty(aumid) {
+        if aumid.contains('!') || aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+            if let Some(localized) = crate::taskbar::menu::resolve_shell_app_display_name(aumid) {
+                return localized;
+            }
+        }
+    }
     if let Some(stem) = exe.and_then(exe_stem) {
         if !stem.eq_ignore_ascii_case("applicationframehost") {
             return stem;
         }
     }
     if let Some(aumid) = nonempty(aumid) {
+        if let Some(localized) = crate::taskbar::menu::resolve_shell_app_display_name(aumid) {
+            return localized;
+        }
         let name = aumid_label(aumid);
         if !name.is_empty() {
             return name;
@@ -530,7 +540,11 @@ mod tests {
         );
         let pinned = launch_config_from_windows(&terminal.windows).unwrap();
         assert_eq!(pinned.id, "microsoft.windowsterminal_8wekyb3d8bbwe!app");
-        assert_eq!(pinned.name, "Microsoft.WindowsTerminal");
+        let expected_term = crate::taskbar::menu::resolve_shell_app_display_name(
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        )
+        .unwrap_or_else(|| "Microsoft.WindowsTerminal".to_string());
+        assert_eq!(pinned.name, expected_term);
         assert!(can_launch(&pinned));
 
         let notepad = running(

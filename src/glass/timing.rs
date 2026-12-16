@@ -140,6 +140,10 @@ impl OutputTiming {
         self.refresh_period_ms
     }
 
+    pub(crate) fn refresh_period_sec(&self) -> f32 {
+        (self.refresh_period_ns as f64 * 1e-9) as f32
+    }
+
     pub(crate) fn half_frame_ms(&self) -> u32 {
         (self.refresh_period_ms / 2).max(1)
     }

@@ -30,6 +30,7 @@ pub struct BarLayout {
     pub gap_above_taskbar: f32,
     #[allow(dead_code)]
     pub shadow_margin: f32,
+    #[allow(dead_code)]
     pub flush_bottom_left: bool,
 }
 
@@ -85,6 +86,12 @@ impl PhysRect {
     }
 }
 
+/// Fixed transparent headroom (logical dp) reserved above the visible `60dp` glass bar inside
+/// `ui_hwnd` so magnified Dock/merged icons can smoothly overflow past the top rim without
+/// resizing the HWND or rebuilding the SwapChain. Pixels in this band pass clicks through via
+/// `WM_NCHITTEST -> HTTRANSPARENT` unless over a live protruding icon head.
+pub const BAR_OVERFLOW_TOP_DP: f32 = 42.0;
+
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedGeometry {
     pub scale_factor: f32,
@@ -92,6 +99,14 @@ pub struct ResolvedGeometry {
     #[allow(dead_code)]
     pub glass_phys: PhysRect,
     pub bar_logical: Bounds<Pixels>,
+    /// Physical-pixel height of the transparent top overflow band inside `ui_hwnd`.
+    pub overflow_top_phys: i32,
+    /// Exact logical height of the top overflow band (`overflow_top_phys / scale_factor`).
+    pub overflow_top_logical: f32,
+    /// Full physical client rect of `ui_hwnd` (extends `overflow_top_phys` above `bar_phys`).
+    pub ui_phys: PhysRect,
+    /// Full logical bounds of `ui_hwnd` passed to GPUI `WindowOptions`.
+    pub ui_logical: Bounds<Pixels>,
     pub target_workarea: Option<PhysRect>,
 }
 
@@ -167,6 +182,25 @@ pub fn resolve_geometry_from_bounds(
         },
     };
 
+    let overflow_top_phys = (BAR_OVERFLOW_TOP_DP * scale_factor).round() as i32;
+    let overflow_top_logical = overflow_top_phys as f32 / scale_factor;
+    let ui_phys = PhysRect {
+        left: bar_phys.left,
+        top: bar_phys.top - overflow_top_phys,
+        right: bar_phys.right,
+        bottom: bar_phys.bottom,
+    };
+    let ui_logical = Bounds {
+        origin: Point {
+            x: px(bar_left_l),
+            y: px(bar_top_l - overflow_top_logical),
+        },
+        size: Size {
+            width: px(bar_width_l),
+            height: px(layout.height + overflow_top_logical),
+        },
+    };
+
     let target_workarea = workarea_gap_logical.map(|gap_l| {
         let gap_px = (gap_l.max(0.0) * scale_factor).round() as i32;
         PhysRect {
@@ -182,6 +216,10 @@ pub fn resolve_geometry_from_bounds(
         bar_phys,
         glass_phys,
         bar_logical,
+        overflow_top_phys,
+        overflow_top_logical,
+        ui_phys,
+        ui_logical,
         target_workarea,
     }
 }

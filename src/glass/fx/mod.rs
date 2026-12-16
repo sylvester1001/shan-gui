@@ -34,6 +34,9 @@ struct TabClickTrigger {
     corner_radius_logical: f32,
     /// `[x, y]` pointer coordinate in bar-local logical pixels.
     click_logical: [f32; 2],
+    /// When `true` (compact icon-only / Dock modes), render a restrained borderless ripple
+    /// clipped only to the bar's glass pill rather than illuminating a `46×46` card outline.
+    borderless: bool,
 }
 
 /// Click trigger resolved into the glass window's physical pixel space.
@@ -46,6 +49,7 @@ pub(crate) struct FxTriggerPhys {
     /// `[x, y]` in glass-window physical pixels.
     pub click_px: [f32; 2],
     pub dpi_scale: f32,
+    pub borderless: bool,
 }
 
 /// Coordinate conversion context for the glass window.
@@ -74,6 +78,7 @@ impl FxSpace {
                 self.bar_offset_px[1] + trigger.click_logical[1] * s,
             ],
             dpi_scale: s,
+            borderless: trigger.borderless,
         }
     }
 }
@@ -103,6 +108,10 @@ pub(crate) struct FxRenderCtx<'a> {
     pub wave_tint: [f32; 4],
     /// Resolved optical grading of the underlying bar glass.
     pub glass: FxGlassGrading,
+    /// Live glass pill bounding box `[left, top, right, bottom]` in glass-window physical pixels.
+    pub pill_rect_px: [f32; 4],
+    /// Live glass pill corner radius in physical pixels.
+    pub pill_corner_r_px: f32,
 }
 
 /// Common interface implemented by each standalone click effect.
@@ -134,11 +143,12 @@ pub fn trigger_tab_click(
     rect_logical: [f32; 4],
     corner_radius_logical: f32,
     click_logical: [f32; 2],
+    borderless: bool,
 ) -> u64 {
     if effect == ClickEffectKind::None {
         return 0;
     }
-    if rect_logical[2] <= 1.0 || rect_logical[3] <= 1.0 {
+    if !borderless && (rect_logical[2] <= 1.0 || rect_logical[3] <= 1.0) {
         return 0;
     }
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed).max(1);
@@ -152,6 +162,7 @@ pub fn trigger_tab_click(
             rect_logical,
             corner_radius_logical,
             click_logical,
+            borderless,
         });
     }
     bridge::wake_glass_loop();

@@ -14,10 +14,13 @@ pub struct JumpListSection {
 /// before the menu renders its text.
 #[derive(Clone, Debug)]
 pub enum JumpIconSpec {
-    /// Explicit icon resource (`icon_path`, `icon_index`) resolved via `ExtractIconExW`.
+    /// Explicit icon resource (`icon_path`, `icon_index`) resolved via `ms-appx:` / image decode
+    /// or `ExtractIconExW`, with optional MSIX `app_aumid` context and fallback target path.
     Resource {
         icon_path: String,
         icon_index: i32,
+        app_aumid: Option<String>,
+        fallback_path: String,
     },
     /// KnownFolder / virtual Shell item resolved via cloned PIDL (`IShellItemImageFactory`).
     Pidl {

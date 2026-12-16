@@ -80,30 +80,66 @@ fn launch_blocking(app: &PinnedAppConfig) {
             // otherwise attach to our terminal and bleed logs into it. Routing through a 1 ms
             // console-free detached helper severs parent-console inheritance completely.
             let is_gui = read_pe_subsystem(Path::new(&exe)) == Some(PeSubsystem::WindowsGui);
-            if is_gui && current_process_has_console() {
-                spawn_launch_helper(&HelperCommand::Exe { exe, args, cwd });
-                return;
-            }
-            match spawn_direct_exe(&exe, args.as_deref(), cwd.as_deref()) {
-                Ok(pid) => {
-                    let _ = unsafe { AllowSetForegroundWindow(pid) };
+            let direct_ok = if is_gui && current_process_has_console() {
+                spawn_launch_helper(&HelperCommand::Exe {
+                    exe: exe.clone(),
+                    args: args.clone(),
+                    cwd: cwd.clone(),
+                })
+            } else {
+                match spawn_direct_exe(&exe, args.as_deref(), cwd.as_deref()) {
+                    Ok(pid) => {
+                        let _ = unsafe { AllowSetForegroundWindow(pid) };
+                        true
+                    }
+                    Err(code) if code == ERROR_ELEVATION_REQUIRED.0 => {
+                        // Target requires UAC elevation (740): hand off to isolated helper so
+                        // ShellExecuteExW triggers the UAC prompt without loading Shell DLLs here.
+                        spawn_launch_helper(&HelperCommand::Shell {
+                            target: exe.clone(),
+                            args: args.clone(),
+                            cwd: cwd.clone(),
+                        })
+                    }
+                    Err(code) => {
+                        log::warn!("[pins] direct launch failed for {exe} (win32 error {code})");
+                        false
+                    }
                 }
-                Err(code) if code == ERROR_ELEVATION_REQUIRED.0 => {
-                    // Target requires UAC elevation (740): hand off to isolated helper so
-                    // ShellExecuteExW triggers the UAC prompt without loading Shell DLLs here.
-                    spawn_launch_helper(&HelperCommand::Shell {
-                        target: exe,
+            };
+            if !direct_ok {
+                if let Some(aumid) = app.aumid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    spawn_launch_helper(&HelperCommand::Aumid {
+                        aumid: aumid.to_string(),
                         args,
-                        cwd,
                     });
-                }
-                Err(code) => {
-                    log::warn!("[pins] direct launch failed for {exe} (win32 error {code})");
                 }
             }
         }
         LaunchPlan::HelperAumid { aumid, args } => {
-            spawn_launch_helper(&HelperCommand::Aumid { aumid, args });
+            let ok = spawn_launch_helper(&HelperCommand::Aumid {
+                aumid,
+                args: args.clone(),
+            });
+            if !ok {
+                if let Some(exe) = app
+                    .exe_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cwd = Path::new(exe)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .and_then(|p| p.to_str())
+                        .map(str::to_string);
+                    spawn_launch_helper(&HelperCommand::Shell {
+                        target: exe.to_string(),
+                        args,
+                        cwd,
+                    });
+                }
+            }
         }
         LaunchPlan::HelperShell { target, args, cwd } => {
             spawn_launch_helper(&HelperCommand::Shell { target, args, cwd });
@@ -111,14 +147,14 @@ fn launch_blocking(app: &PinnedAppConfig) {
     }
 }
 
-fn spawn_launch_helper(cmd: &HelperCommand) {
+fn spawn_launch_helper(cmd: &HelperCommand) -> bool {
     let Ok(self_exe) = std::env::current_exe() else {
         log::warn!("[pins] cannot resolve current_exe for launch helper");
-        return;
+        return false;
     };
     let Some(self_exe_str) = self_exe.to_str() else {
         log::warn!("[pins] non-UTF-8 current_exe path");
-        return;
+        return false;
     };
     let cmdline = build_helper_cmdline(self_exe_str, cmd);
     // Allow the helper and the target app it activates to claim foreground focus cleanly.
@@ -132,15 +168,19 @@ fn spawn_launch_helper(cmd: &HelperCommand) {
             let wait = unsafe { WaitForSingleObject(proc.handle, 10_000) };
             if wait == WAIT_OBJECT_0 {
                 let mut exit_code = 0u32;
-                if unsafe { GetExitCodeProcess(proc.handle, &mut exit_code) }.is_ok()
-                    && exit_code != 0
-                {
-                    log::warn!("[pins] launch helper failed (exit {exit_code}) for {cmd:?}");
+                if unsafe { GetExitCodeProcess(proc.handle, &mut exit_code) }.is_ok() {
+                    if exit_code != 0 {
+                        log::warn!("[pins] launch helper failed (exit {exit_code}) for {cmd:?}");
+                        return false;
+                    }
+                    return true;
                 }
             }
+            true
         }
         Err(code) => {
             log::warn!("[pins] failed to spawn launch helper (win32 error {code})");
+            false
         }
     }
 }

@@ -82,13 +82,16 @@ fn load_jump_list_inner(
         return Vec::new();
     };
     let explicit_aumid = aumid.map(str::trim).filter(|s| !s.is_empty());
-    let shortcut_aumid = if explicit_aumid.is_none() {
-        exe_path.and_then(start_menu_aumid_for_exe)
-    } else {
-        None
-    };
+    let shortcut_aumid = exe_path.and_then(start_menu_aumid_for_exe);
     let effective_aumid = explicit_aumid.or(shortcut_aumid.as_deref());
-    let candidates = candidate_app_id_hashes(effective_aumid, exe_path);
+    let mut candidates = candidate_app_id_hashes(explicit_aumid, exe_path);
+    if let Some(sc_aumid) = shortcut_aumid.as_deref() {
+        for h in candidate_app_id_hashes(Some(sc_aumid), None) {
+            if !candidates.contains(&h) {
+                candidates.push(h);
+            }
+        }
+    }
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -152,6 +155,7 @@ fn load_jump_list_inner(
         &custom_path,
         auto_mtime.is_some(),
         custom_mtime.is_some(),
+        effective_aumid,
         resolve_icons_now,
     );
 
@@ -178,12 +182,13 @@ fn parse_app_jump_list(
     custom_path: &Path,
     has_auto: bool,
     has_custom: bool,
+    app_aumid: Option<&str>,
     resolve_icons_now: bool,
 ) -> Vec<JumpListSection> {
     let _com = ComGuard::sta();
 
     let custom = if has_custom {
-        read_custom_destinations(custom_path, resolve_icons_now)
+        read_custom_destinations(custom_path, app_aumid, resolve_icons_now)
     } else {
         None
     };
@@ -206,7 +211,7 @@ fn parse_app_jump_list(
                 if total_items >= MAX_TOTAL_JUMP_ITEMS {
                     break;
                 }
-                if let Some(item) = resolve_auto_entry(stg, entry, resolve_icons_now) {
+                if let Some(item) = resolve_auto_entry(stg, entry, app_aumid, resolve_icons_now) {
                     let dedup = dedup_key(&item.title, &entry.path);
                     if !seen_keys.contains(&dedup) {
                         seen_keys.push(dedup);
@@ -284,7 +289,7 @@ fn parse_app_jump_list(
                 if entry.path.ends_with("&SC") {
                     continue;
                 }
-                if let Some(item) = resolve_auto_entry(stg, entry, resolve_icons_now) {
+                if let Some(item) = resolve_auto_entry(stg, entry, app_aumid, resolve_icons_now) {
                     let dedup = dedup_key(&item.title, &entry.path);
                     if !seen_keys.contains(&dedup) {
                         seen_keys.push(dedup);
@@ -364,7 +369,7 @@ mod tests {
             if path.extension().and_then(|e| e.to_str()) != Some("customDestinations-ms") {
                 continue;
             }
-            if let Some(custom) = read_custom_destinations(&path, true) {
+            if let Some(custom) = read_custom_destinations(&path, None, true) {
                 if !custom.categories.is_empty() || !custom.tasks.is_empty() {
                     parsed_any += 1;
                 }

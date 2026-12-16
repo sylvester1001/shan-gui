@@ -3,27 +3,35 @@
 use crate::layout::PhysRect;
 
 
-/// Returns `(intersects_target, saw_glass_echo, saw_plate_echo)` for a frame's WGC dirty
-/// regions. When an echo tuple's flag is true, dirty rects equal to that exact clipped
-/// window rect (`glass_hwnd` or `plate_hwnd`, which DWM still reports even when excluded
-/// from WGC capture) are ignored so our own `Present()` calls cannot trigger a self-feeding
-/// 60fps re-blur/re-present loop.
+/// Returns `(intersects_target, saw_glass_echo, saw_ui_echo, saw_plate_echo)` for a frame's WGC
+/// dirty regions. When an echo tuple's flag is true, dirty rects equal to that exact clipped
+/// window rect (`glass_hwnd`, `ui_hwnd`, or `plate_hwnd`, which DWM still reports even when
+/// excluded from WGC capture) are ignored so our own `Present()` calls cannot trigger a
+/// self-feeding 60fps re-blur/re-present loop.
 pub(super) fn dirty_intersects_excluding_echo(
     dirty: Option<&[PhysRect]>,
     target: PhysRect,
     glass_echo: (PhysRect, bool),
+    ui_echo: (PhysRect, bool),
     plate_echo: Option<(PhysRect, bool)>,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
     let Some(rects) = dirty else {
-        return (true, false, false);
+        return (true, false, false, false);
     };
     let mut intersects = false;
     let mut saw_glass = false;
+    let mut saw_ui = false;
     let mut saw_plate = false;
     for &r in rects {
         if r == glass_echo.0 {
             saw_glass = true;
             if glass_echo.1 {
+                continue;
+            }
+        }
+        if r == ui_echo.0 {
+            saw_ui = true;
+            if ui_echo.1 {
                 continue;
             }
         }
@@ -43,16 +51,17 @@ pub(super) fn dirty_intersects_excluding_echo(
             intersects = true;
         }
     }
-    (intersects, saw_glass, saw_plate)
+    (intersects, saw_glass, saw_ui, saw_plate)
 }
 
 /// Returns the clamped bounding rectangle of all WGC dirty regions intersecting `target`
-/// (excluding armed `glass_echo` / `plate_echo` rects), or `None` when nothing in `target`
-/// changed. Used to keep `strip_cache_tex` pixel-exact with a single minimal GPU sub-copy.
+/// (excluding armed `glass_echo` / `ui_echo` / `plate_echo` rects), or `None` when nothing in
+/// `target` changed. Used to keep `strip_cache_tex` pixel-exact with a single minimal GPU copy.
 pub(super) fn dirty_bounds_excluding_echo(
     dirty: Option<&[PhysRect]>,
     target: PhysRect,
     glass_echo: (PhysRect, bool),
+    ui_echo: (PhysRect, bool),
     plate_echo: Option<(PhysRect, bool)>,
 ) -> Option<PhysRect> {
     if target.width() <= 0 || target.height() <= 0 {
@@ -64,6 +73,9 @@ pub(super) fn dirty_bounds_excluding_echo(
     let mut bounds: Option<PhysRect> = None;
     for &r in rects {
         if glass_echo.1 && r == glass_echo.0 {
+            continue;
+        }
+        if ui_echo.1 && r == ui_echo.0 {
             continue;
         }
         if let Some((plate_rect, true)) = plate_echo {
@@ -155,28 +167,89 @@ mod tests {
             right: 1620,
             bottom: 2040,
         };
+        let ui_echo = PhysRect {
+            left: 24,
+            top: 1940,
+            right: 3816,
+            bottom: 2144,
+        };
 
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&top_window), bar, (glass_echo, true), None),
-            (false, false, false)
+            dirty_intersects_excluding_echo(
+                Some(&top_window),
+                bar,
+                (glass_echo, true),
+                (ui_echo, true),
+                None
+            ),
+            (false, false, false, false)
         );
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&touching_bar), bar, (glass_echo, true), None),
-            (true, false, false)
+            dirty_intersects_excluding_echo(
+                Some(&touching_bar),
+                bar,
+                (glass_echo, true),
+                (ui_echo, true),
+                None
+            ),
+            (true, false, false, false)
         );
         assert_eq!(
-            dirty_intersects_excluding_echo(None, bar, (glass_echo, true), None),
-            (true, false, false)
+            dirty_intersects_excluding_echo(None, bar, (glass_echo, true), (ui_echo, true), None),
+            (true, false, false, false)
         );
         // Pure self-echo from `glass_hwnd.Present()` is suppressed while echo budget > 0.
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, (glass_echo, true), None),
-            (false, true, false)
+            dirty_intersects_excluding_echo(
+                Some(&[glass_echo]),
+                bar,
+                (glass_echo, true),
+                (ui_echo, true),
+                None
+            ),
+            (false, true, false, false)
+        );
+        // Pure self-echo from `ui_hwnd` (including top overflow band) is suppressed while armed.
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[ui_echo]),
+                bar,
+                (glass_echo, true),
+                (ui_echo, true),
+                Some((plate_echo, true))
+            ),
+            (false, false, true, false)
+        );
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[ui_echo]),
+                plate_echo,
+                (glass_echo, true),
+                (ui_echo, true),
+                Some((plate_echo, true))
+            ),
+            (false, false, true, false)
         );
         // Once echo budget is exhausted, even an identical rect passes through.
         assert_eq!(
-            dirty_intersects_excluding_echo(Some(&[glass_echo]), bar, (glass_echo, false), None),
-            (true, true, false)
+            dirty_intersects_excluding_echo(
+                Some(&[glass_echo]),
+                bar,
+                (glass_echo, false),
+                (ui_echo, true),
+                None
+            ),
+            (true, true, false, false)
+        );
+        assert_eq!(
+            dirty_intersects_excluding_echo(
+                Some(&[ui_echo]),
+                bar,
+                (glass_echo, true),
+                (ui_echo, false),
+                None
+            ),
+            (true, false, true, false)
         );
         // Pure self-echo from `plate_hwnd.Present()` (overlapping bar shadow) is suppressed
         // for both `bar` and `plate` while `plate_present_echo > 0`.
@@ -185,18 +258,20 @@ mod tests {
                 Some(&[plate_echo]),
                 bar,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
-            (false, false, true)
+            (false, false, false, true)
         );
         assert_eq!(
             dirty_intersects_excluding_echo(
                 Some(&[plate_echo]),
                 plate_echo,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
-            (false, false, true)
+            (false, false, false, true)
         );
         // Once plate echo budget is exhausted, an identical rect passes through.
         assert_eq!(
@@ -204,19 +279,21 @@ mod tests {
                 Some(&[plate_echo]),
                 plate_echo,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, false))
             ),
-            (true, false, true)
+            (true, false, false, true)
         );
         // Mixed frame (self-echo + external window) still renders.
         assert_eq!(
             dirty_intersects_excluding_echo(
-                Some(&[glass_echo, plate_echo, touching_bar[0]]),
+                Some(&[glass_echo, ui_echo, plate_echo, touching_bar[0]]),
                 bar,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
-            (true, true, true)
+            (true, true, true, true)
         );
         // Fullscreen live wallpaper never matches `glass_echo` and always renders.
         assert_eq!(
@@ -224,9 +301,10 @@ mod tests {
                 Some(&fullscreen_wallpaper),
                 bar,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
-            (true, false, false)
+            (true, false, false, false)
         );
     }
 
@@ -244,6 +322,12 @@ mod tests {
             right: 3840,
             bottom: 2160,
         };
+        let ui_echo = PhysRect {
+            left: 24,
+            top: 1940,
+            right: 3816,
+            bottom: 2144,
+        };
         let plate_echo = PhysRect {
             left: 1200,
             top: 1500,
@@ -252,7 +336,13 @@ mod tests {
         };
         // Full-frame dirty (None) yields the entire strip.
         assert_eq!(
-            dirty_bounds_excluding_echo(None, strip, (glass_echo, true), Some((plate_echo, true))),
+            dirty_bounds_excluding_echo(
+                None,
+                strip,
+                (glass_echo, true),
+                (ui_echo, true),
+                Some((plate_echo, true))
+            ),
             Some(strip)
         );
         // Updates entirely above the strip yield None.
@@ -267,16 +357,18 @@ mod tests {
                 Some(&top_only),
                 strip,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
             None
         );
-        // Pure glass + plate self-echoes are ignored while armed.
+        // Pure glass + ui + plate self-echoes are ignored while armed.
         assert_eq!(
             dirty_bounds_excluding_echo(
-                Some(&[glass_echo, plate_echo]),
+                Some(&[glass_echo, ui_echo, plate_echo]),
                 strip,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
             None
@@ -290,9 +382,10 @@ mod tests {
         };
         assert_eq!(
             dirty_bounds_excluding_echo(
-                Some(&[glass_echo, plate_echo, toast]),
+                Some(&[glass_echo, ui_echo, plate_echo, toast]),
                 strip,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
             Some(toast)
@@ -309,6 +402,7 @@ mod tests {
                 Some(&[tall_win, toast]),
                 strip,
                 (glass_echo, true),
+                (ui_echo, true),
                 Some((plate_echo, true))
             ),
             Some(PhysRect {

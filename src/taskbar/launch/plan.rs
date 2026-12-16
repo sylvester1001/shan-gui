@@ -62,47 +62,54 @@ pub(super) fn decide_launch_plan(
     let exe = nonempty(app.exe_path.as_deref()).map(str::to_string);
     let args = nonempty(app.args.as_deref()).map(str::to_string);
 
-    // Prefer AUMID activation when no custom CLI args override it (matches UWP/MSIX/AppsFolder).
-    if let Some(aumid_val) = aumid.as_ref()
-        && args.is_none()
+    // Direct fast path first: existing absolute Win32/Electron `.exe` targets outside
+    // `\WindowsApps\` (including apps whose runtime AUMID is not registered in
+    // `shell:AppsFolder`, e.g. `com.anysphere.sand`) launch directly via isolated CreateProcessW.
+    // Exception: Chromium/Edge PWAs (`._crx_` AUMID without explicit CLI `--app-id` args) must
+    // stay on AUMID activation so they open the PWA instead of a plain browser window.
+    let is_pwa_aumid = aumid
+        .as_deref()
+        .is_some_and(|id| id.contains("._crx_"))
+        && args.is_none();
+    if !is_pwa_aumid
+        && let Some(exe_val) = exe.as_ref()
     {
+        let path = Path::new(exe_val);
+        if is_direct_win32_exe(path, &path_is_file) {
+            let cwd = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(|p| p.to_str())
+                .map(str::to_string);
+            return Some(LaunchPlan::DirectExe {
+                exe: exe_val.clone(),
+                args,
+                cwd,
+            });
+        }
+    }
+
+    // Packaged UWP/MSIX apps (`\WindowsApps\`), virtual shell targets (`Microsoft.Windows.Explorer`),
+    // or pins whose cached `exe_path` moved/upgraded fall back cleanly to AUMID activation.
+    if let Some(aumid_val) = aumid {
         return Some(LaunchPlan::HelperAumid {
-            aumid: aumid_val.clone(),
-            args: None,
+            aumid: aumid_val,
+            args,
         });
     }
 
-    if let Some(exe_val) = exe {
+    exe.map(|exe_val| {
         let path = Path::new(&exe_val);
         let cwd = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .and_then(|p| p.to_str())
             .map(str::to_string);
-        if is_direct_win32_exe(path, &path_is_file) {
-            return Some(LaunchPlan::DirectExe {
-                exe: exe_val,
-                args,
-                cwd,
-            });
-        }
-        // Packaged `\WindowsApps\` executables must keep their package identity via AUMID.
-        if let Some(aumid_val) = aumid {
-            return Some(LaunchPlan::HelperAumid {
-                aumid: aumid_val,
-                args,
-            });
-        }
-        return Some(LaunchPlan::HelperShell {
+        LaunchPlan::HelperShell {
             target: exe_val,
             args,
             cwd,
-        });
-    }
-
-    aumid.map(|aumid_val| LaunchPlan::HelperAumid {
-        aumid: aumid_val,
-        args,
+        }
     })
 }
 
@@ -346,16 +353,38 @@ mod tests {
     }
 
     #[test]
-    fn routes_aumid_without_args_to_disposable_helper() {
-        let app = pin(
+    fn prefers_direct_exe_for_existing_win32_or_electron_app_even_with_runtime_aumid() {
+        let grok = pin(
+            Some(r"E:\Grok Bot\Grok Bot.exe"),
+            Some("com.anysphere.sand"),
+            None,
+        );
+        assert_eq!(
+            decide_launch_plan(&grok, |_| true),
+            Some(LaunchPlan::DirectExe {
+                exe: r"E:\Grok Bot\Grok Bot.exe".into(),
+                args: None,
+                cwd: Some(r"E:\Grok Bot".into()),
+            })
+        );
+
+        // If the cached exe moved/no longer exists on disk, fall back to AUMID activation.
+        let moved = pin(
             Some(r"C:\Users\admin\AppData\Local\Programs\Antigravity\Antigravity.exe"),
             Some("electron.app.Antigravity"),
             None,
         );
+        // Chromium/Edge PWAs (`._crx_` AUMID without custom args) stay on AUMID activation
+        // so clicking launches the PWA instead of a plain browser window.
+        let pwa = pin(
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("Chrome._crx_abcdefghijklmnop"),
+            None,
+        );
         assert_eq!(
-            decide_launch_plan(&app, |_| true),
+            decide_launch_plan(&pwa, |_| true),
             Some(LaunchPlan::HelperAumid {
-                aumid: "electron.app.Antigravity".into(),
+                aumid: "Chrome._crx_abcdefghijklmnop".into(),
                 args: None,
             })
         );

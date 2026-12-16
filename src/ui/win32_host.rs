@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, SetWindowRgn},
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -68,19 +68,34 @@ unsafe extern "system" fn ui_subclass_proc(
 ) -> LRESULT {
     match msg {
         WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xffff) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            if let Some(glass_top) = crate::glass::bridge::bar_glass_top_phys() {
+                if sy < glass_top {
+                    let hit_overflow = crate::glass::bridge::bar_overflow_hit_rect_phys()
+                        .is_some_and(|r| {
+                            sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom
+                        });
+                    if !hit_overflow {
+                        return LRESULT(HTTRANSPARENT as isize);
+                    }
+                    return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                }
+            }
             if let Some((left, right)) = crate::glass::bridge::bar_hit_span_phys() {
-                let sx = (lparam.0 & 0xffff) as i16 as i32;
                 if sx < left || sx >= right {
                     return LRESULT(HTTRANSPARENT as isize);
                 }
             }
         }
         WM_MOUSEACTIVATE => {
-            capture_shell_flyout_before_dismiss();
+            // Only left-clicks on Start/Search/Quick Settings need pre-dismiss flyout capture;
+            // skipping right-clicks prevents unnecessary desktop window scans on context menus.
+            let trigger_msg = ((lparam.0 >> 16) as u16) as u32;
+            if trigger_msg == WM_LBUTTONDOWN {
+                capture_shell_flyout_before_dismiss();
+            }
             return LRESULT(MA_NOACTIVATE as isize);
-        }
-        WM_LBUTTONDOWN => {
-            capture_shell_flyout_before_dismiss();
         }
         WM_RBUTTONUP | WM_NCRBUTTONUP => {
             crate::diag::trace("win32", || {
@@ -135,13 +150,15 @@ unsafe extern "system" fn ui_subclass_proc(
 }
 
 /// Configures the GPUI UI window as a topmost, non-activating, Alt-Tab-hidden overlay,
-/// excludes it from desktop capture, and aligns its client area to `bar_phys`.
+/// excludes it from desktop capture, and aligns its client area to `ui_phys` (which extends
+/// above `bar_phys` by the transparent magnification overflow headroom).
 /// Must be called outside any active `RefCell<App>` borrow (e.g. from `foreground_executor`).
-pub(super) fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radius_phys: i32) {
+pub(super) fn configure_ui_hwnd(hwnd_raw: isize, ui_phys: PhysRect, bar_phys: PhysRect) {
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    crate::glass::bridge::set_bar_glass_top_phys(bar_phys.top);
 
     unsafe {
         let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
@@ -154,7 +171,7 @@ pub(super) fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radi
         // the bar. Desktop Duplication sets WDA_EXCLUDEFROMCAPTURE before DuplicateOutput.
         register_bar_hwnd(hwnd_raw);
 
-        // Align exact Client Area to bar_phys (compensating for any GPUI WM_NCCALCSIZE insets)
+        // Align exact Client Area to ui_phys (compensating for any GPUI WM_NCCALCSIZE insets)
         let mut win_rect = RECT::default();
         let mut client_rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut win_rect);
@@ -170,25 +187,17 @@ pub(super) fn configure_ui_hwnd(hwnd_raw: isize, bar_phys: PhysRect, corner_radi
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            bar_phys.left - ox,
-            bar_phys.top - oy,
-            bar_phys.width() + border_w,
-            bar_phys.height() + border_h,
+            ui_phys.left - ox,
+            ui_phys.top - oy,
+            ui_phys.width() + border_w,
+            ui_phys.height() + border_h,
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
 
-        // Clip GPUI's outer WM_NCCALCSIZE resize frame and rounded corners outside the bar pill
-        // so clicks right above/around the visible bar pass cleanly to underlying apps.
-        // Passing 0 ellipse diameter (flush_bottom_left) preserves corner hit-testing at (0, bottom - 1).
-        let diam = corner_radius_phys.max(0) * 2;
-        let rgn = CreateRoundRectRgn(
-            ox,
-            oy,
-            ox + bar_phys.width() + 1,
-            oy + bar_phys.height() + 1,
-            diam,
-            diam,
-        );
+        // Clip only GPUI's outer WM_NCCALCSIZE resize frame; keep the full `ui_phys` client rect
+        // unclipped at the top so magnified icons can protrude above the 60dp glass rim while
+        // `WM_NCHITTEST` passes clicks through everywhere outside the active pill / icon heads.
+        let rgn = CreateRectRgn(ox, oy, ox + ui_phys.width(), oy + ui_phys.height());
         if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
             let _ = DeleteObject(rgn.into());
         }

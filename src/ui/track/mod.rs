@@ -3,7 +3,10 @@
 mod cards;
 mod drag_chrome;
 
-pub(in crate::ui) use cards::adaptive_task_card_width;
+pub(in crate::ui) use cards::{
+    COMPACT_APP_ICON_SIZE, WaveBadgePaint, WaveIconPaint, WaveIndicatorPaint, WaveSlotBox,
+    adaptive_task_card_width, compact_pinned_icon_size,
+};
 
 use std::time::Instant;
 
@@ -24,28 +27,53 @@ use crate::{
     },
 };
 
-/// Output of [`IslandUiView::render_app_track`]: in-flow track elements,
-/// per-child applied horizontal FLIP offsets (subtracted in `on_children_prepainted`
-/// so `slot_bounds` always stores exact resting layout positions), and the optional
-/// top-level floating dragged/settling card overlay.
+pub(in crate::ui) struct ResolvedAppTrack {
+    slots: Vec<ResolvedSlot>,
+    keys: Vec<SlotKey>,
+}
+
+impl ResolvedAppTrack {
+    pub(in crate::ui) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(in crate::ui) fn key_at(&self, index: usize) -> Option<&SlotKey> {
+        self.keys.get(index)
+    }
+}
+
+enum ResolvedSlot {
+    Pin {
+        stable_key: SlotKey,
+        press: SlotPress,
+        item: PinnedItem,
+    },
+    Group {
+        stable_key: SlotKey,
+        press: SlotPress,
+        group: TaskAppGroup,
+        pinned: Option<PinnedAppConfig>,
+    },
+    Window {
+        stable_key: SlotKey,
+        press: SlotPress,
+        window: TaskWindowItem,
+        pinned: Option<PinnedAppConfig>,
+    },
+}
+
+/// Output of [`IslandUiView::render_resolved_app_track`]: in-flow (or wave-positioned) track
+/// elements, per-child applied horizontal FLIP offsets, optional floating dragged card overlay,
+/// and optional wave icon paint commands & floating count badges.
 pub(in crate::ui) struct RenderedTrack {
     pub items: Vec<AnyElement>,
     pub applied_offsets: Vec<f32>,
     pub floating_overlay: Option<AnyElement>,
+    pub wave_badges: Vec<WaveBadgePaint>,
 }
 
 impl IslandUiView {
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::ui) fn render_app_track(
-        &mut self,
-        compact_icons: bool,
-        centered: bool,
-        idle_style: InactiveCardStyle,
-        typo: &Typography,
-        task_gap_px: f32,
-        now: Instant,
-        cx: &mut Context<Self>,
-    ) -> RenderedTrack {
+    pub(in crate::ui) fn resolve_app_track(&mut self, compact_icons: bool) -> ResolvedAppTrack {
         let mode = if compact_icons {
             TrackMode::Group
         } else {
@@ -88,26 +116,6 @@ impl IslandUiView {
                 track_summary(&merged)
             );
             self.last_track_summary = summary;
-        }
-
-        enum ResolvedSlot {
-            Pin {
-                stable_key: SlotKey,
-                press: SlotPress,
-                item: PinnedItem,
-            },
-            Group {
-                stable_key: SlotKey,
-                press: SlotPress,
-                group: TaskAppGroup,
-                pinned: Option<PinnedAppConfig>,
-            },
-            Window {
-                stable_key: SlotKey,
-                press: SlotPress,
-                window: TaskWindowItem,
-                pinned: Option<PinnedAppConfig>,
-            },
         }
 
         let mut resolved = Vec::with_capacity(visual.len());
@@ -189,6 +197,32 @@ impl IslandUiView {
             })
             .collect();
 
+        ResolvedAppTrack {
+            slots: resolved,
+            keys,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn render_resolved_app_track(
+        &mut self,
+        resolved_track: ResolvedAppTrack,
+        compact_icons: bool,
+        centered: bool,
+        idle_style: InactiveCardStyle,
+        typo: &Typography,
+        task_gap_px: f32,
+        now: Instant,
+        wave_boxes: Option<&[WaveSlotBox]>,
+        mut wave_paints: Option<&mut Vec<WaveIconPaint>>,
+        mut wave_indicators: Option<&mut Vec<WaveIndicatorPaint>>,
+        cx: &mut Context<Self>,
+    ) -> RenderedTrack {
+        let ResolvedAppTrack {
+            slots: resolved,
+            keys,
+        } = resolved_track;
+
         // Sync resting slot positions and compute zero-latency C1 FLIP offsets on any order change.
         if self.drag_motion.floating_key().is_some()
             || self.drag_motion.is_animating(now, self.scale_factor)
@@ -241,9 +275,11 @@ impl IslandUiView {
         let mut presses = Vec::with_capacity(resolved.len());
         let mut items = Vec::with_capacity(resolved.len());
         let mut applied_offsets = Vec::with_capacity(resolved.len());
+        let mut wave_badges = Vec::new();
         let mut floating_overlay = None;
 
-        for slot in resolved {
+        for (idx, slot) in resolved.into_iter().enumerate() {
+            let wave_box = wave_boxes.and_then(|boxes| boxes.get(idx).copied());
             match slot {
                 ResolvedSlot::Pin {
                     stable_key,
@@ -251,7 +287,7 @@ impl IslandUiView {
                     item,
                 } => {
                     presses.push(press);
-                    if floating_key.as_ref() == Some(&stable_key) {
+                    if wave_box.is_none() && floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
                             items.push(render_drag_spacer(vis.base_width, true, card_height));
                             applied_offsets.push(0.0);
@@ -264,6 +300,8 @@ impl IslandUiView {
                                     floating_size: Some((vis.base_width, vis.base_height)),
                                     ..SlotAnim::default()
                                 },
+                                None,
+                                None,
                                 cx,
                             );
                             floating_overlay =
@@ -271,8 +309,16 @@ impl IslandUiView {
                             continue;
                         }
                     }
-                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
-                    let landing_glow = self.drag_motion.landing_glow_for(&stable_key, now);
+                    let offset_x = if wave_box.is_some() {
+                        0.0
+                    } else {
+                        self.drag_motion.neighbor_offset(&stable_key, now)
+                    };
+                    let landing_glow = if wave_box.is_some() {
+                        0.0
+                    } else {
+                        self.drag_motion.landing_glow_for(&stable_key, now)
+                    };
                     applied_offsets.push(offset_x);
                     items.push(self.render_pinned_button_anim(
                         &item,
@@ -284,6 +330,8 @@ impl IslandUiView {
                             landing_glow,
                             floating_size: None,
                         },
+                        wave_box,
+                        wave_paints.as_deref_mut(),
                         cx,
                     ));
                 }
@@ -294,7 +342,7 @@ impl IslandUiView {
                     pinned,
                 } => {
                     presses.push(press);
-                    if floating_key.as_ref() == Some(&stable_key) {
+                    if wave_box.is_none() && floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
                             items.push(render_drag_spacer(vis.base_width, true, card_height));
                             applied_offsets.push(0.0);
@@ -307,6 +355,10 @@ impl IslandUiView {
                                         floating_size: Some((vis.base_width, vis.base_height)),
                                         ..SlotAnim::default()
                                     },
+                                    None,
+                                    None,
+                                    None,
+                                    None,
                                     cx,
                                 )
                                 .into_any_element();
@@ -315,8 +367,16 @@ impl IslandUiView {
                             continue;
                         }
                     }
-                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
-                    let landing_glow = self.drag_motion.landing_glow_for(&stable_key, now);
+                    let offset_x = if wave_box.is_some() {
+                        0.0
+                    } else {
+                        self.drag_motion.neighbor_offset(&stable_key, now)
+                    };
+                    let landing_glow = if wave_box.is_some() {
+                        0.0
+                    } else {
+                        self.drag_motion.landing_glow_for(&stable_key, now)
+                    };
                     applied_offsets.push(offset_x);
                     items.push(
                         self.render_group_button(
@@ -328,6 +388,10 @@ impl IslandUiView {
                                 landing_glow,
                                 floating_size: None,
                             },
+                            wave_box,
+                            wave_paints.as_deref_mut(),
+                            wave_indicators.as_deref_mut(),
+                            wave_box.is_some().then_some(&mut wave_badges),
                             cx,
                         )
                         .into_any_element(),
@@ -393,6 +457,7 @@ impl IslandUiView {
             items,
             applied_offsets,
             floating_overlay,
+            wave_badges,
         }
     }
 
@@ -414,14 +479,16 @@ impl IslandUiView {
     }
 
     pub(super) fn open_track_menu(
-        &self,
+        &mut self,
         pinned: Option<PinnedAppConfig>,
         windows: &[TaskWindowItem],
         slot_key: Option<&SlotKey>,
         at: Point<Pixels>,
+        cx: &mut Context<Self>,
     ) {
         crate::diag::ui_heartbeat(crate::diag::UI_PHASE_INPUT);
         let (anchor, anchor_summary) = self.menu_anchor_for_click(slot_key, at);
+        self.pin_wave_for_menu_slot(slot_key, f32::from(at.x), cx);
         crate::diag::trace("ui", || {
             let label = windows
                 .first()

@@ -110,8 +110,13 @@ pub struct DesktopCapture {
     /// Monitor-local clipped bounds of `glass_hwnd` so DWM's own `Present()` echo in
     /// WGC `DirtyRegions()` can be recognized and suppressed without dropping real updates.
     glass_local: PhysRect,
+    /// Monitor-local clipped bounds of `ui_hwnd` (including the top overflow band for Dock
+    /// icon magnification) so GPUI repaints on `ui_hwnd` cannot self-trigger bar/plate blurs.
+    ui_local: PhysRect,
     /// Pending self-echo budget incremented whenever `glass_hwnd` presents a frame.
     self_present_echo: u8,
+    /// Pending self-echo budget fed from `bridge::take_ui_present_echo()` on GPUI repaints.
+    ui_present_echo: u8,
     /// Pending self-echo budget incremented whenever `GlassPlate` presents a frame, so
     /// DWM's dirty-rect echo for the excluded plate window cannot self-trigger bar/plate
     /// re-blurs on a static desktop.
@@ -129,6 +134,7 @@ impl DesktopCapture {
         context: ID3D11DeviceContext,
         output: IDXGIOutput,
         glass_phys: PhysRect,
+        ui_phys: PhysRect,
         capture_pad_phys: i32,
     ) -> Result<Self> {
         let out_desc = unsafe { output.GetDesc().context("IDXGIOutput::GetDesc failed")? };
@@ -152,6 +158,12 @@ impl DesktopCapture {
             top: (glass_phys.top - mon_rect.top).clamp(0, mon_h),
             right: (glass_phys.right - mon_rect.left).clamp(0, mon_w),
             bottom: (glass_phys.bottom - mon_rect.top).clamp(0, mon_h),
+        };
+        let ui_local = PhysRect {
+            left: (ui_phys.left - mon_rect.left).clamp(0, mon_w),
+            top: (ui_phys.top - mon_rect.top).clamp(0, mon_h),
+            right: (ui_phys.right - mon_rect.left).clamp(0, mon_w),
+            bottom: (ui_phys.bottom - mon_rect.top).clamp(0, mon_h),
         };
 
         let output1: IDXGIOutput1 = output.cast().context("Cast IDXGIOutput to IDXGIOutput1")?;
@@ -223,7 +235,9 @@ impl DesktopCapture {
             strip_min_height: DEFAULT_MENU_STRIP_HEIGHT,
             strip_cache_stale: true,
             glass_local,
+            ui_local,
             self_present_echo: 0,
+            ui_present_echo: 0,
             plate_present_echo: 0,
             force_next_copy: true,
             last_dirty_log: Instant::now() - Duration::from_secs(1),
@@ -376,6 +390,7 @@ impl DesktopCapture {
             wgc.pause();
         }
         self.self_present_echo = 0;
+        self.ui_present_echo = 0;
         self.plate_present_echo = 0;
         self.force_next_copy = true;
         flush_and_trim();
@@ -387,6 +402,7 @@ impl DesktopCapture {
             return false;
         }
         self.self_present_echo = 0;
+        self.ui_present_echo = 0;
         self.plate_present_echo = 0;
         self.force_next_copy = true;
         let ok = self.ensure_wgc_running();
@@ -405,6 +421,7 @@ impl DesktopCapture {
             wgc.pause();
         }
         self.self_present_echo = 0;
+        self.ui_present_echo = 0;
         self.plate_present_echo = 0;
         self.force_next_copy = true;
         self.strip_cache_stale = true;
@@ -580,28 +597,40 @@ impl DesktopCapture {
 
         let dirty = latest.dirty_regions();
         let force_copy = !self.has_frame || format_changed || self.force_next_copy;
+        let new_ui_echo = super::bridge::take_ui_present_echo();
+        if new_ui_echo > 0 {
+            self.ui_present_echo = self.ui_present_echo.saturating_add(new_ui_echo).min(4);
+        }
         let suppress_echo = self.self_present_echo > 0;
+        let suppress_ui_echo = self.ui_present_echo > 0;
         let suppress_plate_echo = self.plate_present_echo > 0;
         let plate_echo = plate_local.map(|r| (r, suppress_plate_echo));
-        let (bar_ext_dirty, saw_glass_bar, saw_plate_bar) = dirty_intersects_excluding_echo(
-            dirty,
-            bar_local,
-            (self.glass_local, suppress_echo),
-            plate_echo,
-        );
-        let (plate_ext_dirty, saw_glass_plate, saw_plate_plate) = match plate_local {
+        let (bar_ext_dirty, saw_glass_bar, saw_ui_bar, saw_plate_bar) =
+            dirty_intersects_excluding_echo(
+                dirty,
+                bar_local,
+                (self.glass_local, suppress_echo),
+                (self.ui_local, suppress_ui_echo),
+                plate_echo,
+            );
+        let (plate_ext_dirty, saw_glass_plate, saw_ui_plate, saw_plate_plate) = match plate_local {
             Some(rect) => dirty_intersects_excluding_echo(
                 dirty,
                 rect,
                 (self.glass_local, suppress_echo),
+                (self.ui_local, suppress_ui_echo),
                 plate_echo,
             ),
-            None => (false, false, false),
+            None => (false, false, false, false),
         };
         let saw_glass_echo = saw_glass_bar || saw_glass_plate;
+        let saw_ui_echo = saw_ui_bar || saw_ui_plate;
         let saw_plate_echo = saw_plate_bar || saw_plate_plate;
         if saw_glass_echo && self.self_present_echo > 0 {
             self.self_present_echo -= 1;
+        }
+        if saw_ui_echo && self.ui_present_echo > 0 {
+            self.ui_present_echo -= 1;
         }
         if saw_plate_echo && self.plate_present_echo > 0 {
             self.plate_present_echo -= 1;
@@ -622,6 +651,7 @@ impl DesktopCapture {
                 dirty,
                 strip_local,
                 (self.glass_local, suppress_echo),
+                (self.ui_local, suppress_ui_echo),
                 plate_echo,
             )
         };
