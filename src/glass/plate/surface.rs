@@ -278,8 +278,10 @@ impl GlassPlate {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                // Triple-buffered waitable DirectComposition FlipSequential swap chain paced
-                // strictly 1:1 with hardware VSync (`Present(1, 0)` + `SetMaximumFrameLatency(1)`).
+                // Triple-buffered waitable DirectComposition FlipSequential swap chain paired with
+                // `SetMaximumFrameLatency(2)` (matching `D3DGlassRenderer`) so DWM composition
+                // phase jitter during concurrent Dock/bar updates never stalls `wait_for_frame()`
+                // for 2 VBlanks (33ms).
                 BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -291,7 +293,7 @@ impl GlassPlate {
                 .context("menu plate swap chain")?;
             let waitable_obj = match swap_chain.cast::<IDXGISwapChain2>() {
                 Ok(sc2) => {
-                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let _ = sc2.SetMaximumFrameLatency(2);
                     sc2.GetFrameLatencyWaitableObject()
                 }
                 Err(_) => HANDLE::default(),

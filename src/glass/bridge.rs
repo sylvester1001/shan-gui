@@ -30,6 +30,8 @@ static BAR_OVERFLOW_HIT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BAR_OVERFLOW_HIT_X: AtomicU64 = AtomicU64::new(0);
 /// Packed physical screen Y span `(top << 32) | bottom` of the live protruding icon head rect.
 static BAR_OVERFLOW_HIT_Y: AtomicU64 = AtomicU64::new(0);
+/// Pending WGC dirty-rect self-echo budget bumped whenever GPUI renders `ui_hwnd`.
+static UI_PRESENT_ECHO: AtomicU8 = AtomicU8::new(0);
 
 /// Publishes the resolved glass theme to the D3D11 render thread and wakes it immediately.
 pub fn publish_theme(kind: GlassThemeKind) {
@@ -138,6 +140,20 @@ pub fn bar_overflow_hit_rect_phys() -> Option<PhysRect> {
         right,
         bottom,
     })
+}
+
+/// Records that GPUI is presenting a frame to `ui_hwnd` so WGC can recognize and drop
+/// DWM's dirty-region echo for the excluded `ui_hwnd` (including its top overflow band)
+/// instead of self-triggering redundant bar/plate DualKawase re-blurs on a static desktop.
+pub fn note_ui_present() {
+    let _ = UI_PRESENT_ECHO.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_add(1).min(4))
+    });
+}
+
+/// Drains pending `ui_hwnd` present notifications into the glass capture loop.
+pub fn take_ui_present_echo() -> u8 {
+    UI_PRESENT_ECHO.swap(0, Ordering::AcqRel)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -131,6 +131,12 @@ impl PlateLogic {
         }
     }
 
+    pub(super) fn step_motion_with_min_dt(&mut self, min_dt: f32) {
+        if let Some(req) = self.phase.request() {
+            self.motion.step_with_min_dt(req.scale, min_dt);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn step_motion_dt(&mut self, dt: f32) {
         if let Some(req) = self.phase.request() {

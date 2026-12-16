@@ -339,6 +339,7 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         renderer.context.clone(),
         renderer.output.clone(),
         glass_rect,
+        geom.ui_phys,
         capture_pad_phys,
     )?;
     let cap_rect = capture.capture_phys();
@@ -572,6 +573,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
         // Re-evaluate after `capture.update()` so if a fresh WGC frame just populated
         // `plate_sources`, the menu plate takes over VSync on this very frame.
+        // Snapshot waitable availability BEFORE `draw()` mutates `is_animating()` on the
+        // final frame of a transition so completing an animation never fires a redundant
+        // 16.67ms `wait_vblank_fallback()` stall.
+        let plate_had_waitable = (menu_plate.can_pace_vsync(&capture)
+            && menu_plate.has_waitable_object())
+            || (sub_plate.can_pace_vsync(&capture) && sub_plate.has_waitable_object())
+            || (settings_glass.can_pace_vsync() && settings_glass.has_waitable_object());
         let frame_clock = select_frame_clock(
             menu_plate.can_pace_vsync(&capture)
                 || sub_plate.can_pace_vsync(&capture)
@@ -628,7 +636,15 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
                 latency::record_present_wait(wait_started.elapsed(), present_ready);
             }
             if present_ready {
-                let (refreshed_bar, refreshed_plate) = capture.refresh_latest();
+                // Only re-drain WGC after `wait_for_frame` when we actually could have
+                // waited (`bar_wait_timeout > 0`). In `PlateVsync` (`bar_wait_timeout == 0`),
+                // `capture.update(0)` just drained WGC microseconds earlier; skipping the
+                // duplicate drain avoids redundant `Direct3D11CaptureFrame::Close()` syncs.
+                let (refreshed_bar, refreshed_plate) = if bar_wait_timeout > 0 {
+                    capture.refresh_latest()
+                } else {
+                    (false, false)
+                };
                 plate_refreshed = refreshed_plate;
                 // Re-query `capture.has_frame()` after `refresh_latest()` so if WGC's very
                 // first frame arrived during `wait_for_frame`, it is blurred and presented
@@ -728,17 +744,13 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         let any_plate_presented = plate_present_status == Some(PresentStatus::Presented)
             || sub_present_status == Some(PresentStatus::Presented)
             || settings_present_status == Some(PresentStatus::Presented);
-        let any_plate_waitable = (menu_plate.can_pace_vsync(&capture)
-            && menu_plate.has_waitable_object())
-            || (sub_plate.can_pace_vsync(&capture) && sub_plate.has_waitable_object())
-            || (settings_glass.can_pace_vsync() && settings_glass.has_waitable_object());
         let needs_vblank_fallback = match frame_clock {
             FrameClock::BarVsync => {
                 !should_render
                     || bar_present_status == Some(PresentStatus::Occluded)
                     || renderer.waitable_obj.is_invalid()
             }
-            FrameClock::PlateVsync => !any_plate_presented || !any_plate_waitable,
+            FrameClock::PlateVsync => !any_plate_presented || !plate_had_waitable,
             FrameClock::EventDriven => false,
         };
         if needs_vblank_fallback {

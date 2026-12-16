@@ -608,6 +608,7 @@ impl IslandUiView {
 
 impl Render for IslandUiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::glass::bridge::note_ui_present();
         let anim_now = Instant::now();
         let still_animating = self.drag_motion.tick(anim_now, self.scale_factor);
         let press_animating = self.tick_icon_press(anim_now);

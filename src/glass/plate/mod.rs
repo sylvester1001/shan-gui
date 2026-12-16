@@ -84,6 +84,7 @@ pub struct GlassPlate {
     blur: Option<DualKawaseBlur>,
     blur_dirty: bool,
     last_blur_radius: f32,
+    last_present_at: Option<std::time::Instant>,
 }
 
 impl Drop for GlassPlate {
@@ -133,6 +134,7 @@ impl GlassPlate {
             blur: None,
             blur_dirty: true,
             last_blur_radius: -1.0,
+            last_present_at: None,
         }
     }
 
@@ -438,6 +440,37 @@ impl GlassPlate {
                 }
             }
         }
+        let material = glass_params.resolve_menu_material(theme_kind, &request.material);
+        let radius = (material.blur_radius * request.scale.max(1.0)).max(1.0);
+        if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
+            self.blur_dirty = true;
+        }
+        // Run DualKawase blur BEFORE acquiring the DXGI VSync slot so all 6 blur passes
+        // complete on the GPU during the VBlank wait rather than eating into the tight
+        // post-VBlank present window.
+        let need_blur_now =
+            self.blur_dirty && !(self.logic.phase.is_closing() && !self.logic.motion.is_moving());
+        let blur_srv = {
+            let Some(blur) = self.blur.as_mut() else {
+                return None;
+            };
+            if need_blur_now {
+                if let Err(err) = blur.run(
+                    &sharp_tex,
+                    &sharp_srv,
+                    capture.tex_format(),
+                    &renderer.sampler_clamp,
+                    &renderer.blend_state,
+                    radius,
+                ) {
+                    log::warn!("menu plate blur pass failed: {err:?}");
+                } else {
+                    self.blur_dirty = false;
+                    self.last_blur_radius = radius;
+                }
+            }
+            blur.output_srv().clone()
+        };
         // Acquire the swap chain's DXGI VSync frame slot BEFORE stepping the spring so
         // every animated frame samples post-VBlank time and paces cleanly at hardware
         // refresh rate (60Hz–240Hz+) with zero desktop-wide `DwmFlush()` stalls.
@@ -450,7 +483,21 @@ impl GlassPlate {
             self.telemetry.record_busy();
             return None;
         }
-        self.logic.step_motion();
+        // With `SetMaximumFrameLatency(2)`, waking from idle lets frame 1 pre-fill the
+        // second flip-queue slot immediately (~0.5ms after frame 0) for VBlank 2. Advance
+        // that pre-fill frame by one hardware refresh period so VBlank 2 displays the next
+        // spring pose instead of duplicating frame 0.
+        let refresh_sec = renderer.refresh_period_sec();
+        let is_prefill = self.telemetry.has_presented()
+            && self.is_animating()
+            && self
+                .last_present_at
+                .is_some_and(|t| t.elapsed().as_secs_f32() < refresh_sec * 0.5);
+        if is_prefill {
+            self.logic.step_motion_with_min_dt(refresh_sec);
+        } else {
+            self.logic.step_motion();
+        }
         let frame = self.logic.motion.eval_frame(&request, self.logic.clock.value());
         let opacity = frame.plate_opacity;
         bridge::set_opacity_for(self.slot, self.logic.seen_generation, frame.content_opacity);
@@ -472,38 +519,13 @@ impl GlassPlate {
                     });
                 }
             }
+            self.last_present_at = Some(std::time::Instant::now());
             self.logic.mark_presented(0.0);
             if !self.logic.motion.is_moving() {
                 self.telemetry.finish();
             }
             return status;
         }
-        let material = glass_params.resolve_menu_material(theme_kind, &request.material);
-        let radius = (material.blur_radius * request.scale.max(1.0)).max(1.0);
-        if backdrop_updated || (radius - self.last_blur_radius).abs() > 0.05 {
-            self.blur_dirty = true;
-        }
-        let blur_srv = {
-            let Some(blur) = self.blur.as_mut() else {
-                return None;
-            };
-            if self.blur_dirty {
-                if let Err(err) = blur.run(
-                    &sharp_tex,
-                    &sharp_srv,
-                    capture.tex_format(),
-                    &renderer.sampler_clamp,
-                    &renderer.blend_state,
-                    radius,
-                ) {
-                    log::warn!("menu plate blur pass failed: {err:?}");
-                } else {
-                    self.blur_dirty = false;
-                    self.last_blur_radius = radius;
-                }
-            }
-            blur.output_srv().clone()
-        };
         let canvas_plate = self.logic.motion.canvas_plate;
         let clip_center_px = [
             frame.cur_box.cx - canvas_plate.left as f32,
@@ -560,7 +582,8 @@ impl GlassPlate {
             }
             Ok(outcome @ (PresentOutcome::Presented | PresentOutcome::Occluded)) => {
                 self.presents_in_gen = self.presents_in_gen.saturating_add(1);
-                self.telemetry.record_present();
+                self.last_present_at = Some(std::time::Instant::now());
+                self.telemetry.record_present(is_prefill);
                 if self.logged_present_gen != self.logic.seen_generation {
                     self.logged_present_gen = self.logic.seen_generation;
                     diag::trace("plate", || {
