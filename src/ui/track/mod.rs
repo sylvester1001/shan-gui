@@ -4,7 +4,7 @@ mod cards;
 mod drag_chrome;
 
 pub(in crate::ui) use cards::{
-    COMPACT_APP_ICON_SIZE, WaveIconPaint, WaveIndicatorPaint, WaveSlotBox,
+    COMPACT_APP_ICON_SIZE, WaveBadgePaint, WaveIconPaint, WaveIndicatorPaint, WaveSlotBox,
     adaptive_task_card_width, compact_pinned_icon_size,
 };
 
@@ -69,7 +69,7 @@ pub(in crate::ui) struct RenderedTrack {
     pub items: Vec<AnyElement>,
     pub applied_offsets: Vec<f32>,
     pub floating_overlay: Option<AnyElement>,
-    pub wave_badges: Vec<AnyElement>,
+    pub wave_badges: Vec<WaveBadgePaint>,
 }
 
 impl IslandUiView {

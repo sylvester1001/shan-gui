@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, BoxShadow, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseUpEvent, ParentElement, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, div, img, point, prelude::FluentBuilder, px, rgba,
 };
@@ -19,7 +19,11 @@ use crate::{
         tasks::{TaskAppGroup, TaskWindowItem, bundled_icon, load_picture, search_icon_png},
     },
     ui::{
-        IconPressKey, IslandUiView, SlotKey, components::tooltip::glass_tooltip_text,
+        IconPressKey, IslandUiView, SlotKey,
+        components::{
+            badge::{BADGE_BG, BADGE_RADIUS_DP, CachedCountBadge, cached_count_badge},
+            tooltip::glass_tooltip_text,
+        },
         typography::Typography,
     },
 };
@@ -78,6 +82,16 @@ pub(in crate::ui) struct WaveIndicatorPaint {
     pub height_log: f32,
     pub color: u32,
     pub glow_color: Option<u32>,
+}
+
+/// One borderless black rounded-rectangle multi-window count badge painted directly inside
+/// `wave_icons_canvas` locked to the exact physical top-right corner of its icon.
+#[derive(Clone)]
+pub(in crate::ui) struct WaveBadgePaint {
+    pub badge: CachedCountBadge,
+    pub icon_center_x: f32,
+    pub icon_bottom_y: f32,
+    pub icon_size_log: f32,
 }
 
 /// Resting icon size (logical dp) for a system or pinned item in compact/merged mode.
@@ -773,7 +787,7 @@ impl IslandUiView {
         wave: Option<WaveSlotBox>,
         wave_paints: Option<&mut Vec<WaveIconPaint>>,
         wave_indicators: Option<&mut Vec<WaveIndicatorPaint>>,
-        wave_badges: Option<&mut Vec<AnyElement>>,
+        wave_badges: Option<&mut Vec<WaveBadgePaint>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_multi = group.windows.len() > 1;
@@ -800,13 +814,11 @@ impl IslandUiView {
                 painted_in_canvas = true;
             }
         }
+        let non_wave_icon_sz = COMPACT_APP_ICON_SIZE * self.icon_press_scale_for_slot(&slot_key);
         let icon_el: Option<AnyElement> = if painted_in_canvas {
             None
         } else {
-            let sz = wave.map_or_else(
-                || COMPACT_APP_ICON_SIZE * self.icon_press_scale_for_slot(&slot_key),
-                |wb| wb.icon_size,
-            );
+            let sz = wave.map_or(non_wave_icon_sz, |wb| wb.icon_size);
             Some(self.render_app_icon(&group.icon, &group.label, sz))
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -924,29 +936,34 @@ impl IslandUiView {
             });
 
         if is_multi {
-            let badge_pill = div()
-                .px(px(3.5))
-                .rounded(px(5.0))
-                .bg(rgba(pal.badge_bg))
-                .border_1()
-                .border_color(rgba(pal.badge_border))
-                .text_color(rgba(pal.badge_text))
-                .text_size(px(9.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!("{win_count}"));
-            if let (Some(wb), Some(badges)) = (wave, wave_badges) {
-                let badge_right_x = wb.left_rel + wb.slot_w * 0.5 + wb.icon_size * 0.5;
-                let badge_left = (badge_right_x - 14.0).max(wb.left_rel);
-                badges.push(
-                    div()
-                        .absolute()
-                        .left(px(badge_left))
-                        .top(px((wb.icon_top - 1.0).max(0.0)))
-                        .child(badge_pill)
-                        .into_any_element(),
-                );
-            } else {
-                btn = btn.child(badge_pill.absolute().top(px(2.0)).right(px(2.0)));
+            let scale = self.scale_factor.max(1.0);
+            if let Some(badge) = cached_count_badge(win_count, scale) {
+                if let (Some(wb), Some(badges)) = (wave, wave_badges) {
+                    badges.push(WaveBadgePaint {
+                        badge,
+                        icon_center_x: wb.abs_center_x,
+                        icon_bottom_y: wb.abs_bottom_y,
+                        icon_size_log: wb.icon_size,
+                    });
+                } else {
+                    let w_log = badge.width_px as f32 / scale;
+                    let h_log = badge.height_px as f32 / scale;
+                    let icon_right = (side + non_wave_icon_sz) * 0.5;
+                    let icon_top = (side - non_wave_icon_sz) * 0.5;
+                    let left = (icon_right + 5.0 - w_log).min(side - w_log);
+                    let top = (icon_top - 4.0).max(0.0);
+                    btn = btn.child(
+                        div()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(w_log))
+                            .h(px(h_log))
+                            .rounded(px(BADGE_RADIUS_DP))
+                            .bg(rgba(BADGE_BG))
+                            .child(img(badge.glyph).w(px(w_log)).h(px(h_log))),
+                    );
+                }
             }
         }
 

@@ -1028,6 +1028,7 @@ impl Render for IslandUiView {
                 });
             }
 
+            let wave_badges = track.wave_badges;
             let wave_icons_canvas = canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
@@ -1044,6 +1045,25 @@ impl Render for IslandUiView {
                             p.image.clone(),
                             0,
                             false,
+                        );
+                    }
+                    for b in &wave_badges {
+                        let icon_w_phys = (b.icon_size_log * scale).round().max(1.0);
+                        let icon_x_phys = (b.icon_center_x * scale - icon_w_phys * 0.5).round();
+                        let icon_y_phys = (b.icon_bottom_y * scale - icon_w_phys).round();
+                        // Lock the rounded-rect badge's top-right corner strictly to the icon's
+                        // exact integer physical top-right corner (+5dp right, -4dp top).
+                        let bx_phys =
+                            (icon_x_phys + icon_w_phys + (5.0 * scale).round() - b.badge.width_px as f32)
+                                .round();
+                        let by_phys =
+                            (icon_y_phys - (4.0 * scale).round()).max((1.0 * scale).round());
+                        components::badge::paint_count_badge(
+                            window,
+                            bx_phys,
+                            by_phys,
+                            &b.badge,
+                            scale,
                         );
                     }
                     for ind in &wave_indicators {
@@ -1102,8 +1122,7 @@ impl Render for IslandUiView {
                 .children(sys_els)
                 .children(divider_el)
                 .children(track.items)
-                .child(wave_icons_canvas)
-                .children(track.wave_badges);
+                .child(wave_icons_canvas);
 
             // Match right-capsule inset to the exact physical right edge of `pill_publish`
             // (including odd-pixel parity!) so right-zone & clock/date stay locked to the pill.
