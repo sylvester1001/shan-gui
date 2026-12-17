@@ -195,6 +195,10 @@ impl IslandUiView {
         let btn = div()
             .id("btn-clock")
             .px(px(9.0))
+            // Pure cap-height digits (`19:19` / `12/16`) have no descenders, so the shared
+            // mixed-case baseline (`baseline - 0.28*em`) sits ~1.2dp high inside each line box.
+            // A small top padding shifts the centered stack down to exact visual symmetry.
+            .pt(px(2.5))
             .h(px(self.inner_item_height()))
             .rounded(px(self.inner_item_radius()))
             .hover(move |s| s.bg(hover_bg))
