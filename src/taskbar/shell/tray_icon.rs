@@ -41,7 +41,6 @@ use windows::{
 };
 
 use crate::{
-    config::BarConfig,
     glass::bridge,
     layout::PhysRect,
     taskbar::{menu::request_bar_settings_menu, popup::MenuAnchor},
@@ -297,9 +296,9 @@ fn open_tray_liquid_menu(tray_hwnd: HWND) {
         let _ = PostMessageW(Some(tray_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
 
-    let cfg = BarConfig::load_or_default(crate::paths::config_file_path());
+    let (font_preset, cjk_weight) = bridge::current_menu_font();
     let theme = bridge::current_theme();
-    let look = crate::theme::menu_look(cfg.font_preset, cfg.cjk_font_weight, theme);
+    let look = crate::theme::menu_look(font_preset, cjk_weight, theme);
     let takeover_active = super::shell_bar::is_takeover_active();
     let anchor = MenuAnchor {
         button: PhysRect {

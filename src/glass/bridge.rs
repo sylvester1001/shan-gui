@@ -12,10 +12,14 @@ use windows::Win32::{
     System::Threading::{CreateEventW, SetEvent},
 };
 
+use crate::config::UiFontPreset;
 use crate::layout::PhysRect;
 use crate::theme::{GlassThemeKind, Material};
 
 static BAR_THEME: AtomicU8 = AtomicU8::new(GlassThemeKind::DarkSmoked as u8);
+/// Packed menu typography cache `(cjk_weight << 16) | preset_id` so tray right-click menus
+/// never touch the filesystem on the interactive hot path.
+static MENU_FONT_PACKED: AtomicU32 = AtomicU32::new(400u32 << 16);
 /// Active glass bar width in physical pixels (`0` bits = full `bar_rect.width()`).
 static BAR_WIDTH_PHYS: AtomicU32 = AtomicU32::new(0);
 /// Packed physical screen X span `(left << 32) | right` of the active interactive pill
@@ -43,6 +47,41 @@ pub fn publish_theme(kind: GlassThemeKind) {
 
 pub fn current_theme() -> GlassThemeKind {
     GlassThemeKind::from_u8(BAR_THEME.load(Ordering::Acquire))
+}
+
+fn font_preset_to_u16(preset: UiFontPreset) -> u16 {
+    match preset {
+        UiFontPreset::Auto => 0,
+        UiFontPreset::GoogleSans => 1,
+        UiFontPreset::Inter => 2,
+        UiFontPreset::MiSans => 3,
+        UiFontPreset::NotoSansSC => 4,
+        UiFontPreset::System => 5,
+    }
+}
+
+fn font_preset_from_u16(raw: u16) -> UiFontPreset {
+    match raw {
+        1 => UiFontPreset::GoogleSans,
+        2 => UiFontPreset::Inter,
+        3 => UiFontPreset::MiSans,
+        4 => UiFontPreset::NotoSansSC,
+        5 => UiFontPreset::System,
+        _ => UiFontPreset::Auto,
+    }
+}
+
+/// Caches the active UI font preset & CJK weight in lock-free memory for zero-I/O tray menus.
+pub fn publish_menu_font(preset: UiFontPreset, cjk_weight: u16) {
+    let packed = ((cjk_weight as u32) << 16) | (font_preset_to_u16(preset) as u32);
+    MENU_FONT_PACKED.store(packed, Ordering::Release);
+}
+
+pub fn current_menu_font() -> (UiFontPreset, u16) {
+    let packed = MENU_FONT_PACKED.load(Ordering::Acquire);
+    let preset = font_preset_from_u16((packed & 0xffff) as u16);
+    let weight = (packed >> 16) as u16;
+    (preset, if weight == 0 { 400 } else { weight })
 }
 
 /// Publishes the active bar pill width (`width_phys`, `0.0` = full bar) and optional screen-X

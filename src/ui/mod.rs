@@ -159,6 +159,10 @@ impl IslandUiView {
         let initial_glass_theme =
             crate::theme::resolve_glass_theme(config_watcher.config().theme, light_theme);
         crate::glass::bridge::publish_theme(initial_glass_theme);
+        crate::glass::bridge::publish_menu_font(
+            config_watcher.config().font_preset,
+            config_watcher.config().cjk_font_weight,
+        );
         settings::sync_theme(
             crate::theme::resolve_settings_is_light(config_watcher.config().theme, light_theme),
             cx,

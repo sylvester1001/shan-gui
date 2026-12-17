@@ -27,10 +27,10 @@ use windows::{
                 ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
                 DispatchMessageW, GetMessageW, GetWindowRect, HTCAPTION, HTCLIENT, HTTRANSPARENT,
                 HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, MSG, PostMessageW,
-                RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+                RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
                 TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_SETCURSOR,
                 WM_WINDOWPOSCHANGED, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW,
@@ -200,6 +200,8 @@ struct SettingsModel {
     bg_dirty: bool,
     fg_rev: u64,
     fg_dirty: bool,
+    pending_bg: Option<SettingsOverlayBitmap>,
+    pending_fg: Option<SettingsOverlayBitmap>,
     last_theme_light: Option<bool>,
 }
 
@@ -216,7 +218,8 @@ impl SettingsModel {
         let toggles = build_toggles(&config, sys, autostart_enabled);
         let buttons = build_buttons(&config, sys);
 
-        Self {
+        let initial_light = bridge::current_theme().uses_dark_ink();
+        let mut model = Self {
             hwnd_raw: hwnd.0 as isize,
             scale,
             pad_phys,
@@ -233,12 +236,19 @@ impl SettingsModel {
             tracking_leave: false,
             animating: false,
             dirty: true,
-            bg_rev: 0,
-            bg_dirty: true,
-            fg_rev: 0,
-            fg_dirty: true,
-            last_theme_light: None,
-        }
+            bg_rev: 1,
+            bg_dirty: false,
+            fg_rev: 1,
+            fg_dirty: false,
+            pending_bg: None,
+            pending_fg: None,
+            last_theme_light: Some(initial_light),
+        };
+        // Pre-rasterize static DirectWrite text overlays on `glass-settings-host` before
+        // signaling the D3D11 glass thread so opening Settings never stalls the bar or menu.
+        model.pending_bg = Some(model.rasterize_static_bg(initial_light));
+        model.pending_fg = Some(model.rasterize_static_fg(initial_light));
+        model
     }
 
     fn hit_any_control(&self, lx: f32, ly: f32) -> bool {
@@ -854,18 +864,20 @@ pub(crate) fn step_settings_for_glass(
 
     let bg_bmp = if theme_changed || m.bg_dirty {
         m.bg_dirty = false;
+        m.pending_bg = None;
         m.bg_rev = m.bg_rev.wrapping_add(1).max(1);
         Some(m.rasterize_static_bg(is_light))
     } else {
-        None
+        m.pending_bg.take()
     };
 
     let fg_bmp = if m.fg_dirty {
         m.fg_dirty = false;
+        m.pending_fg = None;
         m.fg_rev = m.fg_rev.wrapping_add(1).max(1);
         Some(m.rasterize_static_fg(is_light))
     } else {
-        None
+        m.pending_fg.take()
     };
 
     let origin_phys = (m.pad_phys as f32, m.pad_phys as f32);
@@ -1008,6 +1020,49 @@ unsafe extern "system" fn host_wndproc(
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn hide_settings_window(hwnd: HWND) {
+    if let Ok(mut guard) = SETTINGS_MODEL.lock() {
+        if let Some(m) = guard.as_mut() {
+            m.tracking_leave = false;
+            m.cursor_local_log = [-1000.0, -1000.0];
+            for b in &mut m.buttons {
+                let _ = b.clear_hover();
+            }
+            m.animating = false;
+            m.dirty = false;
+        }
+    }
+    // Keep the persistent Settings HWND & DComp swap chain alive across hide/show
+    // (matching `GlassPlate` / `MAIN_HIT_HWND`) so closing Settings never triggers a
+    // synchronous DWM composition-tree teardown stall, and re-opening is instant.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    bridge::signal_menu();
+}
+
+fn spawn_autostart_write(enabled: bool) {
+    let _ = std::thread::Builder::new()
+        .name("autostart-reg-sync".into())
+        .spawn(move || {
+            if let Err(err) = crate::taskbar::shell::autostart::set_autostart_enabled(enabled) {
+                log::warn!("[settings] failed to update autostart={enabled}: {err:#}");
+                let actual = crate::taskbar::shell::autostart::is_autostart_enabled();
+                if let Ok(mut guard) = SETTINGS_MODEL.lock() {
+                    if let Some(m) = guard.as_mut() {
+                        m.autostart_enabled = actual;
+                        if let Some(t) = m.toggles.get_mut(TOGGLE_AUTOSTART_IDX) {
+                            t.set_checked_animated(actual);
+                        }
+                        m.animating = true;
+                        m.dirty = true;
+                    }
+                }
+                bridge::signal_menu();
+            }
+        });
 }
 
 fn open_or_focus_on_host_thread() {
@@ -1317,7 +1372,7 @@ unsafe extern "system" fn window_wndproc(
                 let _ = ReleaseCapture();
             }
             let (cx, cy) = lparam_to_client(lparam);
-            let (should_close, open_dir, open_github, woke) = {
+            let (should_close, open_dir, open_github, autostart_update, woke) = {
                 let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(m) = guard.as_mut() else {
                     return LRESULT(0);
@@ -1340,18 +1395,11 @@ unsafe extern "system" fn window_wndproc(
                     m.config.show_task_view_button = val;
                     m.save_config();
                 }
+                let mut autostart_update = None;
                 if let Some(val) = m.toggles[TOGGLE_AUTOSTART_IDX].on_pointer_up(lx) {
                     if m.autostart_enabled != val {
-                        match crate::taskbar::shell::autostart::set_autostart_enabled(val) {
-                            Ok(()) => {
-                                m.autostart_enabled = val;
-                            }
-                            Err(err) => {
-                                log::warn!("[settings] failed to update autostart={val}: {err:#}");
-                                m.toggles[TOGGLE_AUTOSTART_IDX]
-                                    .set_checked_animated(m.autostart_enabled);
-                            }
-                        }
+                        m.autostart_enabled = val;
+                        autostart_update = Some(val);
                     }
                 }
                 if let Some(val) = m
@@ -1402,8 +1450,11 @@ unsafe extern "system" fn window_wndproc(
 
                 m.animating = true;
                 m.dirty = true;
-                (should_close, open_dir, open_github, true)
+                (should_close, open_dir, open_github, autostart_update, true)
             };
+            if let Some(enabled) = autostart_update {
+                spawn_autostart_write(enabled);
+            }
             if open_dir {
                 open_config_directory();
             }
@@ -1411,18 +1462,14 @@ unsafe extern "system" fn window_wndproc(
                 open_github_repo();
             }
             if should_close {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                hide_settings_window(hwnd);
             } else if woke {
                 bridge::signal_menu();
             }
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            hide_settings_window(hwnd);
             LRESULT(0)
         }
         WM_MOVE | WM_WINDOWPOSCHANGED => {
@@ -1444,9 +1491,7 @@ unsafe extern "system" fn window_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            hide_settings_window(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
