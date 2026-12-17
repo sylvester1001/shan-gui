@@ -9,7 +9,10 @@
 //! - Live two-way binding to `config.toml` (theme, Search button, Task View button, Open Config
 //!   Folder, Reset to Defaults) at true 144Hz VSync with 0ms CPU overhead during animation.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use windows::{
     Win32::{
@@ -24,10 +27,10 @@ use windows::{
                 ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
                 DispatchMessageW, GetMessageW, GetWindowRect, HTCAPTION, HTCLIENT, HTTRANSPARENT,
                 HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, MSG, PostMessageW,
-                RegisterClassW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+                RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
                 TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_SETCURSOR,
                 WM_WINDOWPOSCHANGED, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW,
@@ -60,12 +63,12 @@ use crate::{
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
-const CONTENT_H_LOGICAL: f32 = 658.0;
+const CONTENT_H_LOGICAL: f32 = 692.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
 const TITLEBAR_DRAG_H: f32 = 64.0;
-const ROW_START_Y: f32 = 166.0;
-const ROW_STEP: f32 = 44.0;
+const ROW_START_Y: f32 = 162.0;
+const ROW_STEP: f32 = 42.0;
 const VK_ESCAPE: usize = 0x1B;
 const APP_VERSION: &str = env!("SHANGUI_VERSION");
 const GITHUB_URL: &str = "https://github.com/sylvester1001/shan-gui";
@@ -94,7 +97,8 @@ const BTN_OPEN_GITHUB: usize = 22;
 
 const TOGGLE_SEARCH_IDX: usize = 0;
 const TOGGLE_TASK_VIEW_IDX: usize = 1;
-const TOGGLE_DOCK_MAGNIFY_IDX: usize = 2;
+const TOGGLE_AUTOSTART_IDX: usize = 2;
+const TOGGLE_DOCK_MAGNIFY_IDX: usize = 3;
 
 #[derive(Clone, Copy)]
 struct TaskbarRowsLayout {
@@ -108,6 +112,7 @@ struct TaskbarRowsLayout {
     y_magnify_size: Option<f32>,
     row_count: usize,
     y_cfg_section: f32,
+    y_autostart: f32,
     y_actions: f32,
     y_about_section: f32,
 }
@@ -132,9 +137,10 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
     let y_magnify = show_magnify.then(&mut alloc_row);
     let y_magnify_size = (show_magnify && config.dock_magnify).then(&mut alloc_row);
     let rows_end = ROW_START_Y + next_idx as f32 * ROW_STEP;
-    let y_cfg_section = rows_end + 18.0;
-    let y_actions = y_cfg_section + 24.0;
-    let y_about_section = y_actions + 54.0;
+    let y_cfg_section = rows_end + 14.0;
+    let y_autostart = y_cfg_section + 18.0;
+    let y_actions = y_autostart + ROW_STEP + 10.0;
+    let y_about_section = y_actions + 48.0;
     TaskbarRowsLayout {
         is_dock,
         y_mode,
@@ -146,6 +152,7 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
         y_magnify_size,
         row_count: next_idx,
         y_cfg_section,
+        y_autostart,
         y_actions,
         y_about_section,
     }
@@ -153,6 +160,15 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static SETTINGS_MODEL: Mutex<Option<SettingsModel>> = Mutex::new(None);
+static FIRST_RUN_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn arm_first_run_open() {
+    FIRST_RUN_OPEN.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_first_run_open() -> bool {
+    FIRST_RUN_OPEN.swap(false, Ordering::AcqRel)
+}
 
 /// Lightweight metadata read by `SettingsGlass::begin_frame` without stepping springs.
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +188,7 @@ struct SettingsModel {
     plate: PhysRect,
     content: PhysRect,
     config: BarConfig,
+    autostart_enabled: bool,
     toggles: Vec<GlassToggle>,
     buttons: Vec<GlassButton>,
     cursor_local_log: [f32; 2],
@@ -183,6 +200,8 @@ struct SettingsModel {
     bg_dirty: bool,
     fg_rev: u64,
     fg_dirty: bool,
+    pending_bg: Option<SettingsOverlayBitmap>,
+    pending_fg: Option<SettingsOverlayBitmap>,
     last_theme_light: Option<bool>,
 }
 
@@ -193,12 +212,14 @@ impl SettingsModel {
         let content_w_phys = (CONTENT_W_LOGICAL * scale).round() as i32;
         let content_h_phys = (CONTENT_H_LOGICAL * scale).round() as i32;
         let config = BarConfig::load_or_default(crate::paths::config_file_path());
+        let autostart_enabled = crate::taskbar::shell::autostart::is_autostart_enabled();
 
         let sys = read_system_taskbar_settings();
-        let toggles = build_toggles(&config, sys);
+        let toggles = build_toggles(&config, sys, autostart_enabled);
         let buttons = build_buttons(&config, sys);
 
-        Self {
+        let initial_light = bridge::current_theme().uses_dark_ink();
+        let mut model = Self {
             hwnd_raw: hwnd.0 as isize,
             scale,
             pad_phys,
@@ -207,6 +228,7 @@ impl SettingsModel {
             plate,
             content,
             config,
+            autostart_enabled,
             toggles,
             buttons,
             cursor_local_log: [-1000.0, -1000.0],
@@ -214,12 +236,19 @@ impl SettingsModel {
             tracking_leave: false,
             animating: false,
             dirty: true,
-            bg_rev: 0,
-            bg_dirty: true,
-            fg_rev: 0,
-            fg_dirty: true,
-            last_theme_light: None,
-        }
+            bg_rev: 1,
+            bg_dirty: false,
+            fg_rev: 1,
+            fg_dirty: false,
+            pending_bg: None,
+            pending_fg: None,
+            last_theme_light: Some(initial_light),
+        };
+        // Pre-rasterize static DirectWrite text overlays on `glass-settings-host` before
+        // signaling the D3D11 glass thread so opening Settings never stalls the bar or menu.
+        model.pending_bg = Some(model.rasterize_static_bg(initial_light));
+        model.pending_fg = Some(model.rasterize_static_fg(initial_light));
+        model
     }
 
     fn hit_any_control(&self, lx: f32, ly: f32) -> bool {
@@ -263,7 +292,7 @@ impl SettingsModel {
 
     fn rebuild_mode_layout(&mut self) {
         let sys = read_system_taskbar_settings();
-        self.toggles = build_toggles(&self.config, sys);
+        self.toggles = build_toggles(&self.config, sys, self.autostart_enabled);
         self.buttons = build_buttons(&self.config, sys);
         self.bg_dirty = true;
         self.fg_dirty = true;
@@ -410,6 +439,16 @@ impl SettingsModel {
                 self.scale,
             );
         }
+        paint_divider(
+            &mut pixels,
+            w,
+            h,
+            MARGIN_X,
+            CONTENT_W_LOGICAL - MARGIN_X,
+            rows.y_autostart + ROW_STEP - 1.0,
+            divider_col,
+            self.scale,
+        );
 
         let row_label = |text: &str, y: f32, width: f32| UiLabelPaint {
             text: text.into(),
@@ -479,6 +518,7 @@ impl SettingsModel {
                 color: section_col,
                 centered: false,
             },
+            row_label("开机自启", rows.y_autostart, 320.0),
             // Section 4: 关于 (left-aligned with page axis, GitHub centered vertically on the right)
             UiLabelPaint {
                 text: "关于".into(),
@@ -491,7 +531,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "山鬼".into(),
-                rect: UiRect::new(MARGIN_X, rows.y_about_section + 24.0, 40.0, 20.0),
+                rect: UiRect::new(MARGIN_X, rows.y_about_section + 22.0, 40.0, 20.0),
                 font_px: 15.0,
                 latin_weight: 600,
                 cjk_weight: 600,
@@ -500,7 +540,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: APP_VERSION.into(),
-                rect: UiRect::new(MARGIN_X + 37.0, rows.y_about_section + 26.0, 120.0, 18.0),
+                rect: UiRect::new(MARGIN_X + 37.0, rows.y_about_section + 24.0, 120.0, 18.0),
                 font_px: 11.5,
                 latin_weight: 500,
                 cjk_weight: 400,
@@ -509,8 +549,17 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "「表独立兮山之上，云容容兮而在下」".into(),
-                rect: UiRect::new(MARGIN_X - 5.0, rows.y_about_section + 48.0, 310.0, 18.0),
+                rect: UiRect::new(MARGIN_X - 5.0, rows.y_about_section + 44.0, 310.0, 18.0),
                 font_px: 12.5,
+                latin_weight: 400,
+                cjk_weight: 400,
+                color: section_col,
+                centered: false,
+            },
+            UiLabelPaint {
+                text: "关闭后可随时从系统托盘（^）打开设置".into(),
+                rect: UiRect::new(MARGIN_X, rows.y_about_section + 68.0, 360.0, 16.0),
+                font_px: 11.5,
                 latin_weight: 400,
                 cjk_weight: 400,
                 color: section_col,
@@ -544,7 +593,11 @@ impl SettingsModel {
     }
 }
 
-fn build_toggles(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassToggle> {
+fn build_toggles(
+    config: &BarConfig,
+    sys: SystemTaskbarSettings,
+    autostart_enabled: bool,
+) -> Vec<GlassToggle> {
     let rows = compute_taskbar_rows(config, sys);
     let toggle_x = CONTENT_W_LOGICAL - MARGIN_X - TOGGLE_TRACK_W;
     let pad_y = (ROW_STEP - 1.0 - TOGGLE_TRACK_H) * 0.5;
@@ -555,6 +608,7 @@ fn build_toggles(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassTog
             rows.y_task_view + pad_y,
             config.show_task_view_button,
         ),
+        GlassToggle::new(toggle_x, rows.y_autostart + pad_y, autostart_enabled),
     ];
     if let Some(y_mag) = rows.y_magnify {
         list.push(GlassToggle::new(
@@ -739,7 +793,7 @@ fn build_buttons(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassBut
         // Section 4: About — GitHub button right-aligned, vertically centered with the two-line block
         GlassButton::new(
             BTN_OPEN_GITHUB,
-            UiRect::new(right_edge - 82.0, rows.y_about_section + 30.0, 82.0, 32.0),
+            UiRect::new(right_edge - 82.0, rows.y_about_section + 26.0, 82.0, 32.0),
             "GitHub",
             GlassButtonTone::Neutral,
         ),
@@ -810,18 +864,20 @@ pub(crate) fn step_settings_for_glass(
 
     let bg_bmp = if theme_changed || m.bg_dirty {
         m.bg_dirty = false;
+        m.pending_bg = None;
         m.bg_rev = m.bg_rev.wrapping_add(1).max(1);
         Some(m.rasterize_static_bg(is_light))
     } else {
-        None
+        m.pending_bg.take()
     };
 
     let fg_bmp = if m.fg_dirty {
         m.fg_dirty = false;
+        m.pending_fg = None;
         m.fg_rev = m.fg_rev.wrapping_add(1).max(1);
         Some(m.rasterize_static_fg(is_light))
     } else {
-        None
+        m.pending_fg.take()
     };
 
     let origin_phys = (m.pad_phys as f32, m.pad_phys as f32);
@@ -872,6 +928,11 @@ pub(super) fn sync_theme(_is_light: bool, _cx: &mut gpui::App) {
 
 /// Opens the native Settings window, or restores and focuses it if already open.
 pub(super) fn open_or_focus(_cx: &mut gpui::App) {
+    open_or_focus_any_thread();
+}
+
+/// Thread-safe entry point used by the system tray icon, first-run onboarding, and bar menu.
+pub(crate) fn open_or_focus_any_thread() {
     let Some(host) = ensure_host_hwnd() else {
         return;
     };
@@ -961,6 +1022,49 @@ unsafe extern "system" fn host_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn hide_settings_window(hwnd: HWND) {
+    if let Ok(mut guard) = SETTINGS_MODEL.lock() {
+        if let Some(m) = guard.as_mut() {
+            m.tracking_leave = false;
+            m.cursor_local_log = [-1000.0, -1000.0];
+            for b in &mut m.buttons {
+                let _ = b.clear_hover();
+            }
+            m.animating = false;
+            m.dirty = false;
+        }
+    }
+    // Keep the persistent Settings HWND & DComp swap chain alive across hide/show
+    // (matching `GlassPlate` / `MAIN_HIT_HWND`) so closing Settings never triggers a
+    // synchronous DWM composition-tree teardown stall, and re-opening is instant.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    bridge::signal_menu();
+}
+
+fn spawn_autostart_write(enabled: bool) {
+    let _ = std::thread::Builder::new()
+        .name("autostart-reg-sync".into())
+        .spawn(move || {
+            if let Err(err) = crate::taskbar::shell::autostart::set_autostart_enabled(enabled) {
+                log::warn!("[settings] failed to update autostart={enabled}: {err:#}");
+                let actual = crate::taskbar::shell::autostart::is_autostart_enabled();
+                if let Ok(mut guard) = SETTINGS_MODEL.lock() {
+                    if let Some(m) = guard.as_mut() {
+                        m.autostart_enabled = actual;
+                        if let Some(t) = m.toggles.get_mut(TOGGLE_AUTOSTART_IDX) {
+                            t.set_checked_animated(actual);
+                        }
+                        m.animating = true;
+                        m.dirty = true;
+                    }
+                }
+                bridge::signal_menu();
+            }
+        });
+}
+
 fn open_or_focus_on_host_thread() {
     let existing = {
         let guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,8 +1083,16 @@ fn open_or_focus_on_host_thread() {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = SetForegroundWindow(hwnd);
         }
+        let live_autostart = crate::taskbar::shell::autostart::is_autostart_enabled();
         if let Ok(mut guard) = SETTINGS_MODEL.lock() {
             if let Some(m) = guard.as_mut() {
+                if m.autostart_enabled != live_autostart {
+                    m.autostart_enabled = live_autostart;
+                    if let Some(t) = m.toggles.get_mut(TOGGLE_AUTOSTART_IDX) {
+                        t.set_checked_animated(live_autostart);
+                    }
+                    m.animating = true;
+                }
                 m.dirty = true;
             }
         }
@@ -1260,7 +1372,7 @@ unsafe extern "system" fn window_wndproc(
                 let _ = ReleaseCapture();
             }
             let (cx, cy) = lparam_to_client(lparam);
-            let (should_close, open_dir, open_github, woke) = {
+            let (should_close, open_dir, open_github, autostart_update, woke) = {
                 let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(m) = guard.as_mut() else {
                     return LRESULT(0);
@@ -1283,6 +1395,13 @@ unsafe extern "system" fn window_wndproc(
                     m.config.show_task_view_button = val;
                     m.save_config();
                 }
+                let mut autostart_update = None;
+                if let Some(val) = m.toggles[TOGGLE_AUTOSTART_IDX].on_pointer_up(lx) {
+                    if m.autostart_enabled != val {
+                        m.autostart_enabled = val;
+                        autostart_update = Some(val);
+                    }
+                }
                 if let Some(val) = m
                     .toggles
                     .get_mut(TOGGLE_DOCK_MAGNIFY_IDX)
@@ -1291,9 +1410,12 @@ unsafe extern "system" fn window_wndproc(
                     if m.config.dock_magnify != val {
                         m.config.dock_magnify = val;
                         m.save_config();
-                        // Rebuild buttons & background so the `放大尺寸` row appears/hides immediately
-                        // while preserving the toggle's live spring animation in place.
+                        // Rebuild buttons & reposition the autostart toggle so the `放大尺寸`
+                        // row appears/hides immediately while preserving live toggle springs.
                         let sys = read_system_taskbar_settings();
+                        let rows = compute_taskbar_rows(&m.config, sys);
+                        let pad_y = (ROW_STEP - 1.0 - TOGGLE_TRACK_H) * 0.5;
+                        m.toggles[TOGGLE_AUTOSTART_IDX].rect.y = rows.y_autostart + pad_y;
                         m.buttons = build_buttons(&m.config, sys);
                         m.bg_dirty = true;
                         m.fg_dirty = true;
@@ -1328,8 +1450,11 @@ unsafe extern "system" fn window_wndproc(
 
                 m.animating = true;
                 m.dirty = true;
-                (should_close, open_dir, open_github, true)
+                (should_close, open_dir, open_github, autostart_update, true)
             };
+            if let Some(enabled) = autostart_update {
+                spawn_autostart_write(enabled);
+            }
             if open_dir {
                 open_config_directory();
             }
@@ -1337,18 +1462,14 @@ unsafe extern "system" fn window_wndproc(
                 open_github_repo();
             }
             if should_close {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                hide_settings_window(hwnd);
             } else if woke {
                 bridge::signal_menu();
             }
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            hide_settings_window(hwnd);
             LRESULT(0)
         }
         WM_MOVE | WM_WINDOWPOSCHANGED => {
@@ -1370,9 +1491,7 @@ unsafe extern "system" fn window_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            hide_settings_window(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

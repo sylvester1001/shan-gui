@@ -56,11 +56,21 @@ fn main() {
 
     enable_per_monitor_dpi_v2();
 
+    // Prevent multiple ShanGui taskbar instances from fighting over takeover/workarea.
+    let Some(_single_instance) = taskbar::shell::autostart::acquire_single_instance() else {
+        log::info!("Another ShanGui instance is already running; exiting.");
+        return;
+    };
+
     // Heal any leftover native-taskbar takeover from a previous hard exit before reading
     // desktop geometry so work area and display metrics start from a clean baseline.
     taskbar::shell::restore::restore_if_stale_owner_exited();
 
-    let bar_config = BarConfig::load_or_init(paths::config_file_path());
+    let (bar_config, is_first_run) = BarConfig::load_or_init_with_status(paths::config_file_path());
+    taskbar::shell::autostart::sync_autostart_exe_path_if_enabled();
+    if is_first_run {
+        ui::settings::arm_first_run_open();
+    }
     let bar_layout = BarLayout::from_config(&bar_config);
     let geom = resolve_geometry(&bar_layout, &bar_config);
     let _takeover_guard = ShellTakeoverGuard;
@@ -86,6 +96,7 @@ fn main() {
             .expect("Failed to open Stage 1 GPUI UI window");
         });
 
+    taskbar::shell::tray_icon::shutdown_tray_icon();
     restore_native_taskbar();
 }
 

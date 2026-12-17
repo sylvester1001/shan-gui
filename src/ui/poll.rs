@@ -46,6 +46,7 @@ impl IslandUiView {
                 crate::taskbar::shell::shell_bar::takeover_bottom_taskbar(wa);
             }
             start_status_sampler(ui_hwnd_raw);
+            crate::taskbar::shell::tray_icon::spawn_tray_icon_once();
             crate::taskbar::shell::tray_probe::spawn_tray_probe_once();
             crate::taskbar::jumplist::warm_aumid_index_async();
             crate::taskbar::menu::warm_host_async();
@@ -57,6 +58,9 @@ impl IslandUiView {
             });
             Timer::after(Duration::from_millis(600)).await;
             crate::taskbar::fullscreen::force_finish_startup_uncloak();
+            if settings::take_first_run_open() {
+                settings::open_or_focus_any_thread();
+            }
         })
         .detach();
     }
@@ -76,7 +80,12 @@ impl IslandUiView {
                         let cfg_changed = view.config_watcher.reload_from_disk();
                         let theme_changed = view.sync_theme_state();
                         if cfg_changed {
-                            view.pinned = items_for_config(view.config_watcher.config());
+                            let cfg = view.config_watcher.config();
+                            crate::glass::bridge::publish_menu_font(
+                                cfg.font_preset,
+                                cfg.cjk_font_weight,
+                            );
+                            view.pinned = items_for_config(cfg);
                         }
                         if theme_changed && preview::is_open() {
                             preview::sync_live(&view.windows, view.menu_look());
@@ -164,6 +173,7 @@ impl IslandUiView {
                         }
                         let actions = take_bar_menu_actions();
                         if actions.quit {
+                            crate::taskbar::shell::tray_icon::shutdown_tray_icon();
                             crate::taskbar::shell::shell_bar::restore_native_taskbar();
                             cx.quit();
                             return;
@@ -173,7 +183,12 @@ impl IslandUiView {
                             crate::taskbar::shell::shell_bar::toggle_takeover(view.target_workarea);
                         }
                         if cfg_changed {
-                            view.pinned = items_for_config(view.config_watcher.config());
+                            let cfg = view.config_watcher.config();
+                            crate::glass::bridge::publish_menu_font(
+                                cfg.font_preset,
+                                cfg.cjk_font_weight,
+                            );
+                            view.pinned = items_for_config(cfg);
                         }
                         let sys_changed = view.refresh_system_status();
                         let win_changed = view.refresh_windows();

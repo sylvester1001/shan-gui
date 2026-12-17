@@ -316,6 +316,9 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         log::warn!("glass submenu plate precreate failed: {err:#}");
     }
     let mut settings_glass = SettingsGlass::new();
+    if let Err(err) = settings_glass.precreate(&renderer) {
+        log::warn!("settings glass pipeline precreate failed: {err:#}");
+    }
 
     let mut click_fx = match fx::ClickFxEngine::new(&renderer.device, &renderer.context) {
         Ok(engine) => Some(engine),
@@ -734,7 +737,10 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
         if settings_glass.visible()
             && (settings_style_updated || settings_glass.needs_redraw())
         {
-            settings_present_status = settings_glass.draw(&renderer, theme_kind);
+            let popup_presented = plate_present_status == Some(PresentStatus::Presented)
+                || sub_present_status == Some(PresentStatus::Presented);
+            settings_present_status =
+                settings_glass.draw(&renderer, theme_kind, !popup_presented);
         }
 
         // State-driven VBlank fallback (symmetric across `BarVsync` and `PlateVsync`):

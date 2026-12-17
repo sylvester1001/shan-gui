@@ -1,7 +1,7 @@
 //! Single-HWND 4-pass D3D11 + DirectComposition renderer for the Settings window.
 //!
 //! Renders directly onto the Settings window's own `HWND` with a DXGI waitable swap chain
-//! (`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, `SetMaximumFrameLatency(1)`):
+//! (`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, `SetMaximumFrameLatency(2)`):
 //! - Pass 1:  Pure solid Apple canvas (`kind=4` Obsidian Dark / Alabaster Light + 1px rim + shadow) -> `window_rt`
 //! - Pass 2a: Static typography & 1px hairlines (`bg_overlay`, rasterized once on open/theme) -> `window_rt`
 //! - Pass 2b: GPU Toggle tracks (`kind=3`) -> `window_rt`
@@ -254,6 +254,7 @@ pub struct SettingsGlass {
     dirty: bool,
     hidden_for_minimize: bool,
     last_step: Option<Instant>,
+    last_present_at: Option<Instant>,
 }
 
 impl Drop for SettingsGlass {
@@ -285,7 +286,17 @@ impl SettingsGlass {
             dirty: false,
             hidden_for_minimize: false,
             last_step: None,
+            last_present_at: None,
         }
+    }
+
+    /// Pre-loads the Settings GPU shaders & constant buffers at startup (matching
+    /// `GlassPlate::precreate`) so the first open never stalls the shared glass thread.
+    pub fn precreate(&mut self, renderer: &D3DGlassRenderer) -> Result<()> {
+        if self.pipeline.is_none() {
+            self.pipeline = Some(ControlsPipeline::new(&renderer.device)?);
+        }
+        Ok(())
     }
 
     fn close_waitable(&mut self) {
@@ -446,6 +457,7 @@ impl SettingsGlass {
         self.dirty = false;
         self.hidden_for_minimize = false;
         self.last_step = None;
+        self.last_present_at = None;
     }
 
     fn rebuild_surfaces(
@@ -488,7 +500,10 @@ impl SettingsGlass {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                // Triple-buffered waitable FlipSequential swap chain paired with
+                // `SetMaximumFrameLatency(2)` (matching `D3DGlassRenderer` and `GlassPlate`)
+                // so DWM composition phase jitter never stalls animations for 2 VBlanks.
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -498,7 +513,7 @@ impl SettingsGlass {
                 .CreateSwapChainForComposition(device, &desc, None)
                 .context("settings swap chain")?;
             let waitable_obj = if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
-                let _ = sc2.SetMaximumFrameLatency(1);
+                let _ = sc2.SetMaximumFrameLatency(2);
                 sc2.GetFrameLatencyWaitableObject()
             } else {
                 HANDLE::default()
@@ -567,34 +582,54 @@ impl SettingsGlass {
         &mut self,
         renderer: &D3DGlassRenderer,
         theme_kind: GlassThemeKind,
+        pace_vsync: bool,
     ) -> Option<PresentStatus> {
         if !self.ready_to_draw() {
             return None;
         }
 
-        // Lock 1:1 to hardware VBlank via the swap chain's waitable frame-latency object.
-        let wait_ms = renderer.frame_wait_timeout_ms();
+        // Preserve the glass loop's single-VSync-owner invariant: only block on our
+        // waitable semaphore and use `Present(1, 0)` when no popup `GlassPlate` already
+        // paced VSync on this iteration. Otherwise stay non-blocking (`wait = 0`,
+        // `Present(0, 0)`) so menu open/close never pays a double 33ms VBlank wait.
+        let wait_ms = if pace_vsync {
+            renderer.frame_wait_timeout_ms()
+        } else {
+            0
+        };
         if !self.wait_for_frame(wait_ms) {
             return None;
         }
 
         // Step springs right after hardware VSync so every presented frame has exact dt.
+        // When waking from idle on a latency-2 swap chain, advance the immediate slot-2
+        // pre-fill frame by one hardware refresh period so VBlank 2 never duplicates frame 0.
         let now = Instant::now();
-        let dt = self
+        let refresh_sec = renderer.refresh_period_sec();
+        let is_prefill = pace_vsync
+            && self.is_animating()
+            && self
+                .last_present_at
+                .is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() < refresh_sec * 0.5);
+        let raw_dt = self
             .last_step
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.033))
-            .unwrap_or(1.0 / 144.0);
+            .unwrap_or(refresh_sec.clamp(0.004, 0.017));
+        let dt = if is_prefill {
+            raw_dt.max(refresh_sec)
+        } else {
+            raw_dt
+        };
         let Some((frame, bg_bmp, fg_bmp)) = step_settings_for_glass(dt, theme_kind) else {
             self.teardown(renderer);
             return None;
         };
-        let was_animating = self.active_meta.is_some_and(|m| m.animating);
         self.last_step = if frame.animating { Some(now) } else { None };
         if let Some(meta) = self.active_meta.as_mut() {
             meta.animating = frame.animating;
             meta.dirty = false;
         }
-        let sync_interval = if was_animating || frame.animating { 1 } else { 0 };
+        let sync_interval = if pace_vsync { 1 } else { 0 };
 
         if let Some(bg) = bg_bmp {
             if let Err(err) =
@@ -759,7 +794,7 @@ impl SettingsGlass {
             }
 
             let hr = swap_chain.Present(sync_interval, DXGI_PRESENT(0));
-            let _ = renderer._comp_device.Commit();
+            self.last_present_at = Some(Instant::now());
             self.dirty = false;
             Some(if hr == DXGI_STATUS_OCCLUDED {
                 PresentStatus::Occluded
