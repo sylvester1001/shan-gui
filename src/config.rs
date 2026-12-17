@@ -203,17 +203,18 @@ impl Default for BarConfig {
 }
 
 impl BarConfig {
-    /// Loads the config from `path`. When the file does not exist yet, writes a complete
-    /// default config atomically so users have an editable baseline on first run.
+    /// Loads the config from `path`, returning `(config, is_first_run)`.
+    /// When the file does not exist yet, writes a complete default config atomically so
+    /// users have an editable baseline on first run and returns `is_first_run = true`.
     /// Existing files with read or parse errors are never overwritten.
-    pub fn load_or_init(path: impl AsRef<Path>) -> Self {
+    pub fn load_or_init_with_status(path: impl AsRef<Path>) -> (Self, bool) {
         let path = path.as_ref();
         match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<BarConfig>(&text) {
-                Ok(cfg) => cfg,
+                Ok(cfg) => (cfg, false),
                 Err(err) => {
                     log::warn!("Invalid TOML in {:?} (using defaults): {err}", path);
-                    Self::default()
+                    (Self::default(), false)
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -223,11 +224,11 @@ impl BarConfig {
                 } else {
                     log::info!("Initialized default config at {:?}", path);
                 }
-                cfg
+                (cfg, true)
             }
             Err(err) => {
                 log::warn!("Failed to read {:?} (using defaults): {err}", path);
-                Self::default()
+                (Self::default(), false)
             }
         }
     }
@@ -592,9 +593,14 @@ flush_bottom_left = false
         let path = base.join("config.toml");
         let _ = std::fs::remove_dir_all(&base);
 
-        let loaded = BarConfig::load_or_init(&path);
+        let (loaded, first_run) = BarConfig::load_or_init_with_status(&path);
         assert_eq!(loaded, BarConfig::default());
+        assert!(first_run, "missing config.toml should report first_run = true");
         assert!(path.exists(), "load_or_init should create config.toml on first run");
+
+        let (loaded_again, second_run) = BarConfig::load_or_init_with_status(&path);
+        assert_eq!(loaded_again, BarConfig::default());
+        assert!(!second_run, "existing config.toml should report first_run = false");
 
         let raw = std::fs::read_to_string(&path).unwrap();
         let reparsed: BarConfig = toml::from_str(&raw).unwrap();
@@ -615,7 +621,8 @@ flush_bottom_left = false
         let broken = "theme = [invalid\n";
         std::fs::write(&path, broken).unwrap();
 
-        let loaded = BarConfig::load_or_init(&path);
+        let (loaded, first_run) = BarConfig::load_or_init_with_status(&path);
+        assert!(!first_run);
         assert_eq!(loaded, BarConfig::default());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
 

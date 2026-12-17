@@ -9,7 +9,10 @@
 //! - Live two-way binding to `config.toml` (theme, Search button, Task View button, Open Config
 //!   Folder, Reset to Defaults) at true 144Hz VSync with 0ms CPU overhead during animation.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use windows::{
     Win32::{
@@ -60,12 +63,12 @@ use crate::{
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
-const CONTENT_H_LOGICAL: f32 = 658.0;
+const CONTENT_H_LOGICAL: f32 = 692.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
 const TITLEBAR_DRAG_H: f32 = 64.0;
-const ROW_START_Y: f32 = 166.0;
-const ROW_STEP: f32 = 44.0;
+const ROW_START_Y: f32 = 162.0;
+const ROW_STEP: f32 = 42.0;
 const VK_ESCAPE: usize = 0x1B;
 const APP_VERSION: &str = env!("SHANGUI_VERSION");
 const GITHUB_URL: &str = "https://github.com/sylvester1001/shan-gui";
@@ -94,7 +97,8 @@ const BTN_OPEN_GITHUB: usize = 22;
 
 const TOGGLE_SEARCH_IDX: usize = 0;
 const TOGGLE_TASK_VIEW_IDX: usize = 1;
-const TOGGLE_DOCK_MAGNIFY_IDX: usize = 2;
+const TOGGLE_AUTOSTART_IDX: usize = 2;
+const TOGGLE_DOCK_MAGNIFY_IDX: usize = 3;
 
 #[derive(Clone, Copy)]
 struct TaskbarRowsLayout {
@@ -108,6 +112,7 @@ struct TaskbarRowsLayout {
     y_magnify_size: Option<f32>,
     row_count: usize,
     y_cfg_section: f32,
+    y_autostart: f32,
     y_actions: f32,
     y_about_section: f32,
 }
@@ -132,9 +137,10 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
     let y_magnify = show_magnify.then(&mut alloc_row);
     let y_magnify_size = (show_magnify && config.dock_magnify).then(&mut alloc_row);
     let rows_end = ROW_START_Y + next_idx as f32 * ROW_STEP;
-    let y_cfg_section = rows_end + 18.0;
-    let y_actions = y_cfg_section + 24.0;
-    let y_about_section = y_actions + 54.0;
+    let y_cfg_section = rows_end + 14.0;
+    let y_autostart = y_cfg_section + 18.0;
+    let y_actions = y_autostart + ROW_STEP + 10.0;
+    let y_about_section = y_actions + 48.0;
     TaskbarRowsLayout {
         is_dock,
         y_mode,
@@ -146,6 +152,7 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
         y_magnify_size,
         row_count: next_idx,
         y_cfg_section,
+        y_autostart,
         y_actions,
         y_about_section,
     }
@@ -153,6 +160,15 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static SETTINGS_MODEL: Mutex<Option<SettingsModel>> = Mutex::new(None);
+static FIRST_RUN_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn arm_first_run_open() {
+    FIRST_RUN_OPEN.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_first_run_open() -> bool {
+    FIRST_RUN_OPEN.swap(false, Ordering::AcqRel)
+}
 
 /// Lightweight metadata read by `SettingsGlass::begin_frame` without stepping springs.
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +188,7 @@ struct SettingsModel {
     plate: PhysRect,
     content: PhysRect,
     config: BarConfig,
+    autostart_enabled: bool,
     toggles: Vec<GlassToggle>,
     buttons: Vec<GlassButton>,
     cursor_local_log: [f32; 2],
@@ -193,9 +210,10 @@ impl SettingsModel {
         let content_w_phys = (CONTENT_W_LOGICAL * scale).round() as i32;
         let content_h_phys = (CONTENT_H_LOGICAL * scale).round() as i32;
         let config = BarConfig::load_or_default(crate::paths::config_file_path());
+        let autostart_enabled = crate::taskbar::shell::autostart::is_autostart_enabled();
 
         let sys = read_system_taskbar_settings();
-        let toggles = build_toggles(&config, sys);
+        let toggles = build_toggles(&config, sys, autostart_enabled);
         let buttons = build_buttons(&config, sys);
 
         Self {
@@ -207,6 +225,7 @@ impl SettingsModel {
             plate,
             content,
             config,
+            autostart_enabled,
             toggles,
             buttons,
             cursor_local_log: [-1000.0, -1000.0],
@@ -263,7 +282,7 @@ impl SettingsModel {
 
     fn rebuild_mode_layout(&mut self) {
         let sys = read_system_taskbar_settings();
-        self.toggles = build_toggles(&self.config, sys);
+        self.toggles = build_toggles(&self.config, sys, self.autostart_enabled);
         self.buttons = build_buttons(&self.config, sys);
         self.bg_dirty = true;
         self.fg_dirty = true;
@@ -410,6 +429,16 @@ impl SettingsModel {
                 self.scale,
             );
         }
+        paint_divider(
+            &mut pixels,
+            w,
+            h,
+            MARGIN_X,
+            CONTENT_W_LOGICAL - MARGIN_X,
+            rows.y_autostart + ROW_STEP - 1.0,
+            divider_col,
+            self.scale,
+        );
 
         let row_label = |text: &str, y: f32, width: f32| UiLabelPaint {
             text: text.into(),
@@ -479,6 +508,7 @@ impl SettingsModel {
                 color: section_col,
                 centered: false,
             },
+            row_label("开机自启", rows.y_autostart, 320.0),
             // Section 4: 关于 (left-aligned with page axis, GitHub centered vertically on the right)
             UiLabelPaint {
                 text: "关于".into(),
@@ -491,7 +521,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "山鬼".into(),
-                rect: UiRect::new(MARGIN_X, rows.y_about_section + 24.0, 40.0, 20.0),
+                rect: UiRect::new(MARGIN_X, rows.y_about_section + 22.0, 40.0, 20.0),
                 font_px: 15.0,
                 latin_weight: 600,
                 cjk_weight: 600,
@@ -500,7 +530,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: APP_VERSION.into(),
-                rect: UiRect::new(MARGIN_X + 37.0, rows.y_about_section + 26.0, 120.0, 18.0),
+                rect: UiRect::new(MARGIN_X + 37.0, rows.y_about_section + 24.0, 120.0, 18.0),
                 font_px: 11.5,
                 latin_weight: 500,
                 cjk_weight: 400,
@@ -509,8 +539,17 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "「表独立兮山之上，云容容兮而在下」".into(),
-                rect: UiRect::new(MARGIN_X - 5.0, rows.y_about_section + 48.0, 310.0, 18.0),
+                rect: UiRect::new(MARGIN_X - 5.0, rows.y_about_section + 44.0, 310.0, 18.0),
                 font_px: 12.5,
+                latin_weight: 400,
+                cjk_weight: 400,
+                color: section_col,
+                centered: false,
+            },
+            UiLabelPaint {
+                text: "关闭后可随时从系统托盘（^）打开设置".into(),
+                rect: UiRect::new(MARGIN_X, rows.y_about_section + 68.0, 360.0, 16.0),
+                font_px: 11.5,
                 latin_weight: 400,
                 cjk_weight: 400,
                 color: section_col,
@@ -544,7 +583,11 @@ impl SettingsModel {
     }
 }
 
-fn build_toggles(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassToggle> {
+fn build_toggles(
+    config: &BarConfig,
+    sys: SystemTaskbarSettings,
+    autostart_enabled: bool,
+) -> Vec<GlassToggle> {
     let rows = compute_taskbar_rows(config, sys);
     let toggle_x = CONTENT_W_LOGICAL - MARGIN_X - TOGGLE_TRACK_W;
     let pad_y = (ROW_STEP - 1.0 - TOGGLE_TRACK_H) * 0.5;
@@ -555,6 +598,7 @@ fn build_toggles(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassTog
             rows.y_task_view + pad_y,
             config.show_task_view_button,
         ),
+        GlassToggle::new(toggle_x, rows.y_autostart + pad_y, autostart_enabled),
     ];
     if let Some(y_mag) = rows.y_magnify {
         list.push(GlassToggle::new(
@@ -739,7 +783,7 @@ fn build_buttons(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassBut
         // Section 4: About — GitHub button right-aligned, vertically centered with the two-line block
         GlassButton::new(
             BTN_OPEN_GITHUB,
-            UiRect::new(right_edge - 82.0, rows.y_about_section + 30.0, 82.0, 32.0),
+            UiRect::new(right_edge - 82.0, rows.y_about_section + 26.0, 82.0, 32.0),
             "GitHub",
             GlassButtonTone::Neutral,
         ),
@@ -872,6 +916,11 @@ pub(super) fn sync_theme(_is_light: bool, _cx: &mut gpui::App) {
 
 /// Opens the native Settings window, or restores and focuses it if already open.
 pub(super) fn open_or_focus(_cx: &mut gpui::App) {
+    open_or_focus_any_thread();
+}
+
+/// Thread-safe entry point used by the system tray icon, first-run onboarding, and bar menu.
+pub(crate) fn open_or_focus_any_thread() {
     let Some(host) = ensure_host_hwnd() else {
         return;
     };
@@ -979,8 +1028,16 @@ fn open_or_focus_on_host_thread() {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = SetForegroundWindow(hwnd);
         }
+        let live_autostart = crate::taskbar::shell::autostart::is_autostart_enabled();
         if let Ok(mut guard) = SETTINGS_MODEL.lock() {
             if let Some(m) = guard.as_mut() {
+                if m.autostart_enabled != live_autostart {
+                    m.autostart_enabled = live_autostart;
+                    if let Some(t) = m.toggles.get_mut(TOGGLE_AUTOSTART_IDX) {
+                        t.set_checked_animated(live_autostart);
+                    }
+                    m.animating = true;
+                }
                 m.dirty = true;
             }
         }
@@ -1283,6 +1340,20 @@ unsafe extern "system" fn window_wndproc(
                     m.config.show_task_view_button = val;
                     m.save_config();
                 }
+                if let Some(val) = m.toggles[TOGGLE_AUTOSTART_IDX].on_pointer_up(lx) {
+                    if m.autostart_enabled != val {
+                        match crate::taskbar::shell::autostart::set_autostart_enabled(val) {
+                            Ok(()) => {
+                                m.autostart_enabled = val;
+                            }
+                            Err(err) => {
+                                log::warn!("[settings] failed to update autostart={val}: {err:#}");
+                                m.toggles[TOGGLE_AUTOSTART_IDX]
+                                    .set_checked_animated(m.autostart_enabled);
+                            }
+                        }
+                    }
+                }
                 if let Some(val) = m
                     .toggles
                     .get_mut(TOGGLE_DOCK_MAGNIFY_IDX)
@@ -1291,9 +1362,12 @@ unsafe extern "system" fn window_wndproc(
                     if m.config.dock_magnify != val {
                         m.config.dock_magnify = val;
                         m.save_config();
-                        // Rebuild buttons & background so the `放大尺寸` row appears/hides immediately
-                        // while preserving the toggle's live spring animation in place.
+                        // Rebuild buttons & reposition the autostart toggle so the `放大尺寸`
+                        // row appears/hides immediately while preserving live toggle springs.
                         let sys = read_system_taskbar_settings();
+                        let rows = compute_taskbar_rows(&m.config, sys);
+                        let pad_y = (ROW_STEP - 1.0 - TOGGLE_TRACK_H) * 0.5;
+                        m.toggles[TOGGLE_AUTOSTART_IDX].rect.y = rows.y_autostart + pad_y;
                         m.buttons = build_buttons(&m.config, sys);
                         m.bg_dirty = true;
                         m.fg_dirty = true;
