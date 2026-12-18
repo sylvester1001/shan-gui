@@ -13,16 +13,12 @@ mod surface;
 
 use anyhow::Result;
 use windows::Win32::{
-    Foundation::{DXGI_STATUS_OCCLUDED, HANDLE, HWND},
+    Foundation::{DXGI_STATUS_OCCLUDED, HWND},
     Graphics::{
-        Direct3D11::{
-            ID3D11Buffer, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
-        },
+        Direct3D11::{ID3D11Buffer, ID3D11ShaderResourceView, ID3D11Texture2D},
         DirectComposition::{IDCompositionTarget, IDCompositionVisual},
         Dwm::DwmFlush,
-        Dxgi::{
-            Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_PRESENT, IDXGIFactory2, IDXGISwapChain1,
-        },
+        Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_PRESENT, IDXGIFactory2},
     },
 };
 
@@ -46,9 +42,9 @@ use motion::{AnimTelemetry, HoverGlowAnim, MotionMode};
 use overlay::OverlayPipeline;
 #[cfg(test)]
 use overlay::OVERLAY_HLSL;
-use surface::{apply_menu_material, create_plate_window};
+use surface::{PlateSwapChain, apply_menu_material, create_plate_window};
 #[cfg(test)]
-use surface::grow_backing_size;
+use surface::{grow_backing_size, should_ping_pong_swap_chain};
 
 pub struct GlassPlate {
     slot: bridge::PlateSlot,
@@ -57,9 +53,11 @@ pub struct GlassPlate {
     telemetry: AnimTelemetry,
     hwnd: Option<HWND>,
     dxgi_factory: Option<IDXGIFactory2>,
-    swap_chain: Option<IDXGISwapChain1>,
-    waitable_obj: HANDLE,
-    rtv: Option<ID3D11RenderTargetView>,
+    /// Ping-pong pair of grow-only DirectComposition swap chains (slot 1 allocated lazily
+    /// on the first geometry switch after a present).
+    swap_chains: [Option<PlateSwapChain>; 2],
+    active_swap_chain: usize,
+    pending_visual_bind: bool,
     cb: Option<ID3D11Buffer>,
     _comp_target: Option<IDCompositionTarget>,
     _comp_visual: Option<IDCompositionVisual>,
@@ -68,9 +66,6 @@ pub struct GlassPlate {
     current_window_rect: Option<PhysRect>,
     /// Active plate render/clip dimensions for the current popup.
     size: (u32, u32),
-    /// Grow-only DirectComposition swap chain surface dimensions (`>= size`), reused across
-    /// tabs so rapid cross-tab menu switches avoid tearing down and recreating swap chains.
-    backing_size: (u32, u32),
     overlay_pipeline: Option<OverlayPipeline>,
     overlay_tex: Option<ID3D11Texture2D>,
     overlay_srv: Option<ID3D11ShaderResourceView>,
@@ -84,13 +79,6 @@ pub struct GlassPlate {
     blur: Option<DualKawaseBlur>,
     blur_dirty: bool,
     last_blur_radius: f32,
-    last_present_at: Option<std::time::Instant>,
-}
-
-impl Drop for GlassPlate {
-    fn drop(&mut self) {
-        self.close_waitable();
-    }
 }
 
 impl GlassPlate {
@@ -110,9 +98,9 @@ impl GlassPlate {
             telemetry: AnimTelemetry::new(),
             hwnd: None,
             dxgi_factory: None,
-            swap_chain: None,
-            waitable_obj: HANDLE::default(),
-            rtv: None,
+            swap_chains: [None, None],
+            active_swap_chain: 0,
+            pending_visual_bind: false,
             cb: None,
             _comp_target: None,
             _comp_visual: None,
@@ -120,7 +108,6 @@ impl GlassPlate {
             pending_window_rect: None,
             current_window_rect: None,
             size: (0, 0),
-            backing_size: (0, 0),
             overlay_pipeline: None,
             overlay_tex: None,
             overlay_srv: None,
@@ -134,10 +121,8 @@ impl GlassPlate {
             blur: None,
             blur_dirty: true,
             last_blur_radius: -1.0,
-            last_present_at: None,
         }
     }
-
 
     pub fn precreate(&mut self, renderer: &D3DGlassRenderer) -> Result<()> {
         if self.hwnd.is_some() {
@@ -151,7 +136,7 @@ impl GlassPlate {
         };
         let hwnd = create_plate_window(init_rect)?;
         self.hwnd = Some(hwnd);
-        self.rebuild_swapchain(renderer, hwnd, 16, 16, true)?;
+        self.rebuild_active_swapchain(renderer, hwnd, 16, 16, true)?;
         self.size = (16, 16);
         // Pre-compile both the menu overlay shader and blur shader at startup so the
         // very first right-click never blocks on FXC `D3DCompile`.
@@ -194,8 +179,7 @@ impl GlassPlate {
 
     fn has_draw_surface(&self) -> bool {
         self.visible()
-            && self.swap_chain.is_some()
-            && self.rtv.is_some()
+            && self.active_chain().is_some()
             && self.cb.is_some()
             && self.logic.phase.request().is_some()
     }
@@ -220,7 +204,7 @@ impl GlassPlate {
     }
 
     pub fn has_waitable_object(&self) -> bool {
-        !self.waitable_obj.is_invalid()
+        self.active_chain().is_some_and(PlateSwapChain::has_waitable)
     }
 
     pub fn visible(&self) -> bool {
@@ -363,6 +347,12 @@ impl GlassPlate {
         self.hover_glow.reset();
         self.telemetry.finish();
         self.clear_prev_overlay();
+        if self.pending_visual_bind {
+            // A geometry switch was queued before frame 0 presented; `_comp_visual` is
+            // still displaying the previous slot, so clear that bound slot instead.
+            self.active_swap_chain ^= 1;
+            self.pending_visual_bind = false;
+        }
         self.needs_comp_commit = false;
         self.pending_window_rect = None;
         bridge::set_opacity_for(self.slot, self.logic.seen_generation, 0.0);
@@ -471,6 +461,18 @@ impl GlassPlate {
             }
             blur.output_srv().clone()
         };
+        let refresh_sec = renderer.refresh_period_sec();
+        // Extreme rapid-sweep guard: if we ping-ponged back onto a standby swap chain that
+        // itself presented less than one VBlank ago (3+ distinct popup switches within a
+        // single refresh period), wait one VBlank so its detached frame drains before
+        // binding it with the new window rect.
+        if self.pending_visual_bind
+            && self
+                .active_chain()
+                .is_some_and(|chain| chain.presented_within(refresh_sec))
+        {
+            renderer.wait_vblank_fallback();
+        }
         // Acquire the swap chain's DXGI VSync frame slot BEFORE stepping the spring so
         // every animated frame samples post-VBlank time and paces cleanly at hardware
         // refresh rate (60Hz–240Hz+) with zero desktop-wide `DwmFlush()` stalls.
@@ -487,12 +489,11 @@ impl GlassPlate {
         // second flip-queue slot immediately (~0.5ms after frame 0) for VBlank 2. Advance
         // that pre-fill frame by one hardware refresh period so VBlank 2 displays the next
         // spring pose instead of duplicating frame 0.
-        let refresh_sec = renderer.refresh_period_sec();
         let is_prefill = self.telemetry.has_presented()
             && self.is_animating()
             && self
-                .last_present_at
-                .is_some_and(|t| t.elapsed().as_secs_f32() < refresh_sec * 0.5);
+                .active_chain()
+                .is_some_and(|chain| chain.presented_within(refresh_sec * 0.5));
         if is_prefill {
             self.logic.step_motion_with_min_dt(refresh_sec);
         } else {
@@ -505,12 +506,12 @@ impl GlassPlate {
             // Balance the acquired waitable semaphore slot with a transparent present so
             // the plate clears cleanly on this VBlank and the semaphore never drifts.
             let mut status = None;
-            if let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) {
+            if let Some(chain) = self.active_chain_mut() {
                 unsafe {
                     renderer
                         .context
-                        .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
-                    let hr = swap_chain.Present(1, DXGI_PRESENT(0));
+                        .ClearRenderTargetView(&chain.rtv, &[0.0, 0.0, 0.0, 0.0]);
+                    let hr = chain.swap_chain.Present(1, DXGI_PRESENT(0));
                     let _ = renderer._comp_device.Commit();
                     status = Some(if hr == DXGI_STATUS_OCCLUDED {
                         PresentStatus::Occluded
@@ -518,8 +519,8 @@ impl GlassPlate {
                         PresentStatus::Presented
                     });
                 }
+                chain.note_presented();
             }
-            self.last_present_at = Some(std::time::Instant::now());
             self.logic.mark_presented(0.0);
             if !self.logic.motion.is_moving() {
                 self.telemetry.finish();
@@ -582,7 +583,9 @@ impl GlassPlate {
             }
             Ok(outcome @ (PresentOutcome::Presented | PresentOutcome::Occluded)) => {
                 self.presents_in_gen = self.presents_in_gen.saturating_add(1);
-                self.last_present_at = Some(std::time::Instant::now());
+                if let Some(chain) = self.active_chain_mut() {
+                    chain.note_presented();
+                }
                 self.telemetry.record_present(is_prefill);
                 if self.logged_present_gen != self.logic.seen_generation {
                     self.logged_present_gen = self.logic.seen_generation;
@@ -851,6 +854,18 @@ mod tests {
 
         // Returning to a tiny menu never shrinks the high-water mark.
         assert_eq!(grow_backing_size(b3, (220, 180)), (640, 768));
+    }
+
+    #[test]
+    fn ping_pong_swap_chain_triggers_only_on_rect_change_after_present() {
+        // First open after precreate (no prior present yet): reuse slot 0 in place.
+        assert!(!should_ping_pong_swap_chain(true, false, false));
+        // Same-rect redraw / animation frame: stay on active slot.
+        assert!(!should_ping_pong_swap_chain(false, true, false));
+        // Geometry switch after a prior present (e.g. Preview A -> Preview B): ping-pong.
+        assert!(should_ping_pong_swap_chain(true, true, false));
+        // Back-to-back rect update before frame 0 binds: stay on the already-selected idle slot.
+        assert!(!should_ping_pong_swap_chain(true, true, true));
     }
 
     #[test]
