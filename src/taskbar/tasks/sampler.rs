@@ -78,6 +78,8 @@ fn items_changed(prev: &[TaskWindowItem], next: &[TaskWindowItem]) -> bool {
             || a.app_key != b.app_key
             || a.aumid != b.aumid
             || a.exe_path != b.exe_path
+            || a.is_packaged != b.is_packaged
+            || a.relaunch_command != b.relaunch_command
             || a.title != b.title
             || a.is_active != b.is_active
             || a.is_minimized != b.is_minimized
@@ -198,6 +200,8 @@ mod tests {
             app_key: format!("app-{hwnd_raw}"),
             aumid: None,
             exe_path: None,
+            is_packaged: false,
+            relaunch_command: None,
             title: title.to_string(),
             is_active: active,
             is_minimized: false,

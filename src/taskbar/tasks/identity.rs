@@ -4,7 +4,10 @@ use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY},
         Storage::{
-            EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchIconResource},
+            EnhancedStorage::{
+                PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+                PKEY_AppUserModel_RelaunchIconResource,
+            },
             Packaging::Appx::GetApplicationUserModelId,
         },
         System::{
@@ -29,6 +32,7 @@ use windows::{
 pub(super) struct WindowIdentity {
     pub(super) app_key: String,
     pub(super) aumid: Option<String>,
+    pub(super) relaunch_command: Option<String>,
     pub(super) relaunch_icon: Option<String>,
     pub(super) exe_path: Option<String>,
     pub(super) is_packaged: bool,
@@ -90,20 +94,26 @@ fn prop_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String
 }
 
 pub(super) fn query_window_identity(hwnd: HWND, class_name: &str) -> WindowIdentity {
-    let (prop_aumid, relaunch_icon) = unsafe {
+    let (prop_aumid, relaunch_command, relaunch_icon) = unsafe {
         match SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
             Ok(store) => (
                 prop_store_string(&store, &PKEY_AppUserModel_ID),
+                prop_store_string(&store, &PKEY_AppUserModel_RelaunchCommand),
                 prop_store_string(&store, &PKEY_AppUserModel_RelaunchIconResource),
             ),
-            Err(_) => (None, None),
+            Err(_) => (None, None, None),
         }
     };
 
     let pid = resolve_effective_pid(hwnd, class_name);
     let (exe_path, proc_aumid) = query_process_identity(pid);
-    let is_packaged = proc_aumid.is_some();
-    let aumid = canonicalize_aumid(prop_aumid.or(proc_aumid), class_name, exe_path.as_deref());
+    let aumid = canonicalize_aumid(
+        prop_aumid.or_else(|| proc_aumid.clone()),
+        class_name,
+        exe_path.as_deref(),
+    );
+    let is_packaged =
+        proc_aumid.is_some() || (class_name == "ApplicationFrameWindow" && aumid.is_some());
 
     let app_key = aumid
         .as_deref()
@@ -114,6 +124,7 @@ pub(super) fn query_window_identity(hwnd: HWND, class_name: &str) -> WindowIdent
     WindowIdentity {
         app_key,
         aumid,
+        relaunch_command,
         relaunch_icon,
         exe_path,
         is_packaged,

@@ -44,6 +44,7 @@ use self::plan::{
     HelperCommand, LaunchPlan, PeSubsystem, build_helper_cmdline, decide_launch_plan,
     parse_helper_args, read_pe_subsystem,
 };
+pub(crate) use self::plan::{is_packaged_aumid, is_virtual_shell_aumid, split_relaunch_command};
 use self::process::{create_process_isolated, current_process_has_console, spawn_direct_exe};
 use crate::config::PinnedAppConfig;
 use crate::win32::wstr::encode_wide;

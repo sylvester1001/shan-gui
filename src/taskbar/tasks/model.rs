@@ -11,6 +11,12 @@ pub struct TaskWindowItem {
     pub app_key: String,
     pub aumid: Option<String>,
     pub exe_path: Option<String>,
+    /// True when the process carries a Windows AppX/MSIX package identity (UWP, Store, or
+    /// built-in Windows SystemApps such as Settings). Packaged apps must launch via AUMID.
+    pub is_packaged: bool,
+    /// Optional `PKEY_AppUserModel_RelaunchCommand` declared on the window (e.g. Chromium PWAs
+    /// or Squirrel/auto-updating apps).
+    pub relaunch_command: Option<String>,
     pub title: String,
     pub is_active: bool,
     pub is_minimized: bool,
@@ -156,6 +162,8 @@ mod tests {
             app_key: app_key.to_string(),
             aumid: None,
             exe_path: None,
+            is_packaged: false,
+            relaunch_command: None,
             title: title.to_string(),
             is_active: active,
             is_minimized: minimized,
