@@ -11,7 +11,7 @@ use windows::{
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
                 D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DYNAMIC,
-                D3D11_VIEWPORT, ID3D11ShaderResourceView, ID3D11Texture2D,
+                D3D11_VIEWPORT, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -20,7 +20,7 @@ use windows::{
                 CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
-                IDXGISwapChain2,
+                IDXGISwapChain1, IDXGISwapChain2,
             },
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObjectEx},
@@ -45,6 +45,148 @@ use super::{
     motion::MotionFrame,
     overlay::OverlayCb,
 };
+
+/// Self-contained DXGI composition swap chain slot with its own waitable latency handle.
+///
+/// Keeping two grow-only slots lets [`GlassPlate`] ping-pong onto an idle swap chain
+/// whenever the plate window rect changes so `SetContent` + `SetWindowPos` + `Commit`
+/// land atomically on the exact same VBlank as frame 0, without racing behind an older
+/// queued `Present(1, 0)` on a `SetMaximumFrameLatency(2)` swap chain.
+pub(super) struct PlateSwapChain {
+    pub(super) swap_chain: IDXGISwapChain1,
+    pub(super) waitable_obj: HANDLE,
+    pub(super) rtv: ID3D11RenderTargetView,
+    pub(super) backing_size: (u32, u32),
+    pub(super) last_present_at: Option<std::time::Instant>,
+}
+
+impl Drop for PlateSwapChain {
+    fn drop(&mut self) {
+        if !self.waitable_obj.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.waitable_obj);
+            }
+            self.waitable_obj = HANDLE::default();
+        }
+    }
+}
+
+impl PlateSwapChain {
+    pub(super) fn create(
+        factory: &IDXGIFactory2,
+        renderer: &D3DGlassRenderer,
+        width: u32,
+        height: u32,
+        clear_immediately: bool,
+    ) -> Result<Self> {
+        let device = &renderer.device;
+        unsafe {
+            let desc = windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                // Triple-buffered waitable DirectComposition FlipSequential swap chain paired with
+                // `SetMaximumFrameLatency(2)` (matching `D3DGlassRenderer`) so DWM composition
+                // phase jitter during concurrent Dock/bar updates never stalls `wait_for_frame()`
+                // for 2 VBlanks (33ms).
+                BufferCount: 3,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            };
+            let swap_chain = factory
+                .CreateSwapChainForComposition(device, &desc, None)
+                .context("menu plate swap chain")?;
+            let waitable_obj = match swap_chain.cast::<IDXGISwapChain2>() {
+                Ok(sc2) => {
+                    let _ = sc2.SetMaximumFrameLatency(2);
+                    sc2.GetFrameLatencyWaitableObject()
+                }
+                Err(_) => HANDLE::default(),
+            };
+            let back: ID3D11Texture2D = match swap_chain.GetBuffer(0) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    if !waitable_obj.is_invalid() {
+                        let _ = CloseHandle(waitable_obj);
+                    }
+                    return Err(err).context("plate back buffer");
+                }
+            };
+            let mut rtv = None;
+            if let Err(err) = device.CreateRenderTargetView(&back, None, Some(&mut rtv)) {
+                if !waitable_obj.is_invalid() {
+                    let _ = CloseHandle(waitable_obj);
+                }
+                return Err(err).context("plate RTV");
+            }
+            let Some(rtv) = rtv else {
+                if !waitable_obj.is_invalid() {
+                    let _ = CloseHandle(waitable_obj);
+                }
+                anyhow::bail!("plate RTV is null");
+            };
+            if clear_immediately {
+                if !waitable_obj.is_invalid() {
+                    let _ = WaitForSingleObjectEx(waitable_obj, 0, false);
+                }
+                renderer
+                    .context
+                    .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+                let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+            }
+            Ok(Self {
+                swap_chain,
+                waitable_obj,
+                rtv,
+                backing_size: (width, height),
+                last_present_at: None,
+            })
+        }
+    }
+
+    pub(super) fn fits(&self, width: u32, height: u32) -> bool {
+        width <= self.backing_size.0 && height <= self.backing_size.1
+    }
+
+    pub(super) fn has_waitable(&self) -> bool {
+        !self.waitable_obj.is_invalid()
+    }
+
+    pub(super) fn wait_for_frame(&self, timeout_ms: u32) -> bool {
+        if self.waitable_obj.is_invalid() {
+            return true;
+        }
+        unsafe { WaitForSingleObjectEx(self.waitable_obj, timeout_ms, false) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn note_presented(&mut self) {
+        self.last_present_at = Some(std::time::Instant::now());
+    }
+
+    pub(super) fn presented_within(&self, window_sec: f32) -> bool {
+        self.last_present_at
+            .is_some_and(|t| t.elapsed().as_secs_f32() < window_sec)
+    }
+}
+
+/// Returns true when a geometry change should ping-pong to the standby swap chain so
+/// `SetWindowPos` + `DComp::Commit` cannot race ahead of an undisplayed `Present(1, 0)`
+/// still queued on the currently bound swap chain.
+pub(super) fn should_ping_pong_swap_chain(
+    rect_changed: bool,
+    active_has_presented: bool,
+    already_pending_bind: bool,
+) -> bool {
+    rect_changed && active_has_presented && !already_pending_bind
+}
 
 unsafe extern "system" fn plate_wndproc(
     hwnd: HWND,
@@ -72,42 +214,35 @@ fn insert_after(content: isize) -> HWND {
 
 
 impl GlassPlate {
-    pub(super) fn close_waitable(&mut self) {
-        if !self.waitable_obj.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.waitable_obj);
-            }
-            self.waitable_obj = HANDLE::default();
-        }
+    pub(super) fn active_chain(&self) -> Option<&PlateSwapChain> {
+        self.swap_chains[self.active_swap_chain].as_ref()
+    }
+
+    pub(super) fn active_chain_mut(&mut self) -> Option<&mut PlateSwapChain> {
+        self.swap_chains[self.active_swap_chain].as_mut()
     }
 
     pub(super) fn wait_for_frame(&self, timeout_ms: u32) -> bool {
-        if self.waitable_obj.is_invalid() {
-            return true;
-        }
-        unsafe { WaitForSingleObjectEx(self.waitable_obj, timeout_ms, false) == WAIT_OBJECT_0 }
+        self.active_chain()
+            .is_none_or(|chain| chain.wait_for_frame(timeout_ms))
     }
 
-
     pub(super) fn clear_nonblocking(&self, renderer: &D3DGlassRenderer, wait_ms: u32) -> PresentOutcome {
-        let (Some(rtv), Some(swap_chain)) = (self.rtv.as_ref(), self.swap_chain.as_ref()) else {
+        let Some(chain) = self.active_chain() else {
             return PresentOutcome::Presented;
         };
-        if !self.wait_for_frame(wait_ms) {
+        if !chain.wait_for_frame(wait_ms) {
             return PresentOutcome::Busy;
         }
         unsafe {
             renderer
                 .context
-                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
-            let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+                .ClearRenderTargetView(&chain.rtv, &[0.0, 0.0, 0.0, 0.0]);
+            let _ = chain.swap_chain.Present(0, DXGI_PRESENT(0));
             let _ = renderer._comp_device.Commit();
             PresentOutcome::Presented
         }
     }
-    /// Draws and presents the active menu/preview glass plate. Returns `Some(PresentStatus)`
-    /// when a frame was presented to `self.swap_chain` (used for WGC echo tracking and
-    /// symmetric occluded VBlank fallback), or `None` when drawing was skipped.
 
     pub(super) fn place_under_menu(&self) {
         // Never alter Z-order while fading out: if the popup's content/hit carrier hides
@@ -210,22 +345,39 @@ impl GlassPlate {
             self.current_window_rect = Some(plate);
         }
         let hwnd = self.hwnd.context("plate hwnd missing")?;
-        // Reuse the grow-only backing swap chain whenever the requested plate fits inside
-        // `backing_size`, eliminating DXGI/DComp swap chain churn across rapid cross-tab
-        // menu switches. Defer `SetWindowPos` and `comp.Commit()` until frame 0 presents so
-        // morph handoffs and switches never stretch or flash an empty frame.
+        // Reuse the grow-only backing swap chains whenever the requested plate fits inside
+        // `backing_size`, eliminating DXGI/DComp swap chain churn across rapid switches.
+        // Whenever the window rect changes after a prior present, ping-pong to the standby
+        // slot (empty FIFO queue) and defer `SetContent` + `SetWindowPos` + `Commit` until
+        // frame 0 presents so an undisplayed frame on the old slot never flashes at the new rect.
         let size_changed = self.size != (width, height);
         let rect_changed = self.current_window_rect != Some(plate);
-        let needs_rebuild = width > self.backing_size.0
-            || height > self.backing_size.1
-            || self.swap_chain.is_none()
-            || self._comp_target.is_none();
+        let active_has_presented = self
+            .active_chain()
+            .is_some_and(|chain| chain.last_present_at.is_some());
+        if should_ping_pong_swap_chain(
+            rect_changed,
+            active_has_presented,
+            self.pending_visual_bind,
+        ) {
+            self.active_swap_chain ^= 1;
+            self.pending_visual_bind = true;
+        }
+
+        let needs_rebuild = self
+            .active_chain()
+            .is_none_or(|chain| !chain.fits(width, height))
+            || self._comp_target.is_none()
+            || self._comp_visual.is_none();
         self.size = (width, height);
         if needs_rebuild {
-            let (bw, bh) = grow_backing_size(self.backing_size, (width, height));
-            self.rebuild_swapchain(renderer, hwnd, bw, bh, false)?;
+            let cur_backing = self
+                .active_chain()
+                .map_or((0, 0), |chain| chain.backing_size);
+            let (bw, bh) = grow_backing_size(cur_backing, (width, height));
+            self.rebuild_active_swapchain(renderer, hwnd, bw, bh, false)?;
             self.pending_window_rect = Some((plate, content));
-        } else if rect_changed || size_changed {
+        } else if rect_changed || size_changed || self.pending_visual_bind {
             self.pending_window_rect = Some((plate, content));
             self.needs_comp_commit = true;
         } else {
@@ -234,7 +386,7 @@ impl GlassPlate {
         Ok(())
     }
 
-    pub(super) fn rebuild_swapchain(
+    pub(super) fn rebuild_active_swapchain(
         &mut self,
         renderer: &D3DGlassRenderer,
         hwnd: HWND,
@@ -245,20 +397,18 @@ impl GlassPlate {
         let device = &renderer.device;
         let comp = &renderer._comp_device;
         unsafe {
-            // Detach and release any previous composition swap chain before allocating a
-            // replacement so DComp/DXGI never retain a torn-down visual binding.
-            // Skip an intermediate `Commit()` during live morphs so DWM swaps atomically
-            // once frame 0 presents on the replacement swap chain.
-            if let Some(visual) = self._comp_visual.as_ref() {
-                let _ = visual.SetContent(None);
-                if clear_immediately {
-                    let _ = comp.Commit();
+            // Only detach `_comp_visual` when replacing the currently bound slot; when
+            // rebuilding a standby ping-pong slot, keep the previous slot live on screen
+            // until frame 0 presents and binds atomically.
+            if !self.pending_visual_bind {
+                if let Some(visual) = self._comp_visual.as_ref() {
+                    let _ = visual.SetContent(None);
+                    if clear_immediately {
+                        let _ = comp.Commit();
+                    }
                 }
             }
-            self.close_waitable();
-            self.rtv = None;
-            self.swap_chain = None;
-            self.backing_size = (0, 0);
+            self.swap_chains[self.active_swap_chain] = None;
 
             let factory = if let Some(factory) = self.dxgi_factory.clone() {
                 factory
@@ -268,52 +418,8 @@ impl GlassPlate {
                 self.dxgi_factory = Some(factory.clone());
                 factory
             };
-            let desc = windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                // Triple-buffered waitable DirectComposition FlipSequential swap chain paired with
-                // `SetMaximumFrameLatency(2)` (matching `D3DGlassRenderer`) so DWM composition
-                // phase jitter during concurrent Dock/bar updates never stalls `wait_for_frame()`
-                // for 2 VBlanks (33ms).
-                BufferCount: 3,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-            };
-            let swap_chain = factory
-                .CreateSwapChainForComposition(device, &desc, None)
-                .context("menu plate swap chain")?;
-            let waitable_obj = match swap_chain.cast::<IDXGISwapChain2>() {
-                Ok(sc2) => {
-                    let _ = sc2.SetMaximumFrameLatency(2);
-                    sc2.GetFrameLatencyWaitableObject()
-                }
-                Err(_) => HANDLE::default(),
-            };
-            let back: ID3D11Texture2D = swap_chain.GetBuffer(0).context("plate back buffer")?;
-            let mut rtv = None;
-            device
-                .CreateRenderTargetView(&back, None, Some(&mut rtv))
-                .context("plate RTV")?;
-            if clear_immediately {
-                if let Some(rtv_ref) = rtv.as_ref() {
-                    if !waitable_obj.is_invalid() {
-                        let _ = WaitForSingleObjectEx(waitable_obj, 0, false);
-                    }
-                    renderer
-                        .context
-                        .ClearRenderTargetView(rtv_ref, &[0.0, 0.0, 0.0, 0.0]);
-                    let _ = swap_chain.Present(0, DXGI_PRESENT(0));
-                }
-            }
+
+            let chain = PlateSwapChain::create(&factory, renderer, width, height, clear_immediately)?;
 
             // Share `renderer._comp_device` with `glass_hwnd` (which stays alive and
             // composited continuously) and reuse the target/visual so DWM keeps WGC
@@ -323,24 +429,32 @@ impl GlassPlate {
                     .CreateTargetForHwnd(hwnd, true)
                     .context("plate DComp target")?;
                 let visual = comp.CreateVisual().context("plate visual")?;
-                visual.SetContent(&swap_chain).context("plate SetContent")?;
                 target.SetRoot(&visual).context("plate SetRoot")?;
                 if clear_immediately {
+                    visual
+                        .SetContent(&chain.swap_chain)
+                        .context("plate SetContent")?;
                     comp.Commit().context("plate Commit")?;
+                    self.pending_visual_bind = false;
                     self.needs_comp_commit = false;
                 } else {
+                    self.pending_visual_bind = true;
                     self.needs_comp_commit = true;
                 }
                 self._comp_target = Some(target);
                 self._comp_visual = Some(visual);
-            } else if let Some(visual) = self._comp_visual.as_ref() {
-                visual.SetContent(&swap_chain).context("plate SetContent")?;
-                if clear_immediately {
-                    comp.Commit().context("plate Commit")?;
-                    self.needs_comp_commit = false;
-                } else {
-                    self.needs_comp_commit = true;
+            } else if clear_immediately {
+                if let Some(visual) = self._comp_visual.as_ref() {
+                    visual
+                        .SetContent(&chain.swap_chain)
+                        .context("plate SetContent")?;
                 }
+                comp.Commit().context("plate Commit")?;
+                self.pending_visual_bind = false;
+                self.needs_comp_commit = false;
+            } else {
+                self.pending_visual_bind = true;
+                self.needs_comp_commit = true;
             }
 
             if self.cb.is_none() {
@@ -358,10 +472,7 @@ impl GlassPlate {
                 self.cb = cb;
             }
 
-            self.swap_chain = Some(swap_chain);
-            self.backing_size = (width, height);
-            self.waitable_obj = waitable_obj;
-            self.rtv = rtv;
+            self.swap_chains[self.active_swap_chain] = Some(chain);
         }
         Ok(())
     }
@@ -375,12 +486,11 @@ impl GlassPlate {
         frame: &MotionFrame,
         clip_center_px: [f32; 2],
     ) -> Result<PresentOutcome> {
-        let Some(swap_chain) = self.swap_chain.clone() else {
+        let Some(chain) = self.active_chain() else {
             return Ok(PresentOutcome::Busy);
         };
-        let Some(rtv) = self.rtv.as_ref() else {
-            return Ok(PresentOutcome::Busy);
-        };
+        let swap_chain = chain.swap_chain.clone();
+        let rtv = chain.rtv.clone();
         let Some(cb) = self.cb.as_ref() else {
             return Ok(PresentOutcome::Busy);
         };
@@ -399,7 +509,7 @@ impl GlassPlate {
 
             renderer
                 .context
-                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
+                .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
             renderer
                 .context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -537,6 +647,13 @@ impl GlassPlate {
                 hr.ok().context("plate Present")?;
                 PresentOutcome::Presented
             };
+            if self.pending_visual_bind {
+                if let Some(visual) = self._comp_visual.as_ref() {
+                    let _ = visual.SetContent(&swap_chain);
+                }
+                self.pending_visual_bind = false;
+                self.needs_comp_commit = true;
+            }
             if let Some((rect, content_hwnd)) = self.pending_window_rect.take() {
                 self.apply_window_rect(rect, content_hwnd);
                 self.needs_comp_commit = true;
