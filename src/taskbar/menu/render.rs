@@ -6,7 +6,7 @@ use crate::glass::bridge;
 use crate::taskbar::popup::{
     IconBitmap,
     canvas::{self, fill_rect, over, over_rounded, premultiply, sd_segment},
-    text::{self, LabelPaint, fit_label_ellipsis},
+    text::{self, GlyphPaint, LabelPaint, fit_label_ellipsis},
 };
 
 pub(super) fn sync_overlay(state: &mut MenuState) {
@@ -248,7 +248,9 @@ fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
         .map(|(_, height)| height)
         .unwrap_or(state.row_h);
     let mut labels = Vec::new();
+    let mut fluent_glyphs: Vec<GlyphPaint> = Vec::new();
     let mut vector_icons: Vec<(i32, i32, MenuIcon, u32)> = Vec::new();
+    let glyph_font_px = (icon_sz as f32 * 0.90).max(1.0);
     for (index, row) in state.rows.iter().enumerate() {
         if row.separator {
             continue;
@@ -275,9 +277,22 @@ fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
             state.material.text_disabled
         };
         if let Some(icon) = row.icon.as_ref() {
-            if !matches!(icon, MenuIcon::Bitmap(_) | MenuIcon::Pending(_)) {
-                let icon_y = top + (state.row_h - icon_sz) / 2;
-                vector_icons.push((state.pad_x, icon_y, icon.clone(), color));
+            let icon_y = top + (state.row_h - icon_sz) / 2;
+            match icon {
+                MenuIcon::Bitmap(_) | MenuIcon::Pending(_) => {}
+                MenuIcon::FluentGlyph(ch) => {
+                    fluent_glyphs.push(GlyphPaint {
+                        glyph: *ch,
+                        x: state.pad_x as f32,
+                        y: icon_y as f32,
+                        box_size: icon_sz as f32,
+                        font_px: glyph_font_px,
+                        color,
+                    });
+                }
+                _ => {
+                    vector_icons.push((state.pad_x, icon_y, icon.clone(), color));
+                }
             }
         }
         let text_x = state.pad_x + state.icon_gutter;
@@ -315,6 +330,10 @@ fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
                 state.scale,
             );
         }
+        if let Err(err) = text::paint_fluent_glyphs(&mut text_layer, width, height, &fluent_glyphs)
+        {
+            log::warn!("menu fluent glyph failed: {err:#}");
+        }
         if let Err(err) = text::paint_labels(
             &mut text_layer,
             width,
@@ -346,6 +365,9 @@ fn rasterize_content_onto(pixels: &mut [u32], state: &MenuState) {
                 *color,
                 state.scale,
             );
+        }
+        if let Err(err) = text::paint_fluent_glyphs(pixels, width, height, &fluent_glyphs) {
+            log::warn!("menu fluent glyph failed: {err:#}");
         }
         if let Err(err) = text::paint_labels(
             pixels,
@@ -463,7 +485,7 @@ fn draw_vector_menu_icon(
                     let bot_leg = sd_seg(p, [0.16, 0.0], [-0.14, 0.26]);
                     top_leg.min(bot_leg)
                 }
-                MenuIcon::Bitmap(_) | MenuIcon::Pending(_) => 10.0,
+                MenuIcon::Bitmap(_) | MenuIcon::Pending(_) | MenuIcon::FluentGlyph(_) => 10.0,
             };
             let d_px = d_norm * s - stroke;
             let cov = (0.5 - d_px).clamp(0.0, 1.0);
