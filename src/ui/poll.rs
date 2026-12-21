@@ -17,7 +17,10 @@ use crate::{
         pinned::items_for_config,
         preview,
         sys_controls::{current_system_status, start_status_sampler},
-        tasks::{ClickOutcome, enumerate_taskbar_windows, stabilize_window_order},
+        tasks::{
+            ClickOutcome, current_window_sample, request_window_sample, stabilize_window_order,
+            start_window_sampler, wait_first_window_sample, window_sample_generation,
+        },
     },
 };
 
@@ -46,10 +49,12 @@ impl IslandUiView {
                 crate::taskbar::shell::shell_bar::takeover_bottom_taskbar(wa);
             }
             start_status_sampler(ui_hwnd_raw);
+            start_window_sampler(ui_hwnd_raw);
             crate::taskbar::shell::tray_icon::spawn_tray_icon_once();
             crate::taskbar::shell::tray_probe::spawn_tray_probe_once();
             crate::taskbar::jumplist::warm_aumid_index_async();
             crate::taskbar::menu::warm_host_async();
+            wait_first_window_sample().await;
             let _ = this.update(cx, |view, cx| {
                 view.refresh_windows();
                 view.refresh_system_status();
@@ -142,10 +147,11 @@ impl IslandUiView {
                 let ok = this
                     .update(cx, |view, cx| {
                         use crate::diag;
-                        // Defer synchronous Win32 RPC / EnumWindows / disk stat polls while a
-                        // 120Hz UI animation (wave magnification or drag) is actively running,
-                        // preventing 15-35ms UI-thread hitches; still cap deferral at 750ms so
-                        // window state never goes stale during prolonged continuous sweeping.
+                        // Defer synchronous fullscreen/config-stat checks and taskbar slot
+                        // reconciliation while a 120Hz UI animation (wave magnification or drag)
+                        // is actively running; cap deferral at 750ms so state never goes stale
+                        // during prolonged sweeping. Window enumeration and icon extraction itself
+                        // now runs on the background `task-window-sampler` STA thread.
                         if view.is_actively_animating()
                             && last_heavy_poll.elapsed() < Duration::from_millis(750)
                         {
@@ -161,6 +167,9 @@ impl IslandUiView {
                         );
                         let fs_resumed = view.fullscreen_hidden && !now_hidden;
                         view.fullscreen_hidden = now_hidden;
+                        if fs_resumed {
+                            request_window_sample();
+                        }
                         if view.fullscreen_hidden {
                             hover_tip::hide_now();
                             preview::hide_now();
@@ -273,7 +282,14 @@ impl IslandUiView {
     }
 
     pub(super) fn refresh_windows(&mut self) -> bool {
-        let raw = enumerate_taskbar_windows(self.ui_hwnd_raw, &mut self.icon_cache);
+        let latest_gen = window_sample_generation();
+        if latest_gen == 0
+            || (latest_gen == self.last_window_sample_gen && self.pending_focus.is_none())
+        {
+            return false;
+        }
+        let (sample_gen, raw) = current_window_sample();
+        self.last_window_sample_gen = sample_gen;
         let mut items = stabilize_window_order(&mut self.window_order, raw);
         reconcile_pending_focus(&mut self.pending_focus, &mut items, Instant::now());
         let next_snap = snapshot_windows(&items);

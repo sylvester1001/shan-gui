@@ -13,6 +13,7 @@ mod identity;
 mod model;
 mod picture;
 mod route;
+mod sampler;
 mod shell_glyphs;
 mod uac;
 mod win_util;
@@ -24,13 +25,16 @@ pub use control::{
     perform_action,
 };
 pub(crate) use elevation::window_needs_broker;
-pub use enumerate::enumerate_taskbar_windows;
 pub(crate) use enumerate::is_valid_task_window;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
-pub use icons::{IconCache, extract_aumid_icon, extract_file_icon};
+pub use icons::{extract_aumid_icon, extract_file_icon};
 pub use model::{
     ClickOutcome, TaskAppGroup, TaskWindowItem, group_windows_by_app, stabilize_window_order,
 };
 pub use picture::load_picture;
+pub use sampler::{
+    current_window_sample, request_window_sample, start_window_sampler, wait_first_window_sample,
+    window_sample_generation,
+};
 pub use shell_glyphs::{bundled_icon, search_icon_png, system_uses_light_theme};
 pub use uac::{NativeButtonTarget, native_button_exact, native_button_matches};

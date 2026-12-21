@@ -163,10 +163,11 @@ fn coordinator() -> &'static FallbackCoordinator {
     COORD.get_or_init(FallbackCoordinator::new)
 }
 
-/// Wakes any pending UIPI fallback waiter when Windows emits a foreground or minimize-transition
-/// WinEvent so successful direct clicks exit immediately instead of waiting for the deadline.
+/// Wakes any pending UIPI fallback waiter and requests an immediate background window resample
+/// when Windows emits a foreground or minimize-transition WinEvent.
 pub fn notify_window_state_event() {
     coordinator().notify_state_event();
+    super::sampler::request_window_sample();
 }
 
 fn should_spawn_fallback(action: WindowAction, is_uac: bool, broker_available: bool) -> bool {

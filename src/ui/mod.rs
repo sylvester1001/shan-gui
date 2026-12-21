@@ -20,7 +20,7 @@ use crate::{
         pins::{ProgramRef, TrackOrder},
         plugin::{PluginRegistry, PluginSlot},
         sys_controls::{SystemStatus, current_system_status, toggle_ime},
-        tasks::{IconCache, TaskWindowItem},
+        tasks::TaskWindowItem,
     },
 };
 
@@ -94,7 +94,7 @@ pub struct IslandUiView {
     windows: Vec<TaskWindowItem>,
     window_order: Vec<isize>,
     pending_focus: Option<PendingFocus>,
-    icon_cache: IconCache,
+    last_window_sample_gen: u64,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
     search_open: bool,
@@ -185,7 +185,7 @@ impl IslandUiView {
             windows: Vec::new(),
             window_order: Vec::new(),
             pending_focus: None,
-            icon_cache: IconCache::default(),
+            last_window_sample_gen: 0,
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
             search_open: false,
