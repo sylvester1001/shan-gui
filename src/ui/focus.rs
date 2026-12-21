@@ -1,5 +1,6 @@
 //! Optimistic click focus state and window snapshot diffing.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::taskbar::tasks::TaskWindowItem;
@@ -11,7 +12,7 @@ pub(super) struct PendingFocus {
     pub(super) deadline: Instant,
 }
 
-pub(super) type WindowSnapshot = Vec<(isize, String, String, bool, bool, bool, bool)>;
+pub(super) type WindowSnapshot = Vec<(isize, String, String, bool, bool, bool, usize)>;
 
 pub(super) fn snapshot_windows(items: &[TaskWindowItem]) -> WindowSnapshot {
     items
@@ -24,7 +25,7 @@ pub(super) fn snapshot_windows(items: &[TaskWindowItem]) -> WindowSnapshot {
                 w.is_active,
                 w.is_minimized,
                 w.is_uac,
-                w.icon.is_some(),
+                w.icon.as_ref().map_or(0, |img| Arc::as_ptr(img) as usize),
             )
         })
         .collect()
