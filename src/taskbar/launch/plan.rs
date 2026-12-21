@@ -62,16 +62,15 @@ pub(super) fn decide_launch_plan(
     let exe = nonempty(app.exe_path.as_deref()).map(str::to_string);
     let args = nonempty(app.args.as_deref()).map(str::to_string);
 
-    // Direct fast path first: existing absolute Win32/Electron `.exe` targets outside
-    // `\WindowsApps\` (including apps whose runtime AUMID is not registered in
-    // `shell:AppsFolder`, e.g. `com.anysphere.sand`) launch directly via isolated CreateProcessW.
-    // Exception: Chromium/Edge PWAs (`._crx_` AUMID without explicit CLI `--app-id` args) must
-    // stay on AUMID activation so they open the PWA instead of a plain browser window.
-    let is_pwa_aumid = aumid
-        .as_deref()
-        .is_some_and(|id| id.contains("._crx_"))
-        && args.is_none();
-    if !is_pwa_aumid
+    // Packaged AppX/MSIX/SystemApps (e.g. Windows Settings, Calculator, Terminal, Security),
+    // virtual shell apps (`Microsoft.Windows.Explorer`), and Chromium/Edge PWAs without explicit
+    // CLI args must activate via AUMID (`IApplicationActivationManager` / `shell:AppsFolder`),
+    // never via raw `CreateProcessW` on their host `.exe`.
+    let force_aumid = aumid.as_deref().is_some_and(|id| {
+        is_packaged_aumid(id)
+            || (args.is_none() && (id.contains("._crx_") || is_virtual_shell_aumid(id)))
+    });
+    if !force_aumid
         && let Some(exe_val) = exe.as_ref()
     {
         let path = Path::new(exe_val);
@@ -124,19 +123,136 @@ fn is_direct_win32_exe(path: &Path, path_is_file: impl Fn(&Path) -> bool) -> boo
     if !is_exe {
         return false;
     }
-    // MSIX / Store executables under `\WindowsApps\` lose package identity under raw CreateProcess.
-    if contains_windows_apps_segment(path) {
+    // Packaged AppX / MSIX / Windows SystemApp binaries lose package identity under raw
+    // CreateProcessW and exit silently without rendering a window.
+    if is_packaged_or_host_exe(path) {
         return false;
     }
     path_is_file(path)
 }
 
-fn contains_windows_apps_segment(path: &Path) -> bool {
+fn is_packaged_or_host_exe(path: &Path) -> bool {
+    let is_host_file = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+    if is_host_file {
+        return true;
+    }
     path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|seg| seg.eq_ignore_ascii_case("WindowsApps"))
+        c.as_os_str().to_str().is_some_and(|seg| {
+            seg.eq_ignore_ascii_case("WindowsApps")
+                || seg.eq_ignore_ascii_case("SystemApps")
+                || seg.eq_ignore_ascii_case("ImmersiveControlPanel")
+        })
     })
+}
+
+/// Returns true when `aumid` matches Windows's canonical AppX/MSIX packaged format
+/// `<PackageName>_<13-char-publisher-id>!<AppId>` (using the 32-char AppX publisher ID
+/// alphabet `0-9`, `a-h`, `j`, `k`, `m`, `n`, `p-t`, `v-z`).
+pub(crate) fn is_packaged_aumid(aumid: &str) -> bool {
+    let Some((pfn, app_id)) = aumid.trim().split_once('!') else {
+        return false;
+    };
+    if app_id.is_empty() || app_id.contains('!') || app_id.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((pkg_name, pub_id)) = pfn.rsplit_once('_') else {
+        return false;
+    };
+    if pkg_name.len() < 3 || pkg_name.chars().any(char::is_whitespace) {
+        return false;
+    }
+    pub_id.len() == 13 && pub_id.bytes().all(is_appx_publisher_id_byte)
+}
+
+fn is_appx_publisher_id_byte(b: u8) -> bool {
+    matches!(
+        b.to_ascii_lowercase(),
+        b'0'..=b'9' | b'a'..=b'h' | b'j' | b'k' | b'm' | b'n' | b'p'..=b't' | b'v'..=b'z'
+    )
+}
+
+/// Built-in virtual Shell AUMIDs that should always activate via `shell:AppsFolder` when
+/// no explicit CLI arguments are attached.
+pub(crate) fn is_virtual_shell_aumid(aumid: &str) -> bool {
+    aumid.trim().eq_ignore_ascii_case("Microsoft.Windows.Explorer")
+}
+
+/// Splits a Win32 `PKEY_AppUserModel_RelaunchCommand` string into `(target, optional_args)`,
+/// expanding `%ENVVAR%` references in the executable target when present.
+pub(crate) fn split_relaunch_command(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (target, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let close = after_quote.find('"')?;
+        (&after_quote[..close], &after_quote[close + 1..])
+    } else if let Some(split_at) = find_unquoted_exe_split(trimmed) {
+        (&trimmed[..split_at], &trimmed[split_at..])
+    } else if let Some(ws) = trimmed.find(char::is_whitespace) {
+        (&trimmed[..ws], &trimmed[ws..])
+    } else {
+        (trimmed, "")
+    };
+
+    let target = expand_env_vars(target.trim());
+    if target.is_empty() {
+        return None;
+    }
+    let args = nonempty(Some(rest)).map(str::to_string);
+    Some((target, args))
+}
+
+fn find_unquoted_exe_split(cmd: &str) -> Option<usize> {
+    let lower = cmd.to_ascii_lowercase();
+    for ext in [".exe", ".lnk", ".bat", ".cmd", ".com", ".msc"] {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(ext) {
+            let end = search_from + rel + ext.len();
+            let boundary = match cmd.as_bytes().get(end) {
+                None => true,
+                Some(&b) => b.is_ascii_whitespace(),
+            };
+            if boundary {
+                return Some(end);
+            }
+            search_from = end;
+        }
+    }
+    None
+}
+
+fn expand_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let var_name = &after_start[..end];
+        if !var_name.is_empty()
+            && let Ok(val) = std::env::var(var_name)
+        {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after_start[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
@@ -374,6 +490,13 @@ mod tests {
             Some("electron.app.Antigravity"),
             None,
         );
+        assert_eq!(
+            decide_launch_plan(&moved, |_| false),
+            Some(LaunchPlan::HelperAumid {
+                aumid: "electron.app.Antigravity".into(),
+                args: None,
+            })
+        );
         // Chromium/Edge PWAs (`._crx_` AUMID without custom args) stay on AUMID activation
         // so clicking launches the PWA instead of a plain browser window.
         let pwa = pin(
@@ -387,6 +510,119 @@ mod tests {
                 aumid: "Chrome._crx_abcdefghijklmnop".into(),
                 args: None,
             })
+        );
+        // Chromium PWA with explicit relaunch args (from `PKEY_AppUserModel_RelaunchCommand`)
+        // runs `chrome_proxy.exe` directly with those args.
+        let pwa_with_args = pin(
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe"),
+            Some("Chrome._crx_abcdefghijklmnop"),
+            Some("--profile-directory=Default --app-id=abcdefghijklmnop"),
+        );
+        assert_eq!(
+            decide_launch_plan(&pwa_with_args, |_| true),
+            Some(LaunchPlan::DirectExe {
+                exe: r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe".into(),
+                args: Some("--profile-directory=Default --app-id=abcdefghijklmnop".into()),
+                cwd: Some(r"C:\Program Files\Google\Chrome\Application".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn routes_packaged_system_apps_and_explorer_to_aumid_even_with_cached_exe_path() {
+        // Windows Settings legacy config entry containing SystemSettings.exe under
+        // C:\Windows\ImmersiveControlPanel\ must activate via AUMID, never raw CreateProcessW.
+        let settings = pin(
+            Some(r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe"),
+            Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"),
+            None,
+        );
+        assert_eq!(
+            decide_launch_plan(&settings, |_| true),
+            Some(LaunchPlan::HelperAumid {
+                aumid: "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into(),
+                args: None,
+            })
+        );
+
+        // Built-in Windows SystemApps (e.g. Windows Security) also activate via AUMID.
+        let security = pin(
+            Some(r"C:\Windows\SystemApps\Microsoft.Windows.SecHealthUI_cw5n1h2txyewy\SecHealthUI.exe"),
+            Some("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI"),
+            None,
+        );
+        assert_eq!(
+            decide_launch_plan(&security, |_| true),
+            Some(LaunchPlan::HelperAumid {
+                aumid: "Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI".into(),
+                args: None,
+            })
+        );
+
+        // Sideloaded MSIX outside WindowsApps still has a packaged AUMID format.
+        let sideloaded = pin(
+            Some(r"C:\Program Files\Contoso\ContosoApp.exe"),
+            Some("Contoso.MyApp_8wekyb3d8bbwe!App"),
+            None,
+        );
+        assert_eq!(
+            decide_launch_plan(&sideloaded, |_| true),
+            Some(LaunchPlan::HelperAumid {
+                aumid: "Contoso.MyApp_8wekyb3d8bbwe!App".into(),
+                args: None,
+            })
+        );
+
+        // File Explorer virtual Shell AUMID activates via AppsFolder when args are absent.
+        let explorer = pin(
+            Some(r"C:\Windows\explorer.exe"),
+            Some("Microsoft.Windows.Explorer"),
+            None,
+        );
+        assert_eq!(
+            decide_launch_plan(&explorer, |_| true),
+            Some(LaunchPlan::HelperAumid {
+                aumid: "Microsoft.Windows.Explorer".into(),
+                args: None,
+            })
+        );
+    }
+
+    #[test]
+    fn packaged_aumid_and_relaunch_command_parsers_handle_real_world_inputs() {
+        assert!(is_packaged_aumid(
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+        ));
+        assert!(is_packaged_aumid("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
+        assert!(!is_packaged_aumid("com.anysphere.sand"));
+        assert!(!is_packaged_aumid("308046B0AF4A39CB"));
+        assert!(!is_packaged_aumid("Chrome._crx_abcdefghijklmnop"));
+        assert!(!is_packaged_aumid("Microsoft.Windows.Explorer"));
+        // Invalid publisher ID chars (i, l, o, u) or wrong length are rejected.
+        assert!(!is_packaged_aumid("Fake.App_1234567890ilo!App"));
+        assert!(!is_packaged_aumid("Fake.App_short!App"));
+
+        assert_eq!(
+            split_relaunch_command(
+                r#""C:\Program Files\Google\Chrome\Application\chrome_proxy.exe" --profile-directory=Default --app-id=abc"#
+            ),
+            Some((
+                r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe".into(),
+                Some("--profile-directory=Default --app-id=abc".into()),
+            ))
+        );
+        assert_eq!(
+            split_relaunch_command(
+                r"C:\Program Files\Discord\Update.exe --processStart Discord.exe"
+            ),
+            Some((
+                r"C:\Program Files\Discord\Update.exe".into(),
+                Some("--processStart Discord.exe".into()),
+            ))
+        );
+        assert_eq!(
+            split_relaunch_command("ms-settings:"),
+            Some(("ms-settings:".into(), None))
         );
     }
 

@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use crate::config::PinnedAppConfig;
+use crate::taskbar::launch::{is_packaged_aumid, is_virtual_shell_aumid, split_relaunch_command};
 use crate::taskbar::tasks::{TaskAppGroup, TaskWindowItem};
 
 #[derive(Clone)]
@@ -207,6 +208,14 @@ pub fn apply_unpin(pins: &mut Vec<PinnedAppConfig>, id: &str) -> bool {
 }
 
 /// Identity used to pin a running app or to open another window of it.
+///
+/// Follows Windows's native taskbar pinning precedence:
+/// 1. Packaged AppX/MSIX/SystemApps (`is_packaged`) and virtual Shell apps (`Explorer`)
+///    store only `aumid` (`exe_path = None`) so they always activate via AppModel/Shell.
+/// 2. Windows declaring `PKEY_AppUserModel_RelaunchCommand` (Chromium PWAs, Squirrel
+///    auto-updaters, custom multi-profile launchers) preserve that exact target + args.
+/// 3. Classic Win32/Electron apps retain their `exe_path` (plus optional `aumid` for
+///    window grouping, localized naming, and fallback).
 pub fn launch_config_from_windows(windows: &[TaskWindowItem]) -> Option<PinnedAppConfig> {
     let aumid = windows
         .iter()
@@ -214,6 +223,10 @@ pub fn launch_config_from_windows(windows: &[TaskWindowItem]) -> Option<PinnedAp
     let exe = windows
         .iter()
         .find_map(|window| nonempty(window.exe_path.as_deref()));
+    let is_packaged = windows.iter().any(|window| window.is_packaged);
+    let relaunch_command = windows
+        .iter()
+        .find_map(|window| nonempty(window.relaunch_command.as_deref()));
     let app_key = windows
         .first()
         .map(|window| window.app_key.as_str())
@@ -224,7 +237,7 @@ pub fn launch_config_from_windows(windows: &[TaskWindowItem]) -> Option<PinnedAp
         .or_else(|| windows.first())
         .map(|window| window.title.as_str())
         .unwrap_or("");
-    launch_config_from_parts(app_key, label, aumid, exe)
+    launch_config_from_parts(app_key, label, aumid, exe, is_packaged, relaunch_command)
 }
 
 fn launch_config_from_parts(
@@ -232,9 +245,12 @@ fn launch_config_from_parts(
     label: &str,
     aumid: Option<&str>,
     exe: Option<&str>,
+    is_packaged: bool,
+    relaunch_command: Option<&str>,
 ) -> Option<PinnedAppConfig> {
     let mut aumid = nonempty(aumid).map(str::to_string);
     let mut exe = nonempty(exe).map(str::to_string);
+    let mut args = None;
     if aumid.is_none() && exe.is_none() {
         let key = app_key.trim();
         if key.contains('!') {
@@ -243,6 +259,29 @@ fn launch_config_from_parts(
             exe = Some(key.to_string());
         }
     }
+    if aumid.is_none() && exe.is_none() && relaunch_command.is_none() {
+        return None;
+    }
+
+    let is_aumid_only_app = aumid.as_deref().is_some_and(|id| {
+        is_packaged || is_packaged_aumid(id) || is_virtual_shell_aumid(id)
+    });
+    if is_aumid_only_app {
+        exe = None;
+    } else if let Some((cmd_target, cmd_args)) = relaunch_command.and_then(split_relaunch_command) {
+        exe = Some(cmd_target);
+        args = cmd_args;
+    } else if aumid.is_some()
+        && exe.as_deref().is_some_and(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+        })
+    {
+        exe = None;
+    }
+
     if aumid.is_none() && exe.is_none() {
         return None;
     }
@@ -259,7 +298,7 @@ fn launch_config_from_parts(
         name,
         aumid,
         exe_path: exe,
-        args: None,
+        args,
     })
 }
 
@@ -364,6 +403,8 @@ mod tests {
             app_key: app_key.to_string(),
             aumid: aumid.map(str::to_string),
             exe_path: exe.map(str::to_string),
+            is_packaged: false,
+            relaunch_command: None,
             title: app_key.to_string(),
             is_active: false,
             is_minimized: false,
@@ -575,6 +616,57 @@ mod tests {
         assert_eq!(pins.len(), 2);
         assert!(apply_pin(&mut pins, pinned));
         assert_eq!(pins.len(), 3);
+    }
+
+    #[test]
+    fn packaged_apps_omit_exe_path_and_relaunch_command_preserves_target_and_args() {
+        // Packaged Windows Settings: strips SystemSettings.exe so launch always uses AUMID.
+        let mut settings = running(
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"),
+            Some(r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe"),
+            11,
+        );
+        settings.windows[0].is_packaged = true;
+        let settings_pin = launch_config_from_windows(&settings.windows).unwrap();
+        assert_eq!(
+            settings_pin.aumid.as_deref(),
+            Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel")
+        );
+        assert_eq!(settings_pin.exe_path, None);
+        assert_eq!(settings_pin.args, None);
+
+        // Chrome PWA with PKEY_AppUserModel_RelaunchCommand keeps proxy exe + profile/app-id args.
+        let mut pwa = running(
+            "chrome._crx_abcdef",
+            Some("Chrome._crx_abcdef"),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            12,
+        );
+        pwa.windows[0].relaunch_command = Some(
+            r#""C:\Program Files\Google\Chrome\Application\chrome_proxy.exe" --profile-directory=Default --app-id=abcdef"#.into(),
+        );
+        let pwa_pin = launch_config_from_windows(&pwa.windows).unwrap();
+        assert_eq!(pwa_pin.aumid.as_deref(), Some("Chrome._crx_abcdef"));
+        assert_eq!(
+            pwa_pin.exe_path.as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe")
+        );
+        assert_eq!(
+            pwa_pin.args.as_deref(),
+            Some("--profile-directory=Default --app-id=abcdef")
+        );
+
+        // Portable Win32/Electron app without relaunch_command retains direct exe_path.
+        let grok = running(
+            "com.anysphere.sand",
+            Some("com.anysphere.sand"),
+            Some(r"E:\Grok Bot\Grok Bot.exe"),
+            13,
+        );
+        let grok_pin = launch_config_from_windows(&grok.windows).unwrap();
+        assert_eq!(grok_pin.exe_path.as_deref(), Some(r"E:\Grok Bot\Grok Bot.exe"));
+        assert_eq!(grok_pin.args, None);
     }
 
     #[test]

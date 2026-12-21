@@ -96,6 +96,8 @@ pub fn enumerate_taskbar_windows(
                 app_key,
                 aumid: ident.aumid,
                 exe_path: ident.exe_path,
+                is_packaged: ident.is_packaged,
+                relaunch_command: ident.relaunch_command,
                 title,
                 is_active,
                 is_minimized,

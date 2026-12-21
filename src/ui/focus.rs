@@ -81,6 +81,8 @@ mod tests {
             app_key: format!("app-{hwnd_raw}"),
             aumid: None,
             exe_path: None,
+            is_packaged: false,
+            relaunch_command: None,
             title: format!("win-{hwnd_raw}"),
             is_active,
             is_minimized,
