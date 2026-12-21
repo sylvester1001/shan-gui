@@ -2,23 +2,37 @@
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px, rgba,
+    MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 
 use super::IslandUiView;
 use super::components::tooltip::glass_tooltip;
 use super::text_shadow::{self, ShadowFontSpec, TextAlign};
 use super::typography::Typography;
-use crate::theme::GlassThemeKind;
 use crate::taskbar::{
+    menu::{SystemCornerKind, request_system_corner_menu},
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
         adjust_volume_steps, toggle_mute, toggle_notification_center, toggle_quick_settings,
     },
 };
+use crate::theme::GlassThemeKind;
 
 impl IslandUiView {
+    pub(super) fn open_system_corner_menu(
+        &mut self,
+        kind: SystemCornerKind,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        crate::taskbar::hover_tip::hide_now();
+        crate::taskbar::preview::hide_now();
+        self.clear_wave_menu_pin(cx);
+        let anchor = self.menu_anchor_for_point(position);
+        request_system_corner_menu(kind, anchor, self.menu_look());
+    }
+
     pub(super) fn fluent_glyph(&self, glyph: char, size: f32) -> AnyElement {
         let pal = self.ui_palette();
         let text = SharedString::from(glyph.to_string());
@@ -48,6 +62,7 @@ impl IslandUiView {
         child: impl IntoElement,
         tooltip: impl Fn(&Self) -> String + 'static,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_right_click: impl Fn(&mut Self, &MouseUpEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = self.ui_palette();
@@ -68,7 +83,14 @@ impl IslandUiView {
             .child(child)
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
-            }));
+            }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_right_click(this, ev, window, cx);
+                }),
+            );
         glass_tooltip(id, btn, tooltip, self.tooltip_host(), cx)
     }
 
@@ -90,7 +112,14 @@ impl IslandUiView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.fluent_glyph(network_glyph(self.sys_status.network), 16.0)),
+                .child(self.fluent_glyph(network_glyph(self.sys_status.network), 16.0))
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|view, ev: &MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        view.open_system_corner_menu(SystemCornerKind::Network, ev.position, cx);
+                    }),
+                ),
             |view| crate::taskbar::sys_controls::network_tooltip(&view.sys_status),
             tip_host.clone(),
             cx,
@@ -106,7 +135,14 @@ impl IslandUiView {
                 .child(self.fluent_glyph(
                     volume_glyph(self.sys_status.muted, self.sys_status.volume_pct),
                     16.0,
-                )),
+                ))
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|view, ev: &MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        view.open_system_corner_menu(SystemCornerKind::Volume, ev.position, cx);
+                    }),
+                ),
             |view| crate::taskbar::sys_controls::volume_tooltip(&view.sys_status),
             tip_host.clone(),
             cx,
@@ -120,7 +156,18 @@ impl IslandUiView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.fluent_glyph(battery_glyph(pct, self.sys_status.charging), 16.0)),
+                    .child(self.fluent_glyph(battery_glyph(pct, self.sys_status.charging), 16.0))
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(|view, ev: &MouseUpEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.open_system_corner_menu(
+                                SystemCornerKind::Battery,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    ),
                 |view| crate::taskbar::sys_controls::battery_tooltip(&view.sys_status),
                 tip_host.clone(),
                 cx,
@@ -147,6 +194,12 @@ impl IslandUiView {
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_quick_settings();
             }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(|view, _, _, cx| {
@@ -229,7 +282,14 @@ impl IslandUiView {
             ))
             .on_click(cx.listener(|_, _, _, _| {
                 toggle_notification_center();
-            }));
+            }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|view, ev: &MouseUpEvent, _, cx| {
+                    cx.stop_propagation();
+                    view.open_system_corner_menu(SystemCornerKind::Clock, ev.position, cx);
+                }),
+            );
         glass_tooltip(
             "btn-clock",
             btn,

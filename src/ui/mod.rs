@@ -680,11 +680,26 @@ impl Render for IslandUiView {
                     }
                 }
             })
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .child(self.render_utility_button(
                 "btn-tray-overflow",
                 self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
                 |_| "显示隐藏的图标".to_string(),
                 |view, _, _| {
+                    let anchor_x = view.tray_overflow_anchor_x_phys();
+                    crate::taskbar::shell::tray_probe::invoke_tray_overflow(
+                        view.target_workarea.map(|w| w.bottom),
+                        anchor_x,
+                    );
+                },
+                |view, _, _, _| {
+                    hover_tip::hide_now();
+                    crate::taskbar::preview::hide_now();
                     let anchor_x = view.tray_overflow_anchor_x_phys();
                     crate::taskbar::shell::tray_probe::invoke_tray_overflow(
                         view.target_workarea.map(|w| w.bottom),
@@ -707,6 +722,7 @@ impl Render for IslandUiView {
                 |_, _, _| {
                     toggle_ime();
                 },
+                |_, _, _, _| {},
                 cx,
             ))
             .child(capsule_divider())

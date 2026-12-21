@@ -8,6 +8,7 @@ mod model;
 pub(crate) mod popup;
 mod render;
 mod start_menu;
+mod sys_corner_menu;
 mod window_menu;
 
 pub use bar_menu::{
@@ -16,6 +17,7 @@ pub use bar_menu::{
 };
 pub use crate::taskbar::popup::MenuAnchor;
 pub use start_menu::request_start_context_menu;
+pub use sys_corner_menu::{SystemCornerKind, request_system_corner_menu};
 pub use window_menu::{AppContextMenu, ContextMenuKind, request_app_context_menu};
 pub(crate) use window_menu::{localized_pin_display_name, resolve_shell_app_display_name};
 

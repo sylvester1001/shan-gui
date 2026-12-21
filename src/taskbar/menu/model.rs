@@ -15,6 +15,8 @@ pub(super) enum MenuIcon {
     Bitmap(IconBitmap),
     /// Fixed-width icon slot reserved while the Jump List icon resolves asynchronously.
     Pending(JumpIconSpec),
+    /// Single Unicode glyph rendered via DirectWrite using `Segoe Fluent Icons`.
+    FluentGlyph(char),
     Pin,
     Unpin,
     Close,

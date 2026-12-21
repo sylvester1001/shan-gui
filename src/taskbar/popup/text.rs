@@ -4,7 +4,9 @@
 //! correction so menu text matches the taskbar's fullness and 2D anti-aliasing.
 
 use anyhow::{Context, Result};
-use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+};
 
 use crate::dwrite::{self, FontPair, LayoutOptions, correct_alpha, unpack_rgba};
 use crate::fonts::MenuFonts;
@@ -15,6 +17,15 @@ pub(crate) struct LabelPaint {
     pub text: String,
     pub x: f32,
     pub y: f32,
+    pub color: u32,
+}
+
+pub(crate) struct GlyphPaint {
+    pub glyph: char,
+    pub x: f32,
+    pub y: f32,
+    pub box_size: f32,
+    pub font_px: f32,
     pub color: u32,
 }
 
@@ -109,6 +120,83 @@ pub(crate) fn paint_labels(
                                 continue;
                             }
                             let src = premul(r, g, b, coverage);
+                            let index = (py * width + px) as usize;
+                            pixels[index] = over(src, pixels[index]);
+                        }
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Draws single-codepoint `Segoe Fluent Icons` glyphs centered inside each `(x, y, box_size, box_size)`
+/// slot into `pixels` (premultiplied BGRA). Uses DirectWrite with the same contrast curve as labels.
+pub(crate) fn paint_fluent_glyphs(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    glyphs: &[GlyphPaint],
+) -> Result<()> {
+    if glyphs.is_empty() || width <= 0 || height <= 0 {
+        return Ok(());
+    }
+    let font_pair = FontPair {
+        latin_family: "Segoe Fluent Icons",
+        latin_weight: 400,
+        cjk_family: "Segoe Fluent Icons",
+        cjk_weight: 400,
+    };
+    dwrite::with_context(|draw| {
+        let mut buf = [0u8; 4];
+        for g in glyphs {
+            let text = g.glyph.encode_utf8(&mut buf);
+            let (r, g_c, b, a_color) = unpack_rgba(g.color);
+            let a_scale = a_color as f32 / 255.0;
+            let layout = draw.create_layout(
+                text,
+                font_pair,
+                LayoutOptions {
+                    font_px: g.font_px.max(1.0),
+                    max_width: g.box_size.max(1.0),
+                    max_height: g.box_size.max(1.0) * 2.0,
+                    align: DWRITE_TEXT_ALIGNMENT_CENTER,
+                    no_wrap: true,
+                    trim_ellipsis: false,
+                },
+            )?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let draw_y = if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                g.y + (g.box_size - metrics.height) * 0.5
+            } else {
+                g.y + (g.box_size - g.font_px) * 0.5
+            };
+            draw.rasterize_glyph_runs(
+                &layout,
+                g.x.round(),
+                draw_y.round(),
+                true,
+                false,
+                &mut |left, top, tex_w, tex_h, alpha| {
+                    for row in 0..tex_h {
+                        for col in 0..tex_w {
+                            let raw = alpha[(row * tex_w + col) as usize];
+                            if raw == 0 {
+                                continue;
+                            }
+                            let px = left + col;
+                            let py = top + row;
+                            if px < 0 || py < 0 || px >= width || py >= height {
+                                continue;
+                            }
+                            let corrected =
+                                correct_alpha(raw as f32 / 255.0, r, g_c, b) * a_scale;
+                            let coverage = (corrected * 255.0).round().clamp(0.0, 255.0) as u32;
+                            if coverage == 0 {
+                                continue;
+                            }
+                            let src = premul(r, g_c, b, coverage);
                             let index = (py * width + px) as usize;
                             pixels[index] = over(src, pixels[index]);
                         }
