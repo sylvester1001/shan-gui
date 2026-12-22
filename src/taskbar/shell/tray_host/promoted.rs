@@ -47,6 +47,28 @@ pub fn normalize_tray_exe_path(path: &str) -> String {
     stripped.to_ascii_lowercase()
 }
 
+/// Compares two normalized exe strings. Uses strict full-path equality when both contain
+/// directory separators, and falls back to filename equality when either side is a bare
+/// executable name (e.g. `"taskmgr.exe"` obtained via Toolhelp for an elevated process).
+fn exe_matches(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.contains('\\') && b.contains('\\') {
+        return false;
+    }
+    let base_a = a.rsplit('\\').next().unwrap_or(a);
+    let base_b = b.rsplit('\\').next().unwrap_or(b);
+    !base_a.is_empty() && base_a == base_b
+}
+
+fn opt_exe_matches(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => exe_matches(x, y),
+        _ => false,
+    }
+}
+
 /// Normalizes a braced GUID string to uppercase `{XXXXXXXX-...}`.
 pub fn normalize_guid_str(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_ascii_uppercase();
@@ -236,7 +258,7 @@ pub fn match_promoted_indices(
             .find(|(ri, r)| {
                 !rule_claimed[*ri]
                     && r.guid.is_none()
-                    && r.exe.as_deref() == Some(exe.as_str())
+                    && opt_exe_matches(r.exe.as_deref(), Some(exe.as_str()))
                     && match r.uid {
                         Some(want_uid) => want_uid == cand.uid,
                         None => true,
@@ -260,14 +282,18 @@ pub fn match_promoted_indices(
 
         let live_same_exe = candidates
             .iter()
-            .filter(|c| c.guid_upper.is_none() && c.exe_norm.as_deref() == Some(exe.as_str()))
+            .filter(|c| {
+                c.guid_upper.is_none() && opt_exe_matches(c.exe_norm.as_deref(), Some(exe.as_str()))
+            })
             .count();
         if live_same_exe != 1 {
             continue;
         }
 
         let mut matching_rules = norm_rules.iter().enumerate().filter(|(ri, r)| {
-            !rule_claimed[*ri] && r.guid.is_none() && r.exe.as_deref() == Some(exe.as_str())
+            !rule_claimed[*ri]
+                && r.guid.is_none()
+                && opt_exe_matches(r.exe.as_deref(), Some(exe.as_str()))
         });
         if let Some((ri, _)) = matching_rules.next() {
             if matching_rules.next().is_none() {
@@ -304,7 +330,7 @@ pub fn promote_or_reorder_tray_icon(
         } else {
             c.guid_upper.is_none()
                 && entry_cand.guid_upper.is_none()
-                && c.exe_norm == entry_cand.exe_norm
+                && opt_exe_matches(c.exe_norm.as_deref(), entry_cand.exe_norm.as_deref())
                 && c.uid == entry_cand.uid
         }
     });
@@ -404,7 +430,7 @@ pub fn demote_tray_icon(
         } else {
             c.guid_upper.is_none()
                 && entry_cand.guid_upper.is_none()
-                && c.exe_norm == entry_cand.exe_norm
+                && opt_exe_matches(c.exe_norm.as_deref(), entry_cand.exe_norm.as_deref())
                 && c.uid == entry_cand.uid
         }
     });
@@ -690,5 +716,45 @@ mod tests {
         ));
         let labels: Vec<&str> = rules.iter().filter_map(|r| r.label.as_deref()).collect();
         assert_eq!(labels, vec!["B", "A", "Offline"]);
+    }
+
+    #[test]
+    fn toolhelp_bare_exe_name_matches_elevated_and_full_path_rules() {
+        let taskmgr_cand = TrayMatchCandidate::new(None, Some("Taskmgr.exe"), 1999);
+        let full_path_rule = PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"c:\windows\system32\taskmgr.exe".into()),
+            uid: Some(1999),
+            label: Some("Task Manager".into()),
+        };
+        assert_eq!(
+            match_promoted_indices(&[taskmgr_cand.clone()], &[full_path_rule]),
+            vec![Some(0)]
+        );
+
+        let mut rules = Vec::new();
+        let cfg = PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some("taskmgr.exe".into()),
+            uid: Some(1999),
+            label: Some("Task Manager".into()),
+        };
+        assert!(promote_or_reorder_tray_icon(
+            &mut rules,
+            &taskmgr_cand,
+            cfg,
+            &[],
+            0
+        ));
+        assert_eq!(
+            match_promoted_indices(&[taskmgr_cand.clone()], &rules),
+            vec![Some(0)]
+        );
+        assert!(demote_tray_icon(
+            &mut rules,
+            &taskmgr_cand,
+            &[taskmgr_cand.clone()]
+        ));
+        assert!(rules.is_empty());
     }
 }

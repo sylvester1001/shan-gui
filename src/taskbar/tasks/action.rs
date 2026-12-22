@@ -7,7 +7,8 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindow, PostMessageW, SC_CLOSE,
-        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_SYSCOMMAND,
+        SC_MINIMIZE, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
+        ShowWindowAsync, SwitchToThisWindow, WM_SYSCOMMAND,
     },
 };
 
@@ -67,21 +68,55 @@ impl WindowController for DirectController {
                 // clicked (the UI). The broker relies on this call already having run.
                 WindowAction::Activate => {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    if IsIconic(hwnd).as_bool() {
+                    let iconic = IsIconic(hwnd).as_bool();
+                    if iconic {
+                        // Send `SC_RESTORE` (matching Explorer taskbar / Alt-Tab) in addition to
+                        // `SW_RESTORE` so custom-frame elevated apps like Win11 Task Manager
+                        // actually un-minimize when triggered from the background broker.
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_RESTORE as usize),
+                            LPARAM(0),
+                        );
                         let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                     }
-                    let _ = SetForegroundWindow(hwnd);
+                    let fg_ok = SetForegroundWindow(hwnd).as_bool();
+                    if iconic || !fg_ok {
+                        SwitchToThisWindow(hwnd, true);
+                    }
                 }
                 WindowAction::Restore => {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_RESTORE as usize),
+                        LPARAM(0),
+                    );
                     let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
+                    if !SetForegroundWindow(hwnd).as_bool() {
+                        SwitchToThisWindow(hwnd, true);
+                    }
                 }
                 WindowAction::Maximize => {
                     let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
                     let _ = SetForegroundWindow(hwnd);
                 }
                 WindowAction::Minimize => {
-                    let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                    // Send `WM_SYSCOMMAND(SC_MINIMIZE)` just like Explorer's native taskbar and
+                    // the window's `-` button so custom-frame / minimize-to-tray apps (including
+                    // Win11 Task Manager) actually minimize instead of ignoring `ShowWindowAsync`.
+                    if PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MINIMIZE as usize),
+                        LPARAM(0),
+                    )
+                    .is_err()
+                    {
+                        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                    }
                 }
                 WindowAction::Close => {
                     let _ = PostMessageW(

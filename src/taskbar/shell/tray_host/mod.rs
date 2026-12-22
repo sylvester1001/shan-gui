@@ -26,9 +26,13 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, LRESULT, WPARAM},
         System::{
             DataExchange::COPYDATASTRUCT,
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
             LibraryLoader::GetModuleHandleW,
             SystemInformation::GetTickCount64,
             Threading::{
@@ -518,6 +522,13 @@ pub fn commit_promote_or_reorder(entry: &TrayIconEntry, insert_before_visible_id
         &visible_cands,
         insert_before_visible_idx,
     );
+    log::info!(
+        "[tray-host] promote/reorder exe={:?} guid={:?} uid={} insert_idx={} changed={changed}",
+        entry.exe_path,
+        entry.key.guid.map(WireGuid::to_braced_upper),
+        entry.key.uid,
+        insert_before_visible_idx
+    );
     if !changed {
         return false;
     }
@@ -598,16 +609,124 @@ fn align_proxy_geometry(rect: PhysRect) {
     }
 }
 
-/// Dispatches a left / double-left / right / middle click to a captured tray icon's owner window.
+/// Dispatches a left / double-left / right / middle click to a captured tray icon's owner window,
+/// routing elevated targets through the high-integrity broker pipe because `SendNotifyMessageW`
+/// silently drops UIPI-blocked messages while still returning `TRUE`.
 pub fn dispatch_tray_click(entry: &TrayIconEntry, click: TrayClickKind, cursor_x: i32, cursor_y: i32) {
-    let hwnd = HWND(entry.key.hwnd_raw as *mut _);
-    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return;
-    }
     if entry.callback_message == 0 {
         return;
     }
-    let msgs = build_click_messages(entry.version, entry.key.uid, click, cursor_x, cursor_y);
+    let needs_broker = crate::taskbar::tasks::window_needs_broker(entry.key.hwnd_raw);
+    log::debug!(
+        "[tray-host] click tip={:?} hwnd={:#x} uid={} cb={:#x} ver={} kind={:?} needs_broker={needs_broker}",
+        entry.tooltip,
+        entry.key.hwnd_raw,
+        entry.key.uid,
+        entry.callback_message,
+        entry.version,
+        click,
+    );
+
+    if needs_broker {
+        if crate::broker::is_available() {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            let req = crate::broker::TrayClickRequest {
+                hwnd_raw: entry.key.hwnd_raw,
+                uid: entry.key.uid,
+                callback_message: entry.callback_message,
+                version: entry.version,
+                click,
+                cursor_x,
+                cursor_y,
+            };
+            let _ = std::thread::Builder::new()
+                .name("broker-tray-click".into())
+                .spawn(move || {
+                    if let Err(err) = crate::broker::send_tray_click(req) {
+                        log::warn!(
+                            "[tray-host] broker tray click failed hwnd={:#x} uid={}: {err}; trying direct fallback",
+                            req.hwnd_raw,
+                            req.uid
+                        );
+                        let _ = dispatch_tray_click_raw(
+                            req.hwnd_raw,
+                            req.uid,
+                            req.callback_message,
+                            req.version,
+                            req.click,
+                            req.cursor_x,
+                            req.cursor_y,
+                        );
+                    }
+                });
+            return;
+        }
+        log::info!(
+            "[tray-host] elevated tray click hwnd={:#x} uid={} needs broker (broker not running)",
+            entry.key.hwnd_raw,
+            entry.key.uid
+        );
+    }
+
+    if let Err(code) = dispatch_tray_click_raw(
+        entry.key.hwnd_raw,
+        entry.key.uid,
+        entry.callback_message,
+        entry.version,
+        click,
+        cursor_x,
+        cursor_y,
+    ) {
+        if code == ERROR_ACCESS_DENIED.0 && crate::broker::is_available() {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            let req = crate::broker::TrayClickRequest {
+                hwnd_raw: entry.key.hwnd_raw,
+                uid: entry.key.uid,
+                callback_message: entry.callback_message,
+                version: entry.version,
+                click,
+                cursor_x,
+                cursor_y,
+            };
+            let _ = std::thread::Builder::new()
+                .name("broker-tray-click".into())
+                .spawn(move || {
+                    let _ = crate::broker::send_tray_click(req);
+                });
+        } else {
+            log::debug!(
+                "[tray-host] tray click delivery failed hwnd={:#x} uid={} win32_err={code}",
+                entry.key.hwnd_raw,
+                entry.key.uid
+            );
+        }
+    }
+}
+
+/// Low-level tray callback click delivery shared by both direct UI dispatch and the elevated
+/// broker helper. Returns `Err(win32_error_code)` when `SendNotifyMessageW` fails (e.g.
+/// `ERROR_ACCESS_DENIED` on UIPI block against an elevated tray owner).
+pub(crate) fn dispatch_tray_click_raw(
+    hwnd_raw: isize,
+    uid: u32,
+    callback_message: u32,
+    version: u32,
+    click: TrayClickKind,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> Result<(), u32> {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(0);
+    }
+    if callback_message == 0 {
+        return Err(0);
+    }
+    let msgs = build_click_messages(version, uid, click, cursor_x, cursor_y);
     unsafe {
         let mut target_pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
@@ -631,19 +750,19 @@ pub fn dispatch_tray_click(entry: &TrayIconEntry, click: TrayClickKind, cursor_x
             let _ = SetForegroundWindow(hwnd);
         }
 
-        log::debug!(
-            "[tray-host] click tip={:?} hwnd={:#x} uid={} cb={:#x} ver={} kind={:?} asfw={asfw_pid_ok}",
-            entry.tooltip,
-            entry.key.hwnd_raw,
-            entry.key.uid,
-            entry.callback_message,
-            entry.version,
-            click,
-        );
         for (wp, lp) in msgs {
-            let _ = SendNotifyMessageW(hwnd, entry.callback_message, wp, lp);
+            if let Err(err) = SendNotifyMessageW(hwnd, callback_message, wp, lp) {
+                let hr = err.code().0 as u32;
+                let code = if hr & 0xFFFF_0000 == 0x8007_0000 {
+                    hr & 0xFFFF
+                } else {
+                    hr
+                };
+                return Err(code);
+            }
         }
     }
+    Ok(())
 }
 
 /// Dispatches pointer hover enter/leave messages (`WM_MOUSEMOVE` + `NIN_POPUPOPEN`/`CLOSE` on v4).
@@ -1419,20 +1538,55 @@ fn query_exe_path(pid: u32) -> Option<String> {
         return None;
     }
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
-            return None;
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = vec![0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if ok && len > 0 {
+                return Some(String::from_utf16_lossy(&buf[..len as usize]));
+            }
         }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+    // Elevated / protected processes (such as Taskmgr.exe) deny `OpenProcess` from medium
+    // integrity; Toolhelp snapshot always resolves their executable filename cleanly.
+    query_exe_name_via_toolhelp(pid)
+}
+
+fn query_exe_name_via_toolhelp(pid: u32) -> Option<String> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == pid {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    if !name.is_empty() {
+                        found = Some(name);
+                    }
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
     }
 }

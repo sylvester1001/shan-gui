@@ -33,14 +33,14 @@ use windows::{
             },
             Threading::GetCurrentProcessId,
         },
-        UI::WindowsAndMessaging::IsWindow,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, WM_USER},
     },
     core::HSTRING,
 };
 
 use super::identity::is_trusted_peer;
 use super::pipe_security::PipeSecurity;
-use super::protocol::{self, ErrCode, ReadLineError};
+use super::protocol::{self, ErrCode, ReadLineError, Request, TrayClickRequest};
 use crate::taskbar::tasks::{
     DirectController, WindowAction, WindowController, is_valid_task_window,
 };
@@ -50,6 +50,8 @@ const MAX_INFLIGHT: usize = 16;
 pub trait BrokerBackend: Send + Sync {
     fn is_valid_target(&self, hwnd_raw: isize) -> bool;
     fn perform(&self, hwnd_raw: isize, action: WindowAction) -> bool;
+    fn is_valid_tray_target(&self, hwnd_raw: isize) -> bool;
+    fn perform_tray_click(&self, req: TrayClickRequest) -> bool;
 }
 
 struct Win32Backend;
@@ -70,6 +72,37 @@ impl BrokerBackend for Win32Backend {
 
     fn perform(&self, hwnd_raw: isize, action: WindowAction) -> bool {
         DirectController.perform(hwnd_raw, action)
+    }
+
+    fn is_valid_tray_target(&self, hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid != GetCurrentProcessId()
+        }
+    }
+
+    fn perform_tray_click(&self, req: TrayClickRequest) -> bool {
+        if !(WM_USER..=0xFFFF).contains(&req.callback_message) {
+            return false;
+        }
+        crate::taskbar::shell::tray_host::dispatch_tray_click_raw(
+            req.hwnd_raw,
+            req.uid,
+            req.callback_message,
+            req.version,
+            req.click,
+            req.cursor_x,
+            req.cursor_y,
+        )
+        .is_ok()
     }
 }
 
@@ -275,26 +308,44 @@ fn handle_connection(
         Err(code) => Err(code),
         Ok(line) => match protocol::parse_request(&line) {
             Err(code) => Err(code),
-            Ok(request) => {
-                if !backend.is_valid_target(request.hwnd_raw) {
+            Ok(Request::Window { action, hwnd_raw }) => {
+                if !backend.is_valid_target(hwnd_raw) {
                     log::info!(
-                        "[broker] invalid target hwnd={} pid={pid} action={:?}",
-                        request.hwnd_raw,
-                        request.action
+                        "[broker] invalid target hwnd={hwnd_raw} pid={pid} action={action:?}"
                     );
                     Err(ErrCode::InvalidTarget)
-                } else if backend.perform(request.hwnd_raw, request.action) {
+                } else if backend.perform(hwnd_raw, action) {
+                    log::info!("[broker] ok {action:?} hwnd={hwnd_raw} pid={pid}");
+                    Ok(())
+                } else {
+                    log::warn!("[broker] failed {action:?} hwnd={hwnd_raw} pid={pid}");
+                    Err(ErrCode::Failed)
+                }
+            }
+            Ok(Request::TrayClick(req)) => {
+                if !backend.is_valid_tray_target(req.hwnd_raw) {
                     log::info!(
-                        "[broker] ok {:?} hwnd={} pid={pid}",
-                        request.action,
-                        request.hwnd_raw
+                        "[broker] invalid tray target hwnd={} uid={} pid={pid}",
+                        req.hwnd_raw,
+                        req.uid
+                    );
+                    Err(ErrCode::InvalidTarget)
+                } else if backend.perform_tray_click(req) {
+                    log::info!(
+                        "[broker] ok tray-click {:?} hwnd={} uid={} cb={:#x} pid={pid}",
+                        req.click,
+                        req.hwnd_raw,
+                        req.uid,
+                        req.callback_message
                     );
                     Ok(())
                 } else {
                     log::warn!(
-                        "[broker] failed {:?} hwnd={} pid={pid}",
-                        request.action,
-                        request.hwnd_raw
+                        "[broker] failed tray-click {:?} hwnd={} uid={} cb={:#x} pid={pid}",
+                        req.click,
+                        req.hwnd_raw,
+                        req.uid,
+                        req.callback_message
                     );
                     Err(ErrCode::Failed)
                 }
@@ -340,7 +391,8 @@ mod tests {
         core::HSTRING,
     };
 
-    use super::{BrokerBackend, serve};
+    use super::{BrokerBackend, TrayClickRequest, protocol, serve};
+    use crate::taskbar::shell::tray_host::TrayClickKind;
     use crate::taskbar::tasks::WindowAction;
 
     struct Mock {
@@ -348,6 +400,7 @@ mod tests {
         perform_ok: bool,
         block: bool,
         calls: Mutex<Vec<(WindowAction, isize)>>,
+        tray_calls: Mutex<Vec<TrayClickRequest>>,
         release: Mutex<bool>,
         cv: Condvar,
     }
@@ -365,6 +418,15 @@ mod tests {
                     released = self.cv.wait(released).unwrap();
                 }
             }
+            self.perform_ok
+        }
+
+        fn is_valid_tray_target(&self, hwnd_raw: isize) -> bool {
+            self.valid && hwnd_raw != 0
+        }
+
+        fn perform_tray_click(&self, req: TrayClickRequest) -> bool {
+            self.tray_calls.lock().unwrap().push(req);
             self.perform_ok
         }
     }
@@ -462,6 +524,7 @@ mod tests {
             perform_ok,
             block: false,
             calls: Mutex::new(Vec::new()),
+            tray_calls: Mutex::new(Vec::new()),
             release: Mutex::new(false),
             cv: Condvar::new(),
         })
@@ -488,10 +551,38 @@ mod tests {
             "ERR BAD_REQUEST\n"
         );
         assert_eq!(
-            exchange(&running.name, &vec![b'A'; 80]),
+            exchange(&running.name, &vec![b'A'; protocol::MAX_LINE + 16]),
             "ERR BAD_REQUEST\n"
         );
         assert!(mock.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tray_click_request_is_validated_and_dispatched() {
+        let mock = plain_mock(true, true);
+        let running = start(Arc::clone(&mock), allow_all);
+        assert_eq!(
+            exchange(&running.name, b"TBB1 TRAY_CLICK 4096 2 32769 4 RIGHT -10 1050\n"),
+            "OK\n"
+        );
+        assert_eq!(
+            mock.tray_calls.lock().unwrap().as_slice(),
+            &[TrayClickRequest {
+                hwnd_raw: 4096,
+                uid: 2,
+                callback_message: 32769,
+                version: 4,
+                click: TrayClickKind::Right,
+                cursor_x: -10,
+                cursor_y: 1050,
+            }]
+        );
+        // System message (< WM_USER) must be rejected before reaching backend.
+        assert_eq!(
+            exchange(&running.name, b"TBB1 TRAY_CLICK 4096 2 16 4 LEFT 0 0\n"),
+            "ERR BAD_REQUEST\n"
+        );
+        assert_eq!(mock.tray_calls.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -547,6 +638,7 @@ mod tests {
             perform_ok: true,
             block: true,
             calls: Mutex::new(Vec::new()),
+            tray_calls: Mutex::new(Vec::new()),
             release: Mutex::new(false),
             cv: Condvar::new(),
         });
