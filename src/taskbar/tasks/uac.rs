@@ -60,6 +60,24 @@ pub fn native_button_matches(name: &str, auto_id: &str, target: &NativeButtonTar
     false
 }
 
+/// Fast UI-thread UAC check that avoids `SHGetPropertyStoreForWindow` COM overhead on
+/// normal taskbar clicks. UAC consent prompts always use `#32770` or `Credential Dialog Xaml Host`.
+pub(super) fn is_uac_hwnd_fast(hwnd: HWND) -> bool {
+    let class_name = get_window_class(hwnd);
+    if !matches!(class_name.as_str(), "#32770" | "Credential Dialog Xaml Host") {
+        return false;
+    }
+    let title = get_window_title(hwnd);
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if let Some(exe_name) = crate::win32::window::process_exe_name(pid) {
+        return exe_name == "consent.exe";
+    }
+    is_uac_window(None, &class_name, &title)
+}
+
 pub(super) fn build_native_target(hwnd: HWND) -> NativeButtonTarget {
     let class_name = get_window_class(hwnd);
     let title = get_window_title(hwnd);

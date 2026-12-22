@@ -7,8 +7,8 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindow, PostMessageW, SC_CLOSE,
-        SC_MINIMIZE, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
-        ShowWindowAsync, SwitchToThisWindow, WM_SYSCOMMAND,
+        SC_MINIMIZE, SW_MAXIMIZE, SW_MINIMIZE, SetForegroundWindow, ShowWindowAsync,
+        SwitchToThisWindow, WM_SYSCOMMAND,
     },
 };
 
@@ -68,36 +68,18 @@ impl WindowController for DirectController {
                 // clicked (the UI). The broker relies on this call already having run.
                 WindowAction::Activate => {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let iconic = IsIconic(hwnd).as_bool();
-                    if iconic {
-                        // Send `SC_RESTORE` (matching Explorer taskbar / Alt-Tab) in addition to
-                        // `SW_RESTORE` so custom-frame elevated apps like Win11 Task Manager
-                        // actually un-minimize when triggered from the background broker.
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_SYSCOMMAND,
-                            WPARAM(SC_RESTORE as usize),
-                            LPARAM(0),
-                        );
-                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                    }
-                    let fg_ok = SetForegroundWindow(hwnd).as_bool();
-                    if iconic || !fg_ok {
+                    if IsIconic(hwnd).as_bool() {
+                        // Single atomic Explorer / Alt-Tab restore + foreground activation:
+                        // sends `SC_RESTORE` and activates without stacking duplicate async
+                        // restore transitions that hitch DWM / WinUI 3 windows.
+                        SwitchToThisWindow(hwnd, true);
+                    } else if !SetForegroundWindow(hwnd).as_bool() {
                         SwitchToThisWindow(hwnd, true);
                     }
                 }
                 WindowAction::Restore => {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let _ = PostMessageW(
-                        Some(hwnd),
-                        WM_SYSCOMMAND,
-                        WPARAM(SC_RESTORE as usize),
-                        LPARAM(0),
-                    );
-                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                    if !SetForegroundWindow(hwnd).as_bool() {
-                        SwitchToThisWindow(hwnd, true);
-                    }
+                    SwitchToThisWindow(hwnd, true);
                 }
                 WindowAction::Maximize => {
                     let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
