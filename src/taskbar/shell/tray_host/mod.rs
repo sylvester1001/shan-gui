@@ -299,6 +299,10 @@ pub fn import_native_tray_pins_if_needed(watcher: &mut BarConfigWatcher) {
 /// Replaces the active ordered list of promoted bar tray icons and immediately wakes
 /// `tray-proxy-host` to re-sort and republish the bar & overflow snapshots.
 pub fn set_pinned_tray_icons(rules: Vec<PinnedTrayIconConfig>) {
+    apply_pinned_tray_icons(rules, false);
+}
+
+fn apply_pinned_tray_icons(rules: Vec<PinnedTrayIconConfig>, sync_republish: bool) {
     if let Ok(mut guard) = shared_pinned_rules().lock() {
         if *guard == rules {
             return;
@@ -310,6 +314,20 @@ pub fn set_pinned_tray_icons(rules: Vec<PinnedTrayIconConfig>) {
         let hwnd = HWND(raw as *mut _);
         unsafe {
             if IsWindow(Some(hwnd)).as_bool() {
+                if sync_republish {
+                    let ok = SendMessageTimeoutW(
+                        hwnd,
+                        WM_APP_RELOAD_RULES,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        None,
+                    );
+                    if ok.0 != 0 {
+                        return;
+                    }
+                }
                 let _ = PostMessageW(Some(hwnd), WM_APP_RELOAD_RULES, WPARAM(0), LPARAM(0));
             }
         }
@@ -507,7 +525,7 @@ pub fn commit_promote_or_reorder(entry: &TrayIconEntry, insert_before_visible_id
         log::warn!("[tray-host] failed to save reordered tray pins to {:?}: {err}", path);
         return false;
     }
-    set_pinned_tray_icons(cfg.pinned_tray_icons);
+    apply_pinned_tray_icons(cfg.pinned_tray_icons, true);
     crate::taskbar::menu::mark_bar_config_dirty();
     true
 }
@@ -542,7 +560,7 @@ pub fn commit_demote_tray_icon(entry: &TrayIconEntry) -> bool {
         log::warn!("[tray-host] failed to save demoted tray pins to {:?}: {err}", path);
         return false;
     }
-    set_pinned_tray_icons(cfg.pinned_tray_icons);
+    apply_pinned_tray_icons(cfg.pinned_tray_icons, true);
     crate::taskbar::menu::mark_bar_config_dirty();
     true
 }

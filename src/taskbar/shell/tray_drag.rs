@@ -220,6 +220,7 @@ enum Session {
         scale: f32,
         ghost_w: i32,
         ghost_h: i32,
+        resting_rects: TrayRectSnapshot,
         target: TrayDropTarget,
         overflow_open_ctx: Option<(MenuAnchor, MenuLook)>,
         auto_opened_overflow: bool,
@@ -375,8 +376,8 @@ fn tick_drag(hwnd: HWND) {
                 let scale_v = *scale;
                 let open_ctx_v = overflow_open_ctx.clone();
                 let ghost_sz = (GHOST_SIZE_LOG * scale_v).round().max(24.0) as i32;
-                let rects = tray_rect_snapshot();
-                let target = compute_drop_target(cx, cy, source_v, scale_v, &rects);
+                let resting_rects = tray_rect_snapshot();
+                let target = compute_drop_target(cx, cy, source_v, scale_v, &resting_rects);
                 let visual = TrayDragVisual {
                     source: source_v,
                     dragged_key: entry_v.key.clone(),
@@ -389,6 +390,7 @@ fn tick_drag(hwnd: HWND) {
                     scale: scale_v,
                     ghost_w: ghost_sz,
                     ghost_h: ghost_sz,
+                    resting_rects,
                     target,
                     overflow_open_ctx: open_ctx_v,
                     auto_opened_overflow: false,
@@ -408,6 +410,7 @@ fn tick_drag(hwnd: HWND) {
                 scale,
                 ghost_w,
                 ghost_h,
+                resting_rects,
                 target,
                 overflow_open_ctx,
                 auto_opened_overflow,
@@ -418,8 +421,11 @@ fn tick_drag(hwnd: HWND) {
                 if !ldown {
                     return Action::FinishCommit;
                 }
-                let rects = tray_rect_snapshot();
-                let next_target = compute_drop_target(cx, cy, *source, *scale, &rects);
+                // Keep bar/chevron rects frozen at drag-start resting coordinates so smooth
+                // slot-parting animations can never feed back into hit-test oscillation.
+                // Only refresh `overflow_popup_rect` in case `^` auto-opened mid-drag.
+                resting_rects.overflow_popup_rect = tray_rect_snapshot().overflow_popup_rect;
+                let next_target = compute_drop_target(cx, cy, *source, *scale, resting_rects);
                 let visual = if next_target != *target {
                     *target = next_target;
                     Some(TrayDragVisual {
@@ -436,7 +442,7 @@ fn tick_drag(hwnd: HWND) {
                 // an immediate visual drop target without interfering with in-bar reordering.
                 let mut open_overflow = None;
                 if *source == TrayDragSource::Bar && !*auto_opened_overflow && !tray_overflow::is_open() {
-                    let lifted_above_bar = rects
+                    let lifted_above_bar = resting_rects
                         .chevron_rect
                         .is_some_and(|c| cy < c.top - (6.0 * *scale).round() as i32);
                     if next_target == TrayDropTarget::Overflow || lifted_above_bar {
@@ -524,13 +530,10 @@ fn finish_session(hwnd: HWND, commit: bool) {
         let _ = KillTimer(Some(hwnd), TIMER_DRAG_TICK);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    DRAG_ARMED.store(false, Ordering::Release);
-    let was_dragging = DRAG_ACTIVE.swap(false, Ordering::AcqRel);
-    if was_dragging {
-        LAST_DRAG_END_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
-    }
-    publish_visual(None);
 
+    // Commit reorder/promote/demote BEFORE clearing `DRAG_ACTIVE` and `VISUAL_STATE`, so
+    // `tray_host`'s published snapshot is already updated on the exact frame the UI leaves
+    // drag mode (preventing any 1-frame snap-back or Dock width shrink bounce).
     if let Session::Dragging {
         source,
         entry,
@@ -543,25 +546,32 @@ fn finish_session(hwnd: HWND, commit: bool) {
             if auto_opened_overflow {
                 tray_overflow::close_now();
             }
-            return;
-        }
-        match target {
-            TrayDropTarget::BarInsert(idx) => {
-                let _ = commit_promote_or_reorder(&entry, idx);
-                if auto_opened_overflow {
-                    tray_overflow::close_now();
+        } else {
+            match target {
+                TrayDropTarget::BarInsert(idx) => {
+                    let _ = commit_promote_or_reorder(&entry, idx);
+                    if auto_opened_overflow {
+                        tray_overflow::close_now();
+                    }
                 }
-            }
-            TrayDropTarget::Overflow if source == TrayDragSource::Bar => {
-                let _ = commit_demote_tray_icon(&entry);
-            }
-            _ => {
-                if auto_opened_overflow {
-                    tray_overflow::close_now();
+                TrayDropTarget::Overflow if source == TrayDragSource::Bar => {
+                    let _ = commit_demote_tray_icon(&entry);
+                }
+                _ => {
+                    if auto_opened_overflow {
+                        tray_overflow::close_now();
+                    }
                 }
             }
         }
     }
+
+    DRAG_ARMED.store(false, Ordering::Release);
+    let was_dragging = DRAG_ACTIVE.swap(false, Ordering::AcqRel);
+    if was_dragging {
+        LAST_DRAG_END_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
+    }
+    publish_visual(None);
 }
 
 /// Computes the active drop target from screen coordinates `(cx, cy)` and live physical rects.

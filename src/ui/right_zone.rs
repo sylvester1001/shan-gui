@@ -1,5 +1,8 @@
 //! Right-hand utility capsule: tray overflow, IME, quick settings and clock.
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
@@ -13,8 +16,8 @@ use super::typography::Typography;
 use crate::taskbar::{
     menu::{SystemCornerKind, request_system_corner_menu},
     shell::{
-        tray_drag::{self, TrayDragSource, TrayDropTarget},
-        tray_host::{TrayClickKind, dispatch_tray_click},
+        tray_drag::{self, TrayDragSource, TrayDragVisual, TrayDropTarget},
+        tray_host::{TrayClickKind, TrayIconEntry, TrayIconKey, dispatch_tray_click},
     },
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
@@ -22,6 +25,229 @@ use crate::taskbar::{
     },
 };
 use crate::theme::GlassThemeKind;
+
+/// Logical pitch of one promoted tray slot (`28dp` button + `2dp` flex gap).
+const TRAY_SLOT_PITCH_DP: f32 = 30.0;
+/// Exponential smoothing time constant (seconds) for macOS-like liquid slot parting.
+const TRAY_PART_TAU_S: f32 = 0.055;
+
+/// Result of advancing [`TrayPartingAnim`] for one frame.
+pub(super) struct TrayPartingTick {
+    pub animating: bool,
+    /// Extra width (`dp`) that just transferred from the transient overflow-drag gap into
+    /// a newly promoted bar icon on drop, so the Dock pill can hand it off into resting
+    /// width on the exact same frame with zero shrink-then-grow bounce.
+    pub handoff_width_delta: f32,
+}
+
+/// Refresh-rate-independent smooth parting animation for promoted tray slots during drag.
+///
+/// - **In-bar reorder**: neighboring icons slide smoothly left/right (`±30dp`) to open a
+///   clean empty slot at the drop position without changing Dock width.
+/// - **Overflow-to-bar promote**: `overflow_gap_px` smoothly expands the right tray area
+///   (`0..30dp`, synchronized frame-locked with the Dock pill) while icons at `idx >= insert`
+///   slide smoothly right by `+30dp` (clamped to `overflow_gap_px`), so dragging across
+///   existing bar icons smoothly parts them one by one with zero overlap.
+#[derive(Default)]
+pub(super) struct TrayPartingAnim {
+    shifts: HashMap<TrayIconKey, f32>,
+    overflow_gap_px: f32,
+    was_dragging: bool,
+    last_source: Option<TrayDragSource>,
+    prev_icon_count: usize,
+    last_tick: Option<Instant>,
+}
+
+impl TrayPartingAnim {
+    /// Advances animation state for the current frame.
+    pub(super) fn tick(
+        &mut self,
+        icons: &[TrayIconEntry],
+        drag: Option<&TrayDragVisual>,
+    ) -> TrayPartingTick {
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
+            .unwrap_or(0.016);
+        let alpha = 1.0 - (-dt / TRAY_PART_TAU_S).exp();
+
+        if drag.is_none() {
+            if self.was_dragging {
+                self.was_dragging = false;
+                let source = self.last_source.take();
+                if source == Some(TrayDragSource::Overflow) {
+                    if icons.len() > self.prev_icon_count {
+                        // Promote committed: hand off the open gap width to the resting bar
+                        // on this exact frame and clear all offsets so every icon stays put.
+                        let handoff = self.overflow_gap_px;
+                        self.shifts.clear();
+                        self.overflow_gap_px = 0.0;
+                        self.prev_icon_count = icons.len();
+                        self.last_tick = None;
+                        return TrayPartingTick {
+                            animating: false,
+                            handoff_width_delta: handoff,
+                        };
+                    }
+                    // Overflow drag cancelled: fall through to smoothly close the open gap.
+                } else {
+                    // Bar reorder / demote / cancel: clear offsets immediately so committed
+                    // reorders land at their new layout positions with zero snap-back jump.
+                    self.shifts.clear();
+                    self.overflow_gap_px = 0.0;
+                    self.prev_icon_count = icons.len();
+                    self.last_tick = None;
+                    return TrayPartingTick {
+                        animating: false,
+                        handoff_width_delta: 0.0,
+                    };
+                }
+            }
+
+            self.prev_icon_count = icons.len();
+            if self.overflow_gap_px <= 0.25 && self.shifts.is_empty() {
+                self.overflow_gap_px = 0.0;
+                self.last_tick = None;
+                return TrayPartingTick {
+                    animating: false,
+                    handoff_width_delta: 0.0,
+                };
+            }
+
+            self.last_tick = Some(now);
+            let mut animating = false;
+            let next_gap = self.overflow_gap_px * (1.0 - alpha);
+            if next_gap < 0.25 {
+                self.overflow_gap_px = 0.0;
+            } else {
+                self.overflow_gap_px = next_gap;
+                animating = true;
+            }
+            self.shifts
+                .retain(|k, _| icons.iter().any(|e| &e.key == k));
+            for shift in self.shifts.values_mut() {
+                let next = (*shift * (1.0 - alpha)).min(self.overflow_gap_px);
+                if next.abs() < 0.25 {
+                    *shift = 0.0;
+                } else {
+                    *shift = next;
+                    animating = true;
+                }
+            }
+            if !animating {
+                self.shifts.clear();
+                self.last_tick = None;
+            }
+            return TrayPartingTick {
+                animating,
+                handoff_width_delta: 0.0,
+            };
+        }
+
+        let drag = drag.unwrap();
+        self.was_dragging = true;
+        self.last_source = Some(drag.source);
+        self.prev_icon_count = icons.len();
+        self.last_tick = Some(now);
+
+        let mut animating = false;
+
+        // 1. Overflow -> Bar extra width (`0..30dp`), frame-locked with the Dock pill.
+        let target_gap = match (drag.source, drag.target) {
+            (TrayDragSource::Overflow, TrayDropTarget::BarInsert(_)) => TRAY_SLOT_PITCH_DP,
+            _ => 0.0,
+        };
+        let next_gap = self.overflow_gap_px + (target_gap - self.overflow_gap_px) * alpha;
+        if (target_gap - next_gap).abs() < 0.25 {
+            self.overflow_gap_px = target_gap;
+        } else {
+            self.overflow_gap_px = next_gap;
+            animating = true;
+        }
+
+        // 2. Per-icon smooth horizontal parting shift.
+        let dragged_idx = if drag.source == TrayDragSource::Bar {
+            icons.iter().position(|e| e.key == drag.dragged_key)
+        } else {
+            None
+        };
+        let reorder_target = match (dragged_idx, drag.target) {
+            (Some(d), TrayDropTarget::BarInsert(ins)) => {
+                let landed = if ins > d {
+                    ins.saturating_sub(1)
+                } else {
+                    ins
+                };
+                Some((d, landed.min(icons.len().saturating_sub(1))))
+            }
+            _ => None,
+        };
+        let overflow_insert = match (drag.source, drag.target) {
+            (TrayDragSource::Overflow, TrayDropTarget::BarInsert(ins)) => Some(ins.min(icons.len())),
+            _ => None,
+        };
+
+        self.shifts
+            .retain(|k, _| icons.iter().any(|e| &e.key == k));
+        for (i, entry) in icons.iter().enumerate() {
+            let target_x = if let Some((d, landed)) = reorder_target {
+                if i == d {
+                    0.0
+                } else if landed > d && i > d && i <= landed {
+                    -TRAY_SLOT_PITCH_DP
+                } else if landed < d && i >= landed && i < d {
+                    TRAY_SLOT_PITCH_DP
+                } else {
+                    0.0
+                }
+            } else if let Some(ins) = overflow_insert {
+                if i >= ins {
+                    TRAY_SLOT_PITCH_DP
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let cur = self.shifts.entry(entry.key.clone()).or_insert(0.0);
+            let mut next = *cur + (target_x - *cur) * alpha;
+            if drag.source == TrayDragSource::Overflow {
+                // Never let any icon shift past the currently open trailing margin into IME.
+                next = next.clamp(0.0, self.overflow_gap_px);
+            }
+            if (target_x.min(if drag.source == TrayDragSource::Overflow {
+                self.overflow_gap_px
+            } else {
+                target_x
+            }) - next)
+                .abs()
+                < 0.25
+                && (target_x - next).abs() < 0.25
+            {
+                *cur = target_x;
+            } else {
+                *cur = next;
+                animating = true;
+            }
+        }
+
+        TrayPartingTick {
+            animating,
+            handoff_width_delta: 0.0,
+        }
+    }
+
+    pub(super) fn shift_for(&self, key: &TrayIconKey) -> f32 {
+        self.shifts.get(key).copied().unwrap_or(0.0)
+    }
+
+    /// Extra logical width (`dp`) currently opened for an incoming overflow-to-bar drag.
+    pub(super) fn extra_width(&self) -> f32 {
+        self.overflow_gap_px
+    }
+}
 
 impl IslandUiView {
     pub(super) fn open_system_corner_menu(
@@ -102,24 +328,22 @@ impl IslandUiView {
         let pal = self.ui_palette();
         let hover_bg: Hsla = rgba(pal.right_item_hover).into();
         let active_bg: Hsla = rgba(pal.right_item_pressed).into();
+        let drag_active = self.tray_drag_visual.is_some();
         let drop_on_overflow = self
             .tray_drag_visual
             .as_ref()
             .is_some_and(|v| v.target == TrayDropTarget::Overflow);
-        let drop_empty_bar = self.promoted_tray_icons.is_empty()
-            && self
-                .tray_drag_visual
-                .as_ref()
-                .is_some_and(|v| v.target == TrayDropTarget::BarInsert(0));
+        let empty_bar_gap = if self.promoted_tray_icons.is_empty() {
+            self.tray_parting.extra_width()
+        } else {
+            0.0
+        };
 
         let mut btn = div()
             .id("btn-tray-overflow")
-            .relative()
             .px(px(9.0))
             .h(px(self.inner_item_height()))
             .rounded(px(self.inner_item_radius()))
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(active_bg))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -150,19 +374,25 @@ impl IslandUiView {
                     );
                 }),
             );
+        if !drag_active {
+            btn = btn
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg));
+        }
         if drop_on_overflow {
             btn = btn.bg(hover_bg);
         }
-        if drop_empty_bar {
-            btn = btn.child(tray_drop_line(false));
-        }
-        glass_tooltip(
+        let mut wrapped = glass_tooltip(
             "btn-tray-overflow",
             btn,
             |_| "显示隐藏的图标".to_string(),
             self.tooltip_host(),
             cx,
-        )
+        );
+        if empty_bar_gap > 0.25 {
+            wrapped = wrapped.mr(px(empty_bar_gap));
+        }
+        wrapped
     }
 
     pub(super) fn render_promoted_tray_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -185,17 +415,22 @@ impl IslandUiView {
                 let id_str = format!("tray-{idx}-{:x}-{}", entry.key.hwnd_raw, entry.key.uid);
                 let btn_id = SharedString::from(id_str.clone());
                 let is_dragged = drag_vis.is_some_and(|v| v.dragged_key == entry.key);
-                let show_left_line = drag_vis
-                    .is_some_and(|v| v.target == TrayDropTarget::BarInsert(idx));
-                let show_right_line = idx + 1 == total
-                    && drag_vis.is_some_and(|v| v.target == TrayDropTarget::BarInsert(total));
+                let shift_x = self.tray_parting.shift_for(&entry.key);
+                let trailing_gap = if idx + 1 == total {
+                    self.tray_parting.extra_width()
+                } else {
+                    0.0
+                };
 
-                let icon_el: AnyElement = if let Some(ref icon) = entry.icon {
-                    let mut image_el = img(icon.clone()).w(px(16.0)).h(px(16.0));
-                    if is_dragged {
-                        image_el = image_el.opacity(0.28);
-                    }
-                    image_el.into_any_element()
+                let icon_el: AnyElement = if is_dragged {
+                    // Hide original icon cleanly while its lifted ghost tracks the cursor;
+                    // neighbors part smoothly around the empty slot.
+                    div().w(px(16.0)).h(px(16.0)).into_any_element()
+                } else if let Some(ref icon) = entry.icon {
+                    img(icon.clone())
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .into_any_element()
                 } else {
                     // Preserve exact 16dp slot during explicit `hIcon=0` blink frames (e.g. WeChat)
                     // without flashing a placeholder glyph or collapsing Dock width.
@@ -214,8 +449,6 @@ impl IslandUiView {
                     .w(px(28.0))
                     .h(px(item_h))
                     .rounded(px(item_r))
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(active_bg))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -280,15 +513,21 @@ impl IslandUiView {
                             dispatch_tray_click(&entry_mid, TrayClickKind::Middle, x, y);
                         }),
                     );
-                if show_left_line {
-                    btn = btn.child(tray_drop_line(true));
+                if drag_vis.is_none() {
+                    btn = btn
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg));
                 }
-                if show_right_line {
-                    btn = btn.child(tray_drop_line(false));
+                if shift_x.abs() > 0.25 {
+                    btn = btn.left(px(shift_x));
                 }
 
-                glass_tooltip(id_str, btn, move |_| tip_text.clone(), tip_host.clone(), cx)
-                    .into_any_element()
+                let mut wrapped =
+                    glass_tooltip(id_str, btn, move |_| tip_text.clone(), tip_host.clone(), cx);
+                if trailing_gap > 0.25 {
+                    wrapped = wrapped.mr(px(trailing_gap));
+                }
+                wrapped.into_any_element()
             })
             .collect()
     }
@@ -497,22 +736,6 @@ impl IslandUiView {
             cx,
         )
     }
-}
-
-fn tray_drop_line(on_left: bool) -> AnyElement {
-    let mut bar = div()
-        .absolute()
-        .top(px(6.0))
-        .bottom(px(6.0))
-        .w(px(2.5))
-        .rounded(px(1.5))
-        .bg(rgba(0xFFFF_FFE6));
-    bar = if on_left {
-        bar.left(px(-2.0))
-    } else {
-        bar.right(px(-2.0))
-    };
-    bar.into_any_element()
 }
 
 fn current_cursor_screen_pos() -> (i32, i32) {
