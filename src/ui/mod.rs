@@ -1514,6 +1514,21 @@ impl Render for IslandUiView {
             });
         }
 
+        let region_expanded = wave_animating
+            || dock_width_animating
+            || tray_part_animating
+            || (wave_mode && self.dock_wave.gain() > 0.01)
+            || overflow_hit_phys.is_some()
+            || self.drag.is_some()
+            || self.drag_motion.is_animating(anim_now, self.scale_factor);
+        let ui_region_mode = if region_expanded {
+            win32_host::UiRegionMode::Expanded
+        } else {
+            win32_host::UiRegionMode::Resting {
+                bar_span_phys: pill_publish.1,
+            }
+        };
+
         let entity = cx.entity();
         root.children(floating_overlay).child(
             canvas(
@@ -1523,7 +1538,7 @@ impl Render for IslandUiView {
                     crate::glass::bridge::publish_bar_pill_geometry(pill_publish.0);
                     crate::glass::bridge::publish_bar_overflow_hit_rect(overflow_hit_phys);
                     #[cfg(windows)]
-                    win32_host::sync_ui_window_region(pill_publish.1, overflow_hit_phys);
+                    win32_host::sync_ui_window_region(ui_region_mode);
                     if let Some(theme) = pending_theme {
                         crate::glass::bridge::publish_theme(theme);
                     }

@@ -5,9 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
-        },
+        Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, SetWindowRgn},
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -35,6 +33,19 @@ use crate::{
 
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Async UI-thread message to apply a coalesced `SetWindowRgn` update outside GPUI's `paint()`
+/// callback (since `SetWindowRgn` synchronously dispatches `WM_WINDOWPOSCHANGING/CHANGED`).
+const WM_APP_REGION_SYNC: u32 = 0x8000 + 0x41;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UiRegionMode {
+    /// Resting bar/Dock: tightly clipped to the `60dp` glass band (and resting pill width in
+    /// Dock mode), keeping the `42dp` top headroom and transparent Dock wings click-through.
+    Resting { bar_span_phys: Option<(i32, i32)> },
+    /// Active hover wave, Dock width transition, or drag animation: expanded once to the full
+    /// `ui_hwnd` client rect so 120Hz animations make zero `SetWindowRgn` calls per frame.
+    Expanded,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UiRegionFrame {
@@ -48,89 +59,93 @@ struct UiRegionFrame {
     overflow_top_phys: i32,
 }
 
-type UiRegionKey = (Option<(i32, i32)>, Option<PhysRect>);
-
 static UI_REGION_FRAME: OnceLock<UiRegionFrame> = OnceLock::new();
-static LAST_UI_REGION: Mutex<Option<UiRegionKey>> = Mutex::new(None);
+static DESIRED_UI_REGION: Mutex<Option<UiRegionMode>> = Mutex::new(None);
+static APPLIED_UI_REGION: Mutex<Option<UiRegionMode>> = Mutex::new(None);
 
-/// Computes window-local GDI region rects `(bar_rect, optional_overflow_head_rect)` for `ui_hwnd`.
+/// Computes the window-local GDI region rect for `ui_hwnd`.
 ///
-/// Using `SetWindowRgn` instead of relying on `WM_NCHITTEST -> HTTRANSPARENT` is essential on
-/// Windows because `HTTRANSPARENT` only passes clicks through to same-thread windows, whereas
-/// kernel window regions pass hover, scroll, and clicks cleanly to maximized apps of other
-/// processes underneath the `42dp` magnification headroom and outside a centered Dock pill.
-fn compute_ui_region_rects(
-    frame: UiRegionFrame,
-    hit_span_phys: Option<(i32, i32)>,
-    overflow_hit_phys: Option<PhysRect>,
-) -> (PhysRect, Option<PhysRect>) {
-    let (bar_l, bar_r) = match hit_span_phys {
-        Some((l, r)) if r > l => {
-            let cl = (l - frame.ui_left).clamp(0, frame.ui_w);
-            let cr = (r - frame.ui_left).clamp(cl, frame.ui_w);
-            if cr > cl { (cl, cr) } else { (0, frame.ui_w) }
+/// Using `SetWindowRgn` instead of `WM_NCHITTEST -> HTTRANSPARENT` is essential on Windows
+/// because `HTTRANSPARENT` only passes clicks through to same-thread windows, whereas kernel
+/// window regions pass hover, scroll, and clicks cleanly to maximized apps of other processes
+/// underneath the `42dp` magnification headroom and outside a centered Dock pill.
+///
+/// To avoid hammering `win32k`/DWM with synchronous `SetWindowRgn` calls at 120 Hz during hover
+/// wave or width animations (which causes animation stutter and DWM/cursor stalls), `ui_hwnd`
+/// switches only on discrete `Resting <-> Expanded` state transitions.
+fn compute_ui_region_rect(frame: UiRegionFrame, mode: UiRegionMode) -> PhysRect {
+    match mode {
+        UiRegionMode::Expanded => PhysRect {
+            left: frame.ox,
+            top: frame.oy,
+            right: frame.ox + frame.ui_w,
+            bottom: frame.oy + frame.ui_h,
+        },
+        UiRegionMode::Resting { bar_span_phys } => {
+            let (bar_l, bar_r) = match bar_span_phys {
+                Some((l, r)) if r > l => {
+                    let cl = (l - frame.ui_left).clamp(0, frame.ui_w);
+                    let cr = (r - frame.ui_left).clamp(cl, frame.ui_w);
+                    if cr > cl { (cl, cr) } else { (0, frame.ui_w) }
+                }
+                _ => (0, frame.ui_w),
+            };
+            PhysRect {
+                left: frame.ox + bar_l,
+                top: frame.oy + frame.overflow_top_phys,
+                right: frame.ox + bar_r,
+                bottom: frame.oy + frame.ui_h,
+            }
         }
-        _ => (0, frame.ui_w),
-    };
-    let bar_rect = PhysRect {
-        left: frame.ox + bar_l,
-        top: frame.oy + frame.overflow_top_phys,
-        right: frame.ox + bar_r,
-        bottom: frame.oy + frame.ui_h,
-    };
-
-    let overflow_rect = overflow_hit_phys.and_then(|ov| {
-        let ol = (ov.left - frame.ui_left).clamp(0, frame.ui_w);
-        let or = (ov.right - frame.ui_left).clamp(ol, frame.ui_w);
-        let ot = (ov.top - frame.ui_top).clamp(0, frame.overflow_top_phys);
-        let ob = (ov.bottom - frame.ui_top).clamp(ot, frame.ui_h);
-        (or > ol && ob > ot).then_some(PhysRect {
-            left: frame.ox + ol,
-            top: frame.oy + ot,
-            right: frame.ox + or,
-            bottom: frame.oy + ob,
-        })
-    });
-
-    (bar_rect, overflow_rect)
+    }
 }
 
-/// Updates `ui_hwnd`'s Win32 window region to cover ONLY the live interactive bar pill plus
-/// any actively protruding magnified icon heads, keeping all transparent headroom and wings
-/// genuinely click-through across processes with zero SwapChain resize.
-pub(super) fn sync_ui_window_region(
-    hit_span_phys: Option<(i32, i32)>,
-    overflow_hit_phys: Option<PhysRect>,
-) {
+/// Schedules a coalesced `ui_hwnd` region update whenever the discrete `UiRegionMode` changes.
+/// Safe to call from inside GPUI's `paint()` callback because the actual `SetWindowRgn` runs
+/// asynchronously on `WM_APP_REGION_SYNC` at top-level message dispatch.
+pub(super) fn sync_ui_window_region(mode: UiRegionMode) {
     let Some(&frame) = UI_REGION_FRAME.get() else {
         return;
     };
-    let key: UiRegionKey = (hit_span_phys, overflow_hit_phys);
-    if let Ok(mut last) = LAST_UI_REGION.lock() {
-        if *last == Some(key) {
-            return;
+    let should_post = if let Ok(mut desired) = DESIRED_UI_REGION.lock() {
+        if *desired == Some(mode) {
+            false
+        } else {
+            *desired = Some(mode);
+            true
         }
-        *last = Some(key);
+    } else {
+        false
+    };
+    if !should_post {
+        return;
     }
 
     let hwnd = HWND(frame.hwnd_raw as *mut core::ffi::c_void);
-    let (bar_rect, overflow_rect) =
-        compute_ui_region_rects(frame, hit_span_phys, overflow_hit_phys);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = PostMessageW(Some(hwnd), WM_APP_REGION_SYNC, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
+fn apply_ui_window_region_now(frame: UiRegionFrame, mode: UiRegionMode) {
+    if let Ok(mut applied) = APPLIED_UI_REGION.lock() {
+        if *applied == Some(mode) {
+            return;
+        }
+        *applied = Some(mode);
+    }
+
+    let hwnd = HWND(frame.hwnd_raw as *mut core::ffi::c_void);
+    let rect = compute_ui_region_rect(frame, mode);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
-        let rgn = CreateRectRgn(bar_rect.left, bar_rect.top, bar_rect.right, bar_rect.bottom);
+        let rgn = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
         if rgn.is_invalid() {
             return;
-        }
-        if let Some(ov) = overflow_rect {
-            let ov_rgn = CreateRectRgn(ov.left, ov.top, ov.right, ov.bottom);
-            if !ov_rgn.is_invalid() {
-                let _ = CombineRgn(Some(rgn), Some(rgn), Some(ov_rgn), RGN_OR);
-                let _ = DeleteObject(ov_rgn.into());
-            }
         }
         // `bRedraw = false` updates kernel hit-testing and DWM composition clip without
         // forcing a redundant synchronous WM_PAINT. On success the OS owns `rgn`.
@@ -218,6 +233,15 @@ unsafe extern "system" fn ui_subclass_proc(
                 crate::taskbar::shell::shell_bar::restore_native_taskbar();
             }
         }
+        m if m == WM_APP_REGION_SYNC => {
+            if let (Some(&frame), Some(mode)) = (
+                UI_REGION_FRAME.get(),
+                DESIRED_UI_REGION.lock().ok().and_then(|g| *g),
+            ) {
+                apply_ui_window_region_now(frame, mode);
+            }
+            return LRESULT(0);
+        }
         m if m == crate::taskbar::fullscreen::WM_APP_FULLSCREEN_SYNC => {
             // Read live authoritative phase instead of queued message params so rapid
             // fullscreen / Alt+Tab transitions can never apply a stale Z-order.
@@ -294,7 +318,13 @@ pub(super) fn configure_ui_hwnd(hwnd_raw: isize, ui_phys: PhysRect, bar_phys: Ph
             overflow_top_phys: (bar_phys.top - ui_phys.top).clamp(0, ui_phys.height()),
         };
         let _ = UI_REGION_FRAME.set(frame);
-        sync_ui_window_region(None, None);
+        let initial_mode = UiRegionMode::Resting {
+            bar_span_phys: None,
+        };
+        if let Ok(mut desired) = DESIRED_UI_REGION.lock() {
+            *desired = Some(initial_mode);
+        }
+        apply_ui_window_region_now(frame, initial_mode);
 
         let _ = SetWindowSubclass(hwnd, Some(ui_subclass_proc), 3001, 0);
     }
@@ -342,9 +372,14 @@ mod tests {
         };
 
         // Full-width resting: excludes the 84px top overflow band completely.
-        let (bar, ov) = compute_ui_region_rects(frame, None, None);
+        let full = compute_ui_region_rect(
+            frame,
+            UiRegionMode::Resting {
+                bar_span_phys: None,
+            },
+        );
         assert_eq!(
-            bar,
+            full,
             PhysRect {
                 left: 8,
                 top: 84,
@@ -352,12 +387,16 @@ mod tests {
                 bottom: 204,
             }
         );
-        assert_eq!(ov, None);
 
         // Compact Dock resting: excludes both the 84px top band AND left/right transparent wings.
-        let (bar, ov) = compute_ui_region_rects(frame, Some((1200, 2640)), None);
+        let dock = compute_ui_region_rect(
+            frame,
+            UiRegionMode::Resting {
+                bar_span_phys: Some((1200, 2640)),
+            },
+        );
         assert_eq!(
-            bar,
+            dock,
             PhysRect {
                 left: 8 + (1200 - 24),
                 top: 84,
@@ -365,24 +404,17 @@ mod tests {
                 bottom: 204,
             }
         );
-        assert_eq!(ov, None);
 
-        // Active magnification wave: unions in only the tight protruding icon-head rect.
-        let head = PhysRect {
-            left: 1500,
-            top: 2040,
-            right: 1700,
-            bottom: 2082,
-        };
-        let (_, ov) = compute_ui_region_rects(frame, Some((1200, 2640)), Some(head));
+        // Active animation / magnification wave: single stable expanded rect covering full client.
+        let expanded = compute_ui_region_rect(frame, UiRegionMode::Expanded);
         assert_eq!(
-            ov,
-            Some(PhysRect {
-                left: 8 + (1500 - 24),
-                top: 2040 - 1996,
-                right: 8 + (1700 - 24),
-                bottom: 2082 - 1996,
-            })
+            expanded,
+            PhysRect {
+                left: 8,
+                top: 0,
+                right: 3800,
+                bottom: 204,
+            }
         );
     }
 }
