@@ -88,8 +88,8 @@ impl PhysRect {
 
 /// Fixed transparent headroom (logical dp) reserved above the visible `60dp` glass bar inside
 /// `ui_hwnd` so magnified Dock/merged icons can smoothly overflow past the top rim without
-/// resizing the HWND or rebuilding the SwapChain. Pixels in this band pass clicks through via
-/// `WM_NCHITTEST -> HTTRANSPARENT` unless over a live protruding icon head.
+/// resizing the HWND or rebuilding the SwapChain. `SetWindowRgn` excludes this band except
+/// over actively protruding icon heads so maximized windows underneath remain 100% interactive.
 pub const BAR_OVERFLOW_TOP_DP: f32 = 42.0;
 
 #[derive(Clone, Copy, Debug)]

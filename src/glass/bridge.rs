@@ -4,7 +4,7 @@
 //! `signal_menu` wakes the capture wait so a fade does not sit behind the
 //! idle timeout.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
@@ -22,12 +22,6 @@ static BAR_THEME: AtomicU8 = AtomicU8::new(GlassThemeKind::DarkSmoked as u8);
 static MENU_FONT_PACKED: AtomicU32 = AtomicU32::new(400u32 << 16);
 /// Active glass bar width in physical pixels (`0` bits = full `bar_rect.width()`).
 static BAR_WIDTH_PHYS: AtomicU32 = AtomicU32::new(0);
-/// Packed physical screen X span `(left << 32) | right` of the active interactive pill
-/// (`0` = entire `ui_hwnd` accepts input). Used by `ui_hwnd`'s `WM_NCHITTEST` so transparent
-/// wings outside a centered Dock pill pass mouse clicks straight through to the desktop.
-static BAR_HIT_SPAN_PHYS: AtomicU64 = AtomicU64::new(0);
-/// Physical screen Y of the `60dp` glass bar's top edge (`i32::MIN` = unset).
-static BAR_GLASS_TOP_PHYS: AtomicI32 = AtomicI32::new(i32::MIN);
 /// Whether any magnified icon is currently protruding into `ui_hwnd`'s top overflow band.
 static BAR_OVERFLOW_HIT_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Packed physical screen X span `(left << 32) | right` of the live protruding icon head rect.
@@ -84,17 +78,8 @@ pub fn current_menu_font() -> (UiFontPreset, u16) {
     (preset, if weight == 0 { 400 } else { weight })
 }
 
-/// Publishes the active bar pill width (`width_phys`, `0.0` = full bar) and optional screen-X
-/// hit-test span `(left_phys, right_phys)` for click-through outside a centered Dock pill.
-pub fn publish_bar_pill_geometry(width_phys: f32, hit_span_phys: Option<(i32, i32)>) {
-    let span_packed = match hit_span_phys {
-        Some((left, right)) if right > left => {
-            ((left as u32 as u64) << 32) | (right as u32 as u64)
-        }
-        _ => 0,
-    };
-    BAR_HIT_SPAN_PHYS.store(span_packed, Ordering::Release);
-
+/// Publishes the active bar pill width (`width_phys`, `0.0` = full bar) to the D3D11 glass thread.
+pub fn publish_bar_pill_geometry(width_phys: f32) {
     let next_bits = if width_phys > 1.0 {
         width_phys.to_bits()
     } else {
@@ -123,31 +108,8 @@ pub fn current_bar_width_phys(full_width_phys: f32) -> f32 {
     }
 }
 
-/// Returns `Some((left_phys, right_phys))` when the bar is in compact Dock width and pixels
-/// outside `[left_phys, right_phys)` should pass through (`HTTRANSPARENT`).
-pub fn bar_hit_span_phys() -> Option<(i32, i32)> {
-    let packed = BAR_HIT_SPAN_PHYS.load(Ordering::Acquire);
-    if packed == 0 {
-        return None;
-    }
-    let left = (packed >> 32) as u32 as i32;
-    let right = (packed & 0xffff_ffff) as u32 as i32;
-    (right > left).then_some((left, right))
-}
-
-/// Records the physical screen Y of the visible `60dp` glass bar's top edge so `ui_hwnd`'s
-/// `WM_NCHITTEST` can distinguish the top transparent overflow strip from the glass bar band.
-pub fn set_bar_glass_top_phys(top_phys: i32) {
-    BAR_GLASS_TOP_PHYS.store(top_phys, Ordering::Release);
-}
-
-pub fn bar_glass_top_phys() -> Option<i32> {
-    let v = BAR_GLASS_TOP_PHYS.load(Ordering::Acquire);
-    (v != i32::MIN).then_some(v)
-}
-
 /// Publishes the tight physical screen bounding box of currently protruding magnified icon heads
-/// inside `ui_hwnd`'s top overflow band (`None` = entire top overflow band passes through).
+/// inside `ui_hwnd`'s top overflow band (used by wave cursor bounds reconciliation).
 pub fn publish_bar_overflow_hit_rect(rect: Option<PhysRect>) {
     match rect {
         Some(r) if r.right > r.left && r.bottom > r.top => {

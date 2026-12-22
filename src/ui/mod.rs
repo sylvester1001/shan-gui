@@ -1090,12 +1090,14 @@ impl Render for IslandUiView {
             };
 
             let mut extend_overflow = |wb: WaveSlotBox| {
-                if self.dock_wave.gain() <= 0.01 || wb.icon_top >= glass_top {
+                if self.dock_wave.gain() <= 0.01 || wb.icon_top - 5.0 >= glass_top {
                     return;
                 }
-                let l = wb.abs_center_x - wb.icon_size * 0.5 - 2.0;
-                let r = wb.abs_center_x + wb.icon_size * 0.5 + 2.0;
-                let t = (wb.icon_top - 2.0).max(0.0);
+                // Include generous top/right margin for protruding count badges on magnified icons
+                // so `SetWindowRgn` never clips badges during wave magnification.
+                let l = wb.abs_center_x - wb.icon_size * 0.5 - 3.0;
+                let r = wb.abs_center_x + wb.icon_size * 0.5 + 6.0;
+                let t = (wb.icon_top - 5.0).max(0.0);
                 let b = glass_top + 1.0;
                 overflow_union = Some(match overflow_union {
                     Some((ul, ut, ur, ub)) => (ul.min(l), ut.min(t), ur.max(r), ub.max(b)),
@@ -1525,11 +1527,10 @@ impl Render for IslandUiView {
                 |_, _, _| (),
                 move |_, (), window, _| {
                     install_track_pointer(entity.clone(), window);
-                    crate::glass::bridge::publish_bar_pill_geometry(
-                        pill_publish.0,
-                        pill_publish.1,
-                    );
+                    crate::glass::bridge::publish_bar_pill_geometry(pill_publish.0);
                     crate::glass::bridge::publish_bar_overflow_hit_rect(overflow_hit_phys);
+                    #[cfg(windows)]
+                    win32_host::sync_ui_window_region(pill_publish.1, overflow_hit_phys);
                     if let Some(theme) = pending_theme {
                         crate::glass::bridge::publish_theme(theme);
                     }
