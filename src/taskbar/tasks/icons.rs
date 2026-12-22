@@ -18,7 +18,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG,
-                ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+                ICON_SMALL, ICON_SMALL2, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
+                SendMessageTimeoutW, WM_GETICON,
             },
         },
     },
@@ -34,6 +35,15 @@ use crate::win32::{
 
 const HICON_REPROBE_DELAY: Duration = Duration::from_millis(1_500);
 const WM_GETICON_TIMEOUT_MS: u32 = 8;
+/// Target resolution for extracted desktop / UWP icons (`96x96` keeps 4K 200% Dock icons
+/// sharp at both `60px` resting and `84px` wave peak without >2x downscale aliasing in
+/// GPUI's `MipLevels: 1` atlas).
+const HIGH_RES_ICON_PX: i32 = 96;
+/// Maximum 8x8 premultiplied-RGBA Mean Absolute Difference (0..255) for upgrading a
+/// low-res per-window `WM_GETICON` (`32x32` / `48x48`) to its `.exe`'s `96x96` Shell icon.
+/// Empirically, identical icons across resolutions score ~0..15 while custom per-window
+/// icons or generic `.exe` placeholders score ~45..80.
+const ICON_MATCH_MAX_MAD: f32 = 24.0;
 
 #[derive(Clone)]
 struct CachedWindowHicon {
@@ -43,10 +53,17 @@ struct CachedWindowHicon {
     reprobed: bool,
 }
 
+#[derive(Clone)]
+struct CachedExeIcon {
+    image: Arc<RenderImage>,
+    min_dim: u32,
+    thumb8: [f32; 8 * 8 * 4],
+}
+
 #[derive(Default)]
 pub struct IconCache {
     by_hwnd_hicon: HashMap<isize, CachedWindowHicon>,
-    by_exe: HashMap<String, Option<Arc<RenderImage>>>,
+    by_exe: HashMap<String, Option<CachedExeIcon>>,
     by_aumid: HashMap<String, Option<Arc<RenderImage>>>,
     by_icon_spec: HashMap<String, Option<Arc<RenderImage>>>,
     identity_by_hwnd: HashMap<isize, WindowIdentity>,
@@ -112,7 +129,10 @@ impl IconCache {
 
         // 3. Classic Win32 per-window HICON, cached per HWND (including negative results)
         // so the 150 ms UI poll never sends repeated cross-process WM_GETICON messages.
-        if let Some(img) = self.cached_window_hicon(hwnd, live_hwnds) {
+        // When a window supplies a low-res HICON (e.g. 32x32 / 48x48 from Electron/Win32)
+        // that visually matches its `.exe`'s 96x96 Shell icon, seamlessly upgrade to 96x96
+        // while preserving genuinely distinct per-window custom icons.
+        if let Some(img) = self.cached_window_hicon(hwnd, ident.exe_path.as_deref(), live_hwnds) {
             return (app_key, Some(img));
         }
 
@@ -127,28 +147,38 @@ impl IconCache {
 
         // 5. Fallback to executable file icon.
         if let Some(ref exe_path) = ident.exe_path {
-            if let Some(cached) = self.by_exe.get(exe_path) {
-                if cached.is_some() {
-                    return (app_key, cached.clone());
-                }
-            } else {
-                let extracted = extract_file_icon(exe_path);
-                if self.by_exe.len() > 64 {
-                    self.by_exe.clear();
-                }
-                self.by_exe.insert(exe_path.clone(), extracted.clone());
-                if extracted.is_some() {
-                    return (app_key, extracted);
-                }
+            if let Some(cached) = self.cached_exe_icon(exe_path) {
+                return (app_key, Some(cached.image));
             }
         }
 
         (app_key, None)
     }
 
+    fn cached_exe_icon(&mut self, exe_path: &str) -> Option<CachedExeIcon> {
+        if let Some(cached) = self.by_exe.get(exe_path) {
+            return cached.clone();
+        }
+        let extracted = extract_file_icon_bgra(exe_path).and_then(|(w, h, bgra)| {
+            let thumb8 = compute_thumb8(&bgra, w, h);
+            let image = bgra_to_render_image(w, h, bgra)?;
+            Some(CachedExeIcon {
+                image,
+                min_dim: w.min(h),
+                thumb8,
+            })
+        });
+        if self.by_exe.len() > 64 {
+            self.by_exe.clear();
+        }
+        self.by_exe.insert(exe_path.to_string(), extracted.clone());
+        extracted
+    }
+
     fn cached_window_hicon(
         &mut self,
         hwnd: HWND,
+        exe_path: Option<&str>,
         live_hwnds: &HashSet<isize>,
     ) -> Option<Arc<RenderImage>> {
         let hwnd_raw = hwnd.0 as isize;
@@ -172,8 +202,23 @@ impl IconCache {
             self.by_hwnd_hicon
                 .get(&hwnd_raw)
                 .and_then(|e| e.image.clone())
+        } else if let Some((w, h, bgra)) = hicon.and_then(hicon_to_bgra) {
+            let upgraded = if w.min(h) < HIGH_RES_ICON_PX as u32 {
+                exe_path.and_then(|exe| {
+                    let exe_icon = self.cached_exe_icon(exe)?;
+                    if exe_icon.min_dim <= w.min(h) {
+                        return None;
+                    }
+                    let win_thumb = compute_thumb8(&bgra, w, h);
+                    (thumb8_mad(&win_thumb, &exe_icon.thumb8) <= ICON_MATCH_MAX_MAD)
+                        .then_some(exe_icon.image)
+                })
+            } else {
+                None
+            };
+            upgraded.or_else(|| bgra_to_render_image(w, h, bgra))
         } else {
-            hicon.and_then(hicon_to_render_image)
+            None
         };
 
         self.by_hwnd_hicon.retain(|h, _| live_hwnds.contains(h));
@@ -234,7 +279,10 @@ pub fn extract_aumid_icon(aumid: &str) -> Option<Arc<RenderImage>> {
 
         let hbmp = factory
             .GetImage(
-                SIZE { cx: 96, cy: 96 },
+                SIZE {
+                    cx: HIGH_RES_ICON_PX,
+                    cy: HIGH_RES_ICON_PX,
+                },
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
             .ok()?;
@@ -259,6 +307,16 @@ fn extract_icon_resource(spec: &str) -> Option<Arc<RenderImage>> {
         return None;
     }
 
+    if index == 0 {
+        if let Some(img) = extract_file_icon(clean_path) {
+            return Some(img);
+        }
+    }
+
+    if let Some(img) = extract_private_icon(clean_path, index, HIGH_RES_ICON_PX) {
+        return Some(img);
+    }
+
     let wide = encode_wide(clean_path);
     let mut large_icon = HICON::default();
     let count =
@@ -273,7 +331,68 @@ fn extract_icon_resource(spec: &str) -> Option<Arc<RenderImage>> {
     extract_file_icon(clean_path)
 }
 
-pub fn extract_file_icon(path: &str) -> Option<Arc<RenderImage>> {
+fn extract_private_icon(path: &str, index: i32, size_px: i32) -> Option<Arc<RenderImage>> {
+    let wide = encode_wide(path);
+    if wide.len() > 260 {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    buf[..wide.len()].copy_from_slice(&wide);
+    let mut icons = [HICON::default(); 1];
+    let mut icon_id = 0u32;
+    let count = unsafe {
+        PrivateExtractIconsW(
+            &buf,
+            index,
+            size_px,
+            size_px,
+            Some(&mut icons),
+            Some(&mut icon_id),
+            0,
+        )
+    };
+    if count == 0 || count == u32::MAX || icons[0].is_invalid() {
+        return None;
+    }
+    let img = hicon_to_render_image(icons[0]);
+    unsafe {
+        let _ = DestroyIcon(icons[0]);
+    }
+    img
+}
+
+fn extract_shell_file_icon_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if path.is_empty() {
+        return None;
+    }
+    let wide = encode_wide(path);
+    unsafe {
+        let _com = ComGuard::sta();
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName::<
+            _,
+            Option<&IBindCtx>,
+            IShellItemImageFactory,
+        >(PCWSTR(wide.as_ptr()), None)
+        .ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE {
+                    cx: HIGH_RES_ICON_PX,
+                    cy: HIGH_RES_ICON_PX,
+                },
+                SIIGBF_ICONONLY,
+            )
+            .ok()?;
+        let bgra = hbitmap_to_bgra(hbmp);
+        let _ = DeleteObject(hbmp.into());
+        bgra
+    }
+}
+
+fn extract_file_icon_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(bgra) = extract_shell_file_icon_bgra(path) {
+        return Some(bgra);
+    }
     let wide = encode_wide(path);
     let mut sfi = SHFILEINFOW::default();
     let ok = unsafe {
@@ -288,11 +407,64 @@ pub fn extract_file_icon(path: &str) -> Option<Arc<RenderImage>> {
     if ok == 0 || sfi.hIcon.is_invalid() {
         return None;
     }
-    let img = hicon_to_render_image(sfi.hIcon);
+    let bgra = hicon_to_bgra(sfi.hIcon);
     unsafe {
         let _ = DestroyIcon(sfi.hIcon);
     }
-    img
+    bgra
+}
+
+pub fn extract_file_icon(path: &str) -> Option<Arc<RenderImage>> {
+    let (w, h, bgra) = extract_file_icon_bgra(path)?;
+    bgra_to_render_image(w, h, bgra)
+}
+
+/// Downsamples a straight-alpha BGRA icon to an 8x8 premultiplied-BGRA fingerprint so
+/// visually identical icons across resolutions (`32x32`/`48x48` vs `96x96`) match reliably
+/// while transparent-pixel RGB differences never skew the score.
+fn compute_thumb8(bgra: &[u8], w: u32, h: u32) -> [f32; 8 * 8 * 4] {
+    let mut out = [0.0f32; 8 * 8 * 4];
+    let w = w as usize;
+    let h = h as usize;
+    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
+        return out;
+    }
+    for ty in 0..8 {
+        let y0 = ty * h / 8;
+        let y1 = ((ty + 1) * h / 8).max(y0 + 1).min(h);
+        for tx in 0..8 {
+            let x0 = tx * w / 8;
+            let x1 = ((tx + 1) * w / 8).max(x0 + 1).min(w);
+            let mut sum = [0.0f32; 4];
+            let mut count = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4;
+                    let a = bgra[i + 3] as f32;
+                    let af = a / 255.0;
+                    sum[0] += bgra[i] as f32 * af;
+                    sum[1] += bgra[i + 1] as f32 * af;
+                    sum[2] += bgra[i + 2] as f32 * af;
+                    sum[3] += a;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let inv = 1.0 / count as f32;
+                let dst = (ty * 8 + tx) * 4;
+                out[dst] = sum[0] * inv;
+                out[dst + 1] = sum[1] * inv;
+                out[dst + 2] = sum[2] * inv;
+                out[dst + 3] = sum[3] * inv;
+            }
+        }
+    }
+    out
+}
+
+fn thumb8_mad(a: &[f32; 8 * 8 * 4], b: &[f32; 8 * 8 * 4]) -> f32 {
+    let total: f32 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
+    total / a.len() as f32
 }
 
 fn query_window_hicon(hwnd: HWND) -> Option<HICON> {
@@ -351,6 +523,47 @@ mod tests {
         assert!(
             img.is_some(),
             "Windows Settings AUMID icon should resolve via IShellItemImageFactory"
+        );
+    }
+
+    #[test]
+    fn extract_file_icon_resolves_high_res_shell_icon_for_explorer() {
+        let img = extract_file_icon("C:\\Windows\\explorer.exe").expect("explorer icon");
+        let sz = img.size(0);
+        // 96x96 icon + 2px atlas gutter = 98x98.
+        assert!(
+            sz.width.0 >= HIGH_RES_ICON_PX && sz.height.0 >= HIGH_RES_ICON_PX,
+            "expected high-res shell icon (>= {HIGH_RES_ICON_PX}px), got {}x{}",
+            sz.width.0,
+            sz.height.0
+        );
+    }
+
+    #[test]
+    fn thumb8_mad_matches_same_icon_across_resolutions_and_rejects_different_icons() {
+        let make_square = |size: u32, color: [u8; 4]| {
+            let mut bgra = vec![0u8; (size * size * 4) as usize];
+            let pad = size / 4;
+            for y in pad..(size - pad) {
+                for x in pad..(size - pad) {
+                    let i = ((y * size + x) * 4) as usize;
+                    bgra[i..i + 4].copy_from_slice(&color);
+                }
+            }
+            bgra
+        };
+
+        let blue_48 = compute_thumb8(&make_square(48, [240, 120, 20, 255]), 48, 48);
+        let blue_96 = compute_thumb8(&make_square(96, [240, 120, 20, 255]), 96, 96);
+        let red_96 = compute_thumb8(&make_square(96, [20, 40, 240, 255]), 96, 96);
+
+        assert!(
+            thumb8_mad(&blue_48, &blue_96) <= ICON_MATCH_MAX_MAD,
+            "same icon at 48px vs 96px should match"
+        );
+        assert!(
+            thumb8_mad(&blue_48, &red_96) > ICON_MATCH_MAX_MAD,
+            "distinct icon color should not match"
         );
     }
 }
