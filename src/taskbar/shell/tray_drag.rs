@@ -14,6 +14,7 @@ use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::Instant;
 
 use windows::{
     Win32::{
@@ -46,7 +47,7 @@ use super::tray_host::{
 use super::tray_overflow;
 use crate::taskbar::popup::{
     IconBitmap, MenuAnchor,
-    canvas::{blit_icon_bilinear, fill_squircle, over_rounded},
+    canvas::{blit_icon_bilinear, over_rounded},
 };
 use crate::theme::MenuLook;
 
@@ -54,9 +55,16 @@ const WM_APP_DRAG_CMD: u32 = WM_APP + 0x41;
 const TIMER_DRAG_TICK: usize = 1;
 const TICK_MS: u32 = 8;
 const DRAG_THRESHOLD_LOG: f32 = 6.0;
-const GHOST_SIZE_LOG: f32 = 34.0;
-const GHOST_ICON_LOG: f32 = 18.0;
-const GHOST_RADIUS_LOG: f32 = 10.0;
+const GHOST_SIZE_LOG: f32 = 40.0;
+const GHOST_ICON_REST_LOG: f32 = 16.0;
+const GHOST_ICON_LIFT_LOG: f32 = 21.0;
+const GHOST_LIFT_TAU_S: f32 = 0.042;
+const GHOST_OPACITY_TAU_S: f32 = 0.060;
+const GHOST_OPACITY_VALID: f32 = 0.96;
+const GHOST_OPACITY_CANCEL: f32 = 0.58;
+const GHOST_SHADOW_SIGMA_LOG: f32 = 2.6;
+const GHOST_SHADOW_DY_LOG: f32 = 2.2;
+const GHOST_SHADOW_PEAK_ALPHA: f32 = 0.36;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayDragSource {
@@ -224,6 +232,10 @@ enum Session {
         target: TrayDropTarget,
         overflow_open_ctx: Option<(MenuAnchor, MenuLook)>,
         auto_opened_overflow: bool,
+        lift_t: f32,
+        opacity: f32,
+        last_applied_alpha: u8,
+        last_anim_tick: Instant,
     },
 }
 
@@ -339,16 +351,24 @@ fn tick_drag(hwnd: HWND) {
             size: i32,
             scale: f32,
             bmp: Option<IconBitmap>,
+            lift_t: f32,
+            alpha_u8: u8,
             visual: TrayDragVisual,
         },
         MoveGhost {
             x: i32,
             y: i32,
+            size: i32,
+            scale: f32,
+            repaint_bmp: Option<(Option<IconBitmap>, f32)>,
+            update_alpha: Option<u8>,
+            alpha_u8: u8,
             visual: Option<TrayDragVisual>,
             open_overflow: Option<(MenuAnchor, MenuLook)>,
         },
     }
 
+    let now = Instant::now();
     let action = SESSION.with(|slot| {
         let mut guard = slot.borrow_mut();
         match &mut *guard {
@@ -375,7 +395,7 @@ fn tick_drag(hwnd: HWND) {
                 let entry_v = entry.clone();
                 let scale_v = *scale;
                 let open_ctx_v = overflow_open_ctx.clone();
-                let ghost_sz = (GHOST_SIZE_LOG * scale_v).round().max(24.0) as i32;
+                let ghost_sz = (GHOST_SIZE_LOG * scale_v).round().max(32.0) as i32;
                 let resting_rects = tray_rect_snapshot();
                 let target = compute_drop_target(cx, cy, source_v, scale_v, &resting_rects);
                 let visual = TrayDragVisual {
@@ -384,6 +404,9 @@ fn tick_drag(hwnd: HWND) {
                     target,
                 };
                 let bmp = entry_v.icon_bitmap.clone();
+                let initial_lift = 0.25f32;
+                let initial_opacity = GHOST_OPACITY_VALID;
+                let initial_alpha = (initial_opacity * 255.0).round() as u8;
                 *guard = Session::Dragging {
                     source: source_v,
                     entry: entry_v,
@@ -394,6 +417,10 @@ fn tick_drag(hwnd: HWND) {
                     target,
                     overflow_open_ctx: open_ctx_v,
                     auto_opened_overflow: false,
+                    lift_t: initial_lift,
+                    opacity: initial_opacity,
+                    last_applied_alpha: initial_alpha,
+                    last_anim_tick: now,
                 };
                 Action::StartGhost {
                     x: cx - ghost_sz / 2,
@@ -401,6 +428,8 @@ fn tick_drag(hwnd: HWND) {
                     size: ghost_sz,
                     scale: scale_v,
                     bmp,
+                    lift_t: initial_lift,
+                    alpha_u8: initial_alpha,
                     visual,
                 }
             }
@@ -414,6 +443,10 @@ fn tick_drag(hwnd: HWND) {
                 target,
                 overflow_open_ctx,
                 auto_opened_overflow,
+                lift_t,
+                opacity,
+                last_applied_alpha,
+                last_anim_tick,
             } => {
                 if esc {
                     return Action::FinishCancel;
@@ -421,6 +454,12 @@ fn tick_drag(hwnd: HWND) {
                 if !ldown {
                     return Action::FinishCommit;
                 }
+                let dt = now
+                    .saturating_duration_since(*last_anim_tick)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.033);
+                *last_anim_tick = now;
+
                 // Keep bar/chevron rects frozen at drag-start resting coordinates so smooth
                 // slot-parting animations can never feed back into hit-test oscillation.
                 // Only refresh `overflow_popup_rect` in case `^` auto-opened mid-drag.
@@ -453,9 +492,48 @@ fn tick_drag(hwnd: HWND) {
                     }
                 }
 
+                // Gentle pickup lift animation (`16dp -> 21dp` + silhouette shadow bloom).
+                let mut repaint_bmp = None;
+                if *lift_t < 1.0 {
+                    let lift_alpha = 1.0 - (-dt / GHOST_LIFT_TAU_S).exp();
+                    let next_lift = *lift_t + (1.0 - *lift_t) * lift_alpha;
+                    *lift_t = if 1.0 - next_lift < 0.01 { 1.0 } else { next_lift };
+                    repaint_bmp = Some((entry.icon_bitmap.clone(), *lift_t));
+                }
+
+                // Subtle opacity fade when dragged over an invalid/cancel region.
+                let target_opacity = if next_target == TrayDropTarget::None {
+                    GHOST_OPACITY_CANCEL
+                } else {
+                    GHOST_OPACITY_VALID
+                };
+                if (*opacity - target_opacity).abs() > 0.004 {
+                    let op_alpha = 1.0 - (-dt / GHOST_OPACITY_TAU_S).exp();
+                    let next_op = *opacity + (target_opacity - *opacity) * op_alpha;
+                    *opacity = if (target_opacity - next_op).abs() < 0.006 {
+                        target_opacity
+                    } else {
+                        next_op
+                    };
+                } else {
+                    *opacity = target_opacity;
+                }
+                let alpha_u8 = (*opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+                let update_alpha = if alpha_u8 != *last_applied_alpha {
+                    *last_applied_alpha = alpha_u8;
+                    Some(alpha_u8)
+                } else {
+                    None
+                };
+
                 Action::MoveGhost {
                     x: cx - *ghost_w / 2,
                     y: cy - *ghost_h / 2,
+                    size: *ghost_w,
+                    scale: *scale,
+                    repaint_bmp,
+                    update_alpha,
+                    alpha_u8,
                     visual,
                     open_overflow,
                 }
@@ -479,12 +557,14 @@ fn tick_drag(hwnd: HWND) {
             size,
             scale,
             bmp,
+            lift_t,
+            alpha_u8,
             visual,
         } => {
             DRAG_ACTIVE.store(true, Ordering::Release);
             publish_visual(Some(visual));
             unsafe {
-                paint_ghost_surface(hwnd, x, y, size, scale, bmp.as_ref());
+                paint_ghost_surface(hwnd, x, y, size, scale, bmp.as_ref(), lift_t, alpha_u8);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -500,6 +580,11 @@ fn tick_drag(hwnd: HWND) {
         Action::MoveGhost {
             x,
             y,
+            size,
+            scale,
+            repaint_bmp,
+            update_alpha,
+            alpha_u8,
             visual,
             open_overflow,
         } => {
@@ -510,15 +595,21 @@ fn tick_drag(hwnd: HWND) {
                 publish_visual(Some(v));
             }
             unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                if let Some((bmp, lift_t)) = repaint_bmp {
+                    paint_ghost_surface(hwnd, x, y, size, scale, bmp.as_ref(), lift_t, alpha_u8);
+                } else if let Some(next_alpha) = update_alpha {
+                    update_ghost_alpha_and_pos(hwnd, x, y, next_alpha);
+                } else {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         }
     }
@@ -649,6 +740,121 @@ pub fn compute_drop_target(
     TrayDropTarget::BarInsert(insert_idx)
 }
 
+/// Renders a pure borderless floating icon with a soft Gaussian silhouette drop shadow
+/// cast strictly from the icon's own alpha mask (zero background pill or box).
+fn render_ghost_pixels(
+    size: i32,
+    scale: f32,
+    icon: Option<&IconBitmap>,
+    lift_t: f32,
+) -> Vec<u32> {
+    let count = (size.max(0) as usize).saturating_mul(size.max(0) as usize);
+    let mut pixels = vec![0u32; count];
+    let Some(bmp) = icon else {
+        return pixels;
+    };
+    if size <= 0 {
+        return pixels;
+    }
+
+    let lift = lift_t.clamp(0.0, 1.0);
+    let icon_dp = GHOST_ICON_REST_LOG + (GHOST_ICON_LIFT_LOG - GHOST_ICON_REST_LOG) * lift;
+    let icon_sz = (icon_dp * scale).round().clamp(12.0, size as f32) as i32;
+    let offset_x = (size - icon_sz) / 2;
+    let offset_y = (size - icon_sz) / 2;
+
+    let mut icon_buf = vec![0u32; count];
+    blit_icon_bilinear(
+        &mut icon_buf,
+        size,
+        size,
+        bmp,
+        offset_x,
+        offset_y,
+        icon_sz,
+        icon_sz,
+        1.0,
+        over_rounded,
+    );
+
+    // Build shifted alpha mask and apply a fast 2-pass separable Gaussian blur for a soft
+    // macOS-style contact shadow that follows the icon's exact silhouette.
+    let shadow_strength = GHOST_SHADOW_PEAK_ALPHA * (0.35 + 0.65 * lift);
+    if shadow_strength > 0.01 {
+        let dy = (GHOST_SHADOW_DY_LOG * scale * (0.4 + 0.6 * lift)).round() as i32;
+        let sigma = (GHOST_SHADOW_SIGMA_LOG * scale * (0.65 + 0.35 * lift)).max(0.8);
+        let radius = (sigma * 2.5).ceil() as i32;
+        let mut kernel = Vec::with_capacity((radius * 2 + 1) as usize);
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        let mut ksum = 0.0f32;
+        for d in -radius..=radius {
+            let w = (-(d * d) as f32 * inv_2s2).exp();
+            kernel.push(w);
+            ksum += w;
+        }
+        if ksum > 0.0 {
+            for w in &mut kernel {
+                *w /= ksum;
+            }
+        }
+
+        let w = size as usize;
+        let mut src_a = vec![0.0f32; count];
+        for y in 0..size {
+            let sy = y - dy;
+            if sy < 0 || sy >= size {
+                continue;
+            }
+            let dst_row = (y as usize) * w;
+            let src_row = (sy as usize) * w;
+            for x in 0..w {
+                src_a[dst_row + x] = ((icon_buf[src_row + x] >> 24) & 0xff) as f32 / 255.0;
+            }
+        }
+
+        let mut tmp = vec![0.0f32; count];
+        for y in 0..size {
+            let row = (y as usize) * w;
+            for x in 0..size {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = x + ki as i32 - radius;
+                    if sx >= 0 && sx < size {
+                        acc += src_a[row + sx as usize] * kw;
+                    }
+                }
+                tmp[row + x as usize] = acc;
+            }
+        }
+
+        for y in 0..size {
+            let row = (y as usize) * w;
+            for x in 0..size {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sy = y + ki as i32 - radius;
+                    if sy >= 0 && sy < size {
+                        acc += tmp[(sy as usize) * w + x as usize] * kw;
+                    }
+                }
+                let a = (acc * shadow_strength * 255.0).round().clamp(0.0, 255.0) as u32;
+                if a > 0 {
+                    // Pure black premultiplied BGRA has B=G=R=0 and A=a.
+                    pixels[row + x as usize] = a << 24;
+                }
+            }
+        }
+    }
+
+    for i in 0..count {
+        let src = icon_buf[i];
+        if (src >> 24) != 0 {
+            pixels[i] = over_rounded(src, pixels[i]);
+        }
+    }
+    pixels
+}
+
 unsafe fn paint_ghost_surface(
     hwnd: HWND,
     x: i32,
@@ -656,58 +862,14 @@ unsafe fn paint_ghost_surface(
     size: i32,
     scale: f32,
     icon: Option<&IconBitmap>,
+    lift_t: f32,
+    alpha_u8: u8,
 ) {
     if size <= 0 {
         return;
     }
     let count = (size as usize).saturating_mul(size as usize);
-    let mut pixels = vec![0u32; count];
-
-    // Translucent lifted frosted pill behind the dragged icon.
-    let radius = (GHOST_RADIUS_LOG * scale).round();
-    fill_squircle(
-        &mut pixels,
-        size,
-        size,
-        0,
-        0,
-        size,
-        size,
-        radius,
-        4.0,
-        0x2A2E_36C8,
-        over_rounded,
-    );
-    fill_squircle(
-        &mut pixels,
-        size,
-        size,
-        1,
-        1,
-        size - 1,
-        size - 1,
-        (radius - 1.0).max(2.0),
-        4.0,
-        0xFFFF_FF28,
-        over_rounded,
-    );
-
-    if let Some(bmp) = icon {
-        let icon_sz = (GHOST_ICON_LOG * scale).round().max(16.0) as i32;
-        let offset = (size - icon_sz) / 2;
-        blit_icon_bilinear(
-            &mut pixels,
-            size,
-            size,
-            bmp,
-            offset,
-            offset,
-            icon_sz,
-            icon_sz,
-            0.96,
-            over_rounded,
-        );
-    }
+    let pixels = render_ghost_pixels(size, scale, icon, lift_t);
 
     unsafe {
         let screen = GetDC(None);
@@ -736,7 +898,7 @@ unsafe fn paint_ghost_surface(
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha_u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let _ = UpdateLayeredWindow(
@@ -755,6 +917,29 @@ unsafe fn paint_ghost_surface(
         }
         let _ = DeleteDC(mem);
         let _ = ReleaseDC(None, screen);
+    }
+}
+
+unsafe fn update_ghost_alpha_and_pos(hwnd: HWND, x: i32, y: i32, alpha_u8: u8) {
+    let pos = POINT { x, y };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha_u8,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&pos),
+            None,
+            None,
+            None,
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
     }
 }
 
@@ -847,5 +1032,45 @@ mod tests {
             compute_drop_target(1050, 1040, TrayDragSource::Overflow, 1.5, &rects),
             TrayDropTarget::BarInsert(0)
         );
+    }
+
+    #[test]
+    fn ghost_surface_renders_borderless_icon_with_soft_silhouette_shadow() {
+        // 16x16 solid white circle-like icon in BGRA.
+        let mut bgra = vec![0u8; 16 * 16 * 4];
+        for y in 2..14 {
+            for x in 2..14 {
+                let off = (y * 16 + x) * 4;
+                bgra[off] = 255;
+                bgra[off + 1] = 255;
+                bgra[off + 2] = 255;
+                bgra[off + 3] = 255;
+            }
+        }
+        let icon = IconBitmap {
+            width: 16,
+            height: 16,
+            bgra: std::sync::Arc::new(bgra),
+        };
+        let size = 80;
+        let pixels = render_ghost_pixels(size, 2.0, Some(&icon), 1.0);
+        assert_eq!(pixels.len(), (size * size) as usize);
+
+        // Corners must be completely transparent (no gray background pill or border).
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[(size - 1) as usize], 0);
+        assert_eq!(pixels[((size - 1) * size) as usize], 0);
+        assert_eq!(pixels[(size * size - 1) as usize], 0);
+
+        // Center pixel must contain the crisp opaque white icon.
+        let center = pixels[((size / 2) * size + (size / 2)) as usize];
+        assert_eq!(center, 0xFFFF_FFFF);
+
+        // Just below the lifted icon (`42px` centered -> bottom edge at `y = 61`, icon inner
+        // box ends around `y = 56`), silhouette drop shadow must have dark RGB=0 and non-zero alpha.
+        let below = pixels[(60 * size + (size / 2)) as usize];
+        let below_a = (below >> 24) & 0xff;
+        assert!(below_a > 0 && below_a < 140, "expected soft shadow alpha, got {below_a}");
+        assert_eq!(below & 0x00FF_FFFF, 0, "shadow RGB must be pure black");
     }
 }
