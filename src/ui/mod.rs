@@ -1181,18 +1181,11 @@ impl Render for IslandUiView {
                 |_, _, _| (),
                 move |_, (), window, _| {
                     for p in &wave_paints {
-                        let w_phys = (p.size_log * scale).round().max(1.0) as i32;
-                        let x_phys = (p.abs_center_x * scale - w_phys as f32 * 0.5).round();
-                        let y_phys = (p.abs_bottom_y * scale - w_phys as f32).round();
-                        let bounds = text_shadow::exact_paint_bounds(
-                            x_phys, y_phys, w_phys, w_phys, scale,
-                        );
-                        let _ = window.paint_image(
-                            bounds,
-                            Corners::default(),
-                            p.image.clone(),
-                            0,
-                            false,
+                        let w_phys = (p.size_log * scale).round().max(1.0);
+                        let cx_phys = p.abs_center_x * scale;
+                        let cy_phys = p.abs_bottom_y * scale - w_phys * 0.5;
+                        crate::atlas_image::paint_padded_centered(
+                            window, &p.image, cx_phys, cy_phys, w_phys, w_phys, scale,
                         );
                     }
                     for b in &wave_badges {

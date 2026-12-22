@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod atlas_image;
 mod bar_windows;
 mod broker;
 mod config;

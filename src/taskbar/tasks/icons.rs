@@ -5,8 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
-use image::{Frame, ImageBuffer, Rgba};
-use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, SIZE, WPARAM},
@@ -236,7 +234,7 @@ pub fn extract_aumid_icon(aumid: &str) -> Option<Arc<RenderImage>> {
 
         let hbmp = factory
             .GetImage(
-                SIZE { cx: 48, cy: 48 },
+                SIZE { cx: 96, cy: 96 },
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
             .ok()?;
@@ -328,11 +326,7 @@ fn query_window_hicon(hwnd: HWND) -> Option<HICON> {
 }
 
 fn bgra_to_render_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
-    Some(Arc::new(RenderImage::new(SmallVec::from_elem(
-        Frame::new(buf),
-        1,
-    ))))
+    crate::atlas_image::bgra_to_atlas_image(w, h, bgra)
 }
 
 fn hbitmap_to_render_image(hbm_color: HBITMAP) -> Option<Arc<RenderImage>> {

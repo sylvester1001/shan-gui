@@ -141,7 +141,7 @@ impl IslandUiView {
 
     fn file_icon(&self, path: &Path, size: f32) -> AnyElement {
         match load_picture(path) {
-            Some(image) => img(image).w(px(size)).h(px(size)).into_any_element(),
+            Some(image) => crate::atlas_image::padded_icon_element(image, size),
             None => div().w(px(size)).h(px(size)).into_any_element(),
         }
     }
@@ -259,12 +259,10 @@ impl IslandUiView {
         let icon_el: Option<AnyElement> = if painted_in_canvas {
             None
         } else if let Some(render_img) = &item.icon {
-            Some(
-                img(render_img.clone())
-                    .w(px(icon_size))
-                    .h(px(icon_size))
-                    .into_any_element(),
-            )
+            Some(crate::atlas_image::padded_icon_element(
+                render_img.clone(),
+                icon_size,
+            ))
         } else {
             Some(match &item.action {
                 PinnedAction::StartMenu => {
@@ -474,11 +472,7 @@ impl IslandUiView {
         size_px: f32,
     ) -> AnyElement {
         if let Some(render_img) = icon {
-            img(render_img.clone())
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex_shrink_0()
-                .into_any_element()
+            crate::atlas_image::padded_icon_element(render_img.clone(), size_px)
         } else {
             let initial = fallback_title
                 .chars()

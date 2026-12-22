@@ -134,6 +134,7 @@ pub(in crate::ui) fn cached_count_badge(count: usize, scale: f32) -> Option<Cach
     for (i, &cov) in mask.iter().enumerate() {
         bgra[i * 4 + 3] = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
+    crate::atlas_image::zero_outer_alpha_ring(&mut bgra, width_px, height_px);
     let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width_px as u32, height_px as u32, bgra)?;
     let entry = CachedCountBadge {
         glyph: Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1))),

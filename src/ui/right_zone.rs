@@ -6,7 +6,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, img, px, rgba,
+    StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 
 use super::IslandUiView;
@@ -412,10 +412,7 @@ impl IslandUiView {
                     // neighbors part smoothly around the empty slot.
                     div().w(px(16.0)).h(px(16.0)).into_any_element()
                 } else if let Some(ref icon) = entry.icon {
-                    img(icon.clone())
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .into_any_element()
+                    crate::atlas_image::padded_icon_element(icon.clone(), 16.0)
                 } else {
                     // Preserve exact 16dp slot during explicit `hIcon=0` blink frames (e.g. WeChat)
                     // without flashing a placeholder glyph or collapsing Dock width.

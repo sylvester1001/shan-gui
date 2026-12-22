@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gpui::{
-    AnyElement, Bounds, Corners, IntoElement, RenderImage, SharedString, Styled, canvas, point, px,
-    size,
+    AnyElement, Corners, IntoElement, RenderImage, SharedString, Styled, canvas, px,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
@@ -368,27 +367,7 @@ pub(super) fn shadowed_label_element(
     }
 }
 
-/// Compute logical `Bounds<Pixels>` that survive GPUI's `paint_image` physical-pixel snapping
-/// (`bounds.scale(scale).map_origin(floor).map_size(ceil)`) with 100% exact 1:1 texel alignment
-/// at fractional DPI scales (1.25, 1.5, 1.75, 2.25, etc.) — preventing +1px bilinear stretching.
-pub(in crate::ui) fn exact_paint_bounds(
-    origin_x_phys: f32,
-    origin_y_phys: f32,
-    img_w: i32,
-    img_h: i32,
-    scale: f32,
-) -> Bounds<gpui::Pixels> {
-    Bounds {
-        origin: point(
-            px((origin_x_phys + 0.25) / scale),
-            px((origin_y_phys + 0.25) / scale),
-        ),
-        size: size(
-            px((img_w as f32 - 0.25) / scale),
-            px((img_h as f32 - 0.25) / scale),
-        ),
-    }
-}
+pub(in crate::ui) use crate::atlas_image::exact_paint_bounds;
 
 fn get_or_rasterize(key: CacheKey, scale: f32) -> (Option<CachedLabel>, Vec<Arc<RenderImage>>) {
     if let Some(hit) = LABEL_CACHE.with(|c| c.borrow_mut().get(&key)) {
@@ -581,7 +560,7 @@ fn rasterize_shadowed_label(
         Ok((content_w, img_w, img_h, raw_mask, fg_mask))
     })?;
 
-    let bgra = if with_shadow {
+    let mut bgra = if with_shadow {
         compose_shadowed_bgra(
             &raw_mask,
             &fg_mask,
@@ -594,6 +573,7 @@ fn rasterize_shadowed_label(
     } else {
         compose_crisp_bgra(&fg_mask, img_w as usize, img_h as usize, color, dst_alpha)
     };
+    crate::atlas_image::zero_outer_alpha_ring(&mut bgra, img_w as usize, img_h as usize);
     let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(img_w as u32, img_h as u32, bgra)
         .context("shadow label buffer dimensions")?;
     let image = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));

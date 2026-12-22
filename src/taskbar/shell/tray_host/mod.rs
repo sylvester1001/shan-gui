@@ -22,8 +22,6 @@ use std::sync::{
 };
 
 use gpui::RenderImage;
-use image::{Frame, ImageBuffer, Rgba};
-use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, LRESULT, WPARAM},
@@ -1515,8 +1513,7 @@ fn build_icon_assets(
         height,
         bgra: Arc::new(bgra.clone()),
     };
-    let image = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
-        .map(|buf| Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1))));
+    let image = crate::atlas_image::bgra_to_atlas_image(width, height, bgra);
     (image, Some(bitmap))
 }
 

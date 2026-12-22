@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::RenderImage;
-use image::{Frame, ImageBuffer, Rgba};
-use smallvec::SmallVec;
+
+use crate::atlas_image::{bgra_to_atlas_image, bleed_transparent_bgra};
 
 const SVG_EDGE: u32 = 192;
 
@@ -21,7 +21,7 @@ pub fn load_picture(path: &Path) -> Option<Arc<RenderImage>> {
     if let Some(hit) = guard.get(path) {
         return hit.clone();
     }
-    let loaded = decode_picture(path).map(bgra_to_render_image);
+    let loaded = decode_picture(path).and_then(|(w, h, bgra)| bgra_to_atlas_image(w, h, bgra));
     guard.insert(path.to_path_buf(), loaded.clone());
     loaded
 }
@@ -37,7 +37,7 @@ fn decode_picture(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     } else {
         decode_png(&bytes)?
     };
-    bleed_transparent(&mut rgba, w, h);
+    bleed_transparent_bgra(&mut rgba, w, h);
     rgba_to_bgra(&mut rgba);
     Some((w, h, rgba))
 }
@@ -78,62 +78,10 @@ fn unpremultiply(px: &mut [u8]) {
     }
 }
 
-/// Copy RGB from the nearest visible pixel into fully transparent pixels.
-/// Alpha stays 0, so the hole is still a hole.
-fn bleed_transparent(pixels: &mut [u8], w: u32, h: u32) {
-    let w = w as i32;
-    let h = h as i32;
-    let mut filled = vec![false; (w * h) as usize];
-    for (i, px) in pixels.chunks_exact(4).enumerate() {
-        filled[i] = px[3] != 0;
-    }
-    for _ in 0..64 {
-        let snapshot = pixels.to_vec();
-        let known = filled.clone();
-        let mut changed = false;
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                if known[i] {
-                    continue;
-                }
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                        continue;
-                    }
-                    let j = (ny * w + nx) as usize;
-                    if !known[j] {
-                        continue;
-                    }
-                    let src = j * 4;
-                    let dst = i * 4;
-                    pixels[dst] = snapshot[src];
-                    pixels[dst + 1] = snapshot[src + 1];
-                    pixels[dst + 2] = snapshot[src + 2];
-                    filled[i] = true;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-}
-
 fn rgba_to_bgra(pixels: &mut [u8]) {
     for px in pixels.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-}
-
-fn bgra_to_render_image((w, h, bgra): (u32, u32, Vec<u8>)) -> Arc<RenderImage> {
-    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)
-        .expect("picture buffer matches its dimensions");
-    Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)))
 }
 
 static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Arc<RenderImage>>>>> = OnceLock::new();
@@ -149,7 +97,7 @@ mod tests {
             0, 0, 0, 0, //
             40, 50, 60, 255,
         ];
-        bleed_transparent(&mut pixels, 3, 1);
+        bleed_transparent_bgra(&mut pixels, 3, 1);
         assert_eq!(pixels[7], 0);
         assert!(pixels[4..7] == [10, 20, 30] || pixels[4..7] == [40, 50, 60]);
     }
