@@ -204,8 +204,12 @@ pub fn paint_padded_centered(
         visual_w_phys,
         visual_h_phys,
     );
-    let x_phys = (visual_cx_phys - quad_w as f32 * 0.5).round();
-    let y_phys = (visual_cy_phys - quad_h as f32 * 0.5).round();
+    // Use integer half-quad / floor-gutter offsets so odd padded quads (such as 96x96+2px
+    // icons drawn at 48px on 150% DPI -> quad_w = 49) never subtract `24.5` from integer-aligned
+    // resting centers and land on a `.5` rounding cliff in X or Y.
+    let x_phys = (visual_cx_phys - (quad_w / 2) as f32).round();
+    let gutter_y = ((quad_h as f32 - visual_h_phys) * 0.5).floor();
+    let y_phys = (visual_cy_phys - visual_h_phys * 0.5 - gutter_y).round();
     let bounds = exact_paint_bounds(x_phys, y_phys, quad_w, quad_h, scale);
     let _ = window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
 }

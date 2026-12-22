@@ -52,15 +52,15 @@ pub(super) fn render_floating_drag_shell(
     radius: f32,
     pal: UiPalette,
     content: AnyElement,
+    borderless: bool,
 ) -> AnyElement {
     let lift_norm = vis.lift.clamp(0.0, 1.0);
     let corner = radius + 1.0 * lift_norm;
     let sheen_top = rgba(scale_rgba_alpha(pal.drag_sheen_top, lift_norm));
     let sheen_bottom = rgba(scale_rgba_alpha(pal.drag_sheen_bottom, lift_norm));
 
-    // Borderless, shadow-free airy lift: GPUI BoxShadow paints behind translucent fills
-    // and would darken Clear glass cards into opaque black pills. Instead, lifting catches
-    // a soft top-lit crystal sheen while expanding smoothly around the steady inner content.
+    // Borderless compact/Dock icons float cleanly with zero rectangular sheen/hover box;
+    // bordered Standard taskbar cards catch a soft top-lit crystal sheen while lifted.
     div()
         .absolute()
         .left(px(vis.left))
@@ -68,12 +68,12 @@ pub(super) fn render_floating_drag_shell(
         .w(px(vis.width))
         .h(px(vis.height))
         .rounded(px(corner))
-        .overflow_hidden()
+        .when(!borderless, |this| this.overflow_hidden())
         .flex()
         .items_center()
         .justify_center()
         .child(content)
-        .when(lift_norm > 0.01, |this| {
+        .when(!borderless && lift_norm > 0.01, |this| {
             this.child(
                 div()
                     .absolute()
@@ -86,7 +86,9 @@ pub(super) fn render_floating_drag_shell(
                     )),
             )
         })
-        .children(render_landing_glow_overlay(vis.landing_glow, corner, pal))
+        .when(!borderless, |this| {
+            this.children(render_landing_glow_overlay(vis.landing_glow, corner, pal))
+        })
         .into_any_element()
 }
 

@@ -61,7 +61,7 @@ pub const DRAG_TUNING: DragTuning = DragTuning {
     neighbor_omega: 24.0,
     neighbor_zeta: 1.0,
     settle_omega: 28.0,
-    settle_zeta: 0.90,
+    settle_zeta: 1.0,
     max_overscroll_px: 22.0,
     lift_y_px: 1.5,
     lift_grow_y_px: 2.0,
@@ -75,22 +75,24 @@ pub const DRAG_TUNING: DragTuning = DragTuning {
     glow_decay_s: 0.420,
 };
 
-/// Half a physical pixel in logical coordinates.
+/// Quarter of a physical pixel in logical coordinates so floating->resting handoff
+/// never snaps across a physical pixel rounding boundary.
 #[inline]
 pub fn settle_pos_eps(dpi_scale: f32) -> f32 {
-    0.5 / dpi_scale.max(1.0)
+    0.25 / dpi_scale.max(1.0)
 }
 
 /// Convergence threshold for normalized `[0, 1]` channels (e.g. `lift`) so the
-/// largest driven pixel effect is below half a physical pixel.
+/// largest driven pixel effect (including up to ~32dp wave peak-to-rest icon scaling)
+/// is below a quarter physical pixel at handoff.
 #[inline]
 pub fn settle_norm_eps(dpi_scale: f32) -> f32 {
     let max_px = DRAG_TUNING
         .lift_grow_x_px
         .max(DRAG_TUNING.lift_grow_y_px)
         .max(DRAG_TUNING.lift_y_px)
-        .max(1.0);
-    (settle_pos_eps(dpi_scale) / max_px).min(0.05)
+        .max(32.0);
+    (settle_pos_eps(dpi_scale) / max_px).min(0.005)
 }
 
 /// Smooth hyperbolic-tangent rubber-band clamp outside `[min_val, max_val]`.
@@ -142,10 +144,6 @@ impl AnalyticalSpring {
             omega: omega.max(0.001),
             zeta: zeta.max(0.001),
         }
-    }
-
-    pub fn target(&self) -> f32 {
-        self.target
     }
 
     /// Evaluate exact `(position, velocity)` at `now`.
@@ -251,7 +249,13 @@ enum FloatingPhase {
         visual_x: f32,
     },
     Settling {
-        x: AnalyticalSpring,
+        /// Current resting left edge of the destination slot (updated in lockstep with
+        /// continuous layout solvers like `dock_wave` so a settling icon never lags behind
+        /// a collapsing or gliding Dock).
+        target_left: f32,
+        /// Slot-relative horizontal offset (`visual_center - slot_center`) decaying
+        /// monotonically to `0.0` via a critically damped spring.
+        offset: AnalyticalSpring,
         glow_allowed: bool,
         glow_triggered: bool,
     },
@@ -349,7 +353,11 @@ impl DragMotionState {
                 );
                 let prev_x = match prev.phase {
                     FloatingPhase::Dragging { visual_x, .. } => visual_x,
-                    FloatingPhase::Settling { x, .. } => x.eval(now).0,
+                    FloatingPhase::Settling {
+                        target_left,
+                        offset,
+                        ..
+                    } => target_left + offset.eval(now).0 + 0.5 * (prev.base_width - slot_width),
                 };
                 (prev.lift, prev_x)
             }
@@ -440,10 +448,16 @@ impl DragMotionState {
 
     /// Transition from active drag to drop-settle (or Esc cancel).
     pub fn end_drag(&mut self, now: Instant, target_x: f32, play_landing_glow: bool) {
+        let remembered_width = self.floating.as_ref().and_then(|card| {
+            self.last_resting
+                .iter()
+                .find(|(k, _, _)| k == &card.key)
+                .map(|(_, _, w)| *w)
+        });
         let Some(card) = self.floating.as_mut() else {
             return;
         };
-        let (cur_x, cur_v) = match card.phase {
+        let (mut cur_x, raw_v) = match card.phase {
             FloatingPhase::Dragging { visual_x, .. } => {
                 let decay = (-now
                     .saturating_duration_since(card.last_vel_at)
@@ -454,7 +468,34 @@ impl DragMotionState {
                     .clamp(-DRAG_TUNING.release_vel_cap, DRAG_TUNING.release_vel_cap);
                 (visual_x, v)
             }
-            FloatingPhase::Settling { x, .. } => x.eval(now),
+            FloatingPhase::Settling {
+                target_left,
+                offset,
+                ..
+            } => {
+                let (off, v) = offset.eval(now);
+                (target_left + off, v)
+            }
+        };
+        // Align `base_width` to the live slot width on frame 0 while keeping visual center
+        // (`cur_x + 0.5 * base_width`) exact.
+        if let Some(live_w) = remembered_width {
+            let dw = live_w - card.base_width;
+            if dw.abs() > 1e-3 {
+                cur_x -= 0.5 * dw;
+                card.base_width = live_w;
+            }
+        }
+        // Clamp release velocity so a critically damped settle spring arrives monotonically
+        // without overshooting past `target_x` and snapping back.
+        let x0 = cur_x - target_x;
+        let max_toward = DRAG_TUNING.settle_omega * x0.abs();
+        let cur_v = if x0 > 0.0 {
+            raw_v.clamp(-max_toward, 0.0)
+        } else if x0 < 0.0 {
+            raw_v.clamp(0.0, max_toward)
+        } else {
+            0.0
         };
 
         card.lift.retarget(
@@ -477,11 +518,12 @@ impl DragMotionState {
         }
 
         card.phase = FloatingPhase::Settling {
-            x: AnalyticalSpring::new(
+            target_left: target_x,
+            offset: AnalyticalSpring::new(
                 now,
-                cur_x,
+                x0,
                 cur_v,
-                target_x,
+                0.0,
                 DRAG_TUNING.settle_omega,
                 DRAG_TUNING.settle_zeta,
             ),
@@ -490,23 +532,98 @@ impl DragMotionState {
         };
     }
 
-    /// Update the settle target if resting layout shifted while settling (e.g. a window opened).
-    pub fn update_settle_target(&mut self, now: Instant, target_x: f32, target_y: f32, width: f32) {
+    /// Update the settle slot frame during continuous layout motion (such as `dock_wave`
+    /// gliding or collapsing when the pointer leaves the Dock).
+    ///
+    /// Because `Settling` stores a slot-relative offset (`visual_center - slot_center`),
+    /// updating `target_left` and `base_width` locks the icon onto its moving slot with
+    /// zero pursuit lag while `offset` decays monotonically to `0.0`.
+    pub fn update_settle_target(&mut self, _now: Instant, target_x: f32, target_y: f32, width: f32) {
         let Some(card) = self.floating.as_mut() else {
             return;
         };
         card.base_y = target_y;
-        card.base_width = width;
-        if let FloatingPhase::Settling { x, .. } = &mut card.phase {
-            if (x.target() - target_x).abs() > 0.25 {
-                x.retarget(
-                    now,
-                    target_x,
-                    DRAG_TUNING.settle_omega,
-                    DRAG_TUNING.settle_zeta,
-                );
+        if let FloatingPhase::Settling { target_left, .. } = &mut card.phase {
+            *target_left = target_x;
+            card.base_width = width;
+        }
+    }
+
+    /// Synchronize exact live slot geometry `(key, left_x, width)` produced by a continuous
+    /// layout solver (such as `dock_wave`).
+    ///
+    /// Applies center-anchored $C^1$-continuous FLIP offsets to non-floating neighbors ONLY when
+    /// the slot key order actually changes, avoiding any jitter when the wave glides smoothly
+    /// without reordering. Returns the live `(left_x, width)` of the floating key, if present.
+    pub fn sync_live_layout(
+        &mut self,
+        now: Instant,
+        live_slots: Vec<(SlotKey, f32, f32)>,
+    ) -> Option<(f32, f32)> {
+        let floating_rect = self.floating.as_ref().and_then(|f| {
+            live_slots
+                .iter()
+                .find(|(k, _, _)| k == &f.key)
+                .map(|(_, x, w)| (*x, *w))
+        });
+
+        let same_order = self.last_resting.len() == live_slots.len()
+            && self
+                .last_resting
+                .iter()
+                .zip(live_slots.iter())
+                .all(|((ok, _, _), (nk, _, _))| ok == nk);
+
+        if !same_order && !self.last_resting.is_empty() && !live_slots.is_empty() {
+            let mut old_centers: HashMap<&SlotKey, f32> =
+                HashMap::with_capacity(self.last_resting.len());
+            for (k, x, w) in &self.last_resting {
+                old_centers.insert(k, *x + *w * 0.5);
+            }
+            let floating_key = self.floating.as_ref().map(|f| f.key.clone());
+            let mut shifts = Vec::new();
+            let mut floating_flip: Option<(f32, f32, f32)> = None;
+            for (key, new_x, new_w) in &live_slots {
+                if floating_key.as_ref() == Some(key) {
+                    floating_flip = Some((*new_x, *new_w, *new_x + *new_w * 0.5));
+                    continue;
+                }
+                if let Some(&old_cx) = old_centers.get(key) {
+                    let new_cx = *new_x + *new_w * 0.5;
+                    let delta = old_cx - new_cx;
+                    if delta.abs() > 0.01 {
+                        shifts.push((key.clone(), delta));
+                    }
+                }
+            }
+            drop(old_centers);
+            for (key, delta) in shifts {
+                self.shift_neighbor(key, delta, now);
+            }
+            // If a discrete reorder/open/close happened mid-settle, apply a C1 FLIP shift to
+            // the settling card's relative offset so it glides cleanly from its old screen X.
+            if let (Some((new_x, new_w, new_cx)), Some(card)) =
+                (floating_flip, self.floating.as_mut())
+            {
+                if let FloatingPhase::Settling {
+                    target_left,
+                    offset,
+                    ..
+                } = &mut card.phase
+                {
+                    let old_cx = *target_left + card.base_width * 0.5;
+                    let delta = old_cx - new_cx;
+                    if delta.abs() > 0.01 {
+                        offset.shift_by(now, delta);
+                    }
+                    *target_left = new_x;
+                    card.base_width = new_w;
+                }
             }
         }
+
+        self.last_resting = live_slots;
+        floating_rect
     }
 
     /// Record the latest exact resting `(key, left_x, width)` from `slot_bounds`
@@ -597,6 +714,20 @@ impl DragMotionState {
         for (key, delta) in shifts {
             self.shift_neighbor(key, delta, now);
         }
+        if let (Some(new_x), Some(card)) = (floating_new_x, self.floating.as_mut()) {
+            if let FloatingPhase::Settling {
+                target_left,
+                offset,
+                ..
+            } = &mut card.phase
+            {
+                let delta = *target_left - new_x;
+                if delta.abs() > 0.01 {
+                    offset.shift_by(now, delta);
+                }
+                *target_left = new_x;
+            }
+        }
         self.last_resting = next_resting;
         floating_new_x
     }
@@ -646,14 +777,15 @@ impl DragMotionState {
                     }
                 }
                 FloatingPhase::Settling {
-                    x,
+                    offset,
                     glow_allowed,
                     glow_triggered,
+                    ..
                 } => {
-                    let (cur_x, _) = x.eval(now);
+                    let (cur_off, _) = offset.eval(now);
                     if *glow_allowed && !*glow_triggered {
-                        let dist = (cur_x - x.target()).abs();
-                        if dist <= card.base_width.max(1.0) * DRAG_TUNING.glow_trigger_ratio {
+                        if cur_off.abs() <= card.base_width.max(1.0) * DRAG_TUNING.glow_trigger_ratio
+                        {
                             *glow_triggered = true;
                             self.glow = Some(LandingGlow {
                                 key: card.key.clone(),
@@ -661,7 +793,7 @@ impl DragMotionState {
                             });
                         }
                     }
-                    if x.is_settled(now, pos_eps) && card.lift.is_settled(now, norm_eps) {
+                    if offset.is_settled(now, pos_eps) && card.lift.is_settled(now, norm_eps) {
                         finish_floating = true;
                     }
                 }
@@ -726,7 +858,11 @@ impl DragMotionState {
             FloatingPhase::Dragging { visual_x, .. } => {
                 (*visual_x, Self::velocity_stretch_px(card.vel_x) * lift.min(1.0))
             }
-            FloatingPhase::Settling { x, .. } => (x.eval(now).0, 0.0),
+            FloatingPhase::Settling {
+                target_left,
+                offset,
+                ..
+            } => (target_left + offset.eval(now).0, 0.0),
         };
 
         let grow_x = DRAG_TUNING.lift_grow_x_px * lift + stretch;
@@ -991,5 +1127,262 @@ mod tests {
             (vis_after.lift - vis_before.lift).abs() < 1e-4,
             "re-grabbing mid-settle must preserve lift without snapping"
         );
+    }
+
+    #[test]
+    fn sync_live_layout_flips_neighbors_by_center_only_on_order_change() {
+        let t0 = Instant::now();
+        let mut state = DragMotionState::new();
+        let a = SlotKey::Pin("a".into());
+        let b = SlotKey::Pin("b".into());
+        let c = SlotKey::Pin("c".into());
+
+        state.sync_live_layout(
+            t0,
+            vec![
+                (a.clone(), 100.0, 56.0),
+                (b.clone(), 164.0, 52.0),
+                (c.clone(), 224.0, 46.0),
+            ],
+        );
+        state.begin_drag(
+            t0,
+            a.clone(),
+            100.0,
+            10.0,
+            56.0,
+            46.0,
+            128.0,
+            136.0,
+            100.0,
+            270.0,
+            800.0,
+        );
+
+        let t1 = t0 + ms(16);
+        state.sync_live_layout(
+            t1,
+            vec![
+                (a.clone(), 98.0, 54.0),
+                (b.clone(), 160.0, 56.0),
+                (c.clone(), 224.0, 48.0),
+            ],
+        );
+        assert_eq!(state.neighbor_offset(&b, t1), 0.0);
+        assert_eq!(state.neighbor_offset(&c, t1), 0.0);
+
+        let t2 = t1 + ms(16);
+        let float_rect = state.sync_live_layout(
+            t2,
+            vec![
+                (b.clone(), 100.0, 52.0),
+                (a.clone(), 160.0, 56.0),
+                (c.clone(), 224.0, 48.0),
+            ],
+        );
+        assert_eq!(float_rect, Some((160.0, 56.0)));
+        assert!((state.neighbor_offset(&b, t2) - 62.0).abs() < 1e-3);
+        assert_eq!(state.neighbor_offset(&a, t2), 0.0);
+        assert_eq!(state.neighbor_offset(&c, t2), 0.0);
+    }
+
+    #[test]
+    fn update_settle_target_preserves_visual_center_when_wave_width_changes() {
+        let t0 = Instant::now();
+        let mut state = DragMotionState::new();
+        let a = SlotKey::Pin("a".into());
+
+        state.begin_drag(
+            t0,
+            a.clone(),
+            100.0,
+            10.0,
+            60.0,
+            46.0,
+            130.0,
+            190.0,
+            100.0,
+            400.0,
+            800.0,
+        );
+        let t1 = t0 + ms(32);
+        state.end_drag(t1, 200.0, false);
+
+        let t2 = t1 + ms(20);
+        let before = state.floating_visual(t2).expect("settling visual");
+        let center_before = before.left + before.width * 0.5;
+
+        state.update_settle_target(t2, 206.0, 10.0, 48.0);
+        let after = state
+            .floating_visual(t2)
+            .expect("settling visual after retarget");
+        let center_after = after.left + after.width * 0.5;
+        assert!(
+            (center_after - center_before).abs() < 1e-3,
+            "visual center jumped from {center_before} to {center_after}"
+        );
+    }
+
+    #[test]
+    fn drop_settle_never_overshoots_even_with_high_release_velocity() {
+        let t0 = Instant::now();
+        let mut state = DragMotionState::new();
+        let a = SlotKey::Pin("a".into());
+
+        state.begin_drag(
+            t0,
+            a.clone(),
+            100.0,
+            10.0,
+            56.0,
+            46.0,
+            128.0,
+            140.0,
+            100.0,
+            500.0,
+            800.0,
+        );
+        // Simulate fast rightward drag right up to near target_x = 200.0
+        for step in 1..=8 {
+            let t = t0 + ms(step * 4);
+            state.update_pointer(t, 140.0 + step as f32 * 10.5, 100.0, 500.0, 800.0);
+        }
+        let t_drop = t0 + ms(32);
+        let vis_at_drop = state.floating_visual(t_drop).unwrap();
+        let start_center = vis_at_drop.left + vis_at_drop.width * 0.5;
+        let target_x = 200.0;
+        let target_center = target_x + 28.0;
+        assert!(start_center < target_center);
+
+        state.end_drag(t_drop, target_x, false);
+        let mut prev_center = start_center;
+        for step in 1..=500 {
+            let t = t_drop + ms(step);
+            state.tick(t, 2.0);
+            let Some(vis) = state.floating_visual(t) else {
+                break;
+            };
+            let cx = vis.left + vis.width * 0.5;
+            assert!(
+                cx <= target_center + 1e-3,
+                "settle overshot target_center={target_center} at step={step} (cx={cx})"
+            );
+            assert!(
+                cx >= prev_center - 1e-3,
+                "settle reversed direction at step={step} (prev={prev_center}, cx={cx})"
+            );
+            prev_center = cx;
+        }
+        assert!(state.floating_key().is_none());
+        assert!((prev_center - target_center).abs() <= settle_pos_eps(2.0) + 0.05);
+    }
+
+    #[test]
+    fn wave_settle_handoff_is_subpixel_continuous_while_target_drifts() {
+        let t0 = Instant::now();
+        let mut state = DragMotionState::new();
+        let a = SlotKey::Pin("a".into());
+
+        state.sync_live_layout(t0, vec![(a.clone(), 100.0, 62.0)]);
+        state.begin_drag(
+            t0,
+            a.clone(),
+            100.0,
+            10.0,
+            62.0,
+            46.0,
+            131.0,
+            165.0,
+            80.0,
+            400.0,
+            800.0,
+        );
+        let t_drop = t0 + ms(32);
+        state.end_drag(t_drop, 120.0, false);
+
+        let mut last_cx = 0.0f32;
+        let mut last_lift = 1.0f32;
+        let mut final_target_cx = 0.0f32;
+        for step in 1..=600 {
+            let t = t_drop + ms(step);
+            // Simulate dock_wave gently collapsing width 62 -> 46 and shifting center smoothly.
+            let frac = (step as f32 / 220.0).min(1.0);
+            let live_w = 62.0 - 16.0 * frac;
+            let live_x = 120.0 + 8.0 * frac;
+            final_target_cx = live_x + live_w * 0.5;
+
+            state.sync_live_layout(t, vec![(a.clone(), live_x, live_w)]);
+            state.update_settle_target(t, live_x, 10.0, live_w);
+            state.tick(t, 2.0);
+            if let Some(vis) = state.floating_visual(t) {
+                last_cx = vis.left + vis.width * 0.5;
+                last_lift = vis.lift;
+            } else {
+                break;
+            }
+        }
+        assert!(state.floating_key().is_none());
+        assert!(
+            (last_cx - final_target_cx).abs() <= 0.2,
+            "handoff X jumped: last_cx={last_cx} target_cx={final_target_cx}"
+        );
+        assert!(
+            last_lift <= 0.006,
+            "handoff lift was too large: last_lift={last_lift}"
+        );
+    }
+
+    #[test]
+    fn wave_collapse_never_causes_pursuit_lag_on_settled_drop() {
+        let t0 = Instant::now();
+        let mut state = DragMotionState::new();
+        let a = SlotKey::Pin("a".into());
+
+        // User drops icon right near its slot center, then immediately leaves the Dock so
+        // `dock_wave` collapses rapidly (shifting the slot center left by 30dp over 250ms).
+        state.sync_live_layout(t0, vec![(a.clone(), 400.0, 62.0)]);
+        state.begin_drag(
+            t0,
+            a.clone(),
+            400.0,
+            10.0,
+            62.0,
+            46.0,
+            431.0,
+            435.0,
+            100.0,
+            700.0,
+            900.0,
+        );
+        let t_drop = t0 + ms(32);
+        state.end_drag(t_drop, 400.0, false);
+
+        let initial_err = {
+            let vis = state.floating_visual(t_drop).unwrap();
+            ((vis.left + vis.width * 0.5) - 431.0).abs()
+        };
+        let mut prev_err = initial_err;
+        for step in 1..=500 {
+            let t = t_drop + ms(step);
+            let frac = 1.0 - (-14.0 * (step as f32 / 1000.0)).exp();
+            let live_w = 62.0 - 16.0 * frac;
+            let live_center = 431.0 - 30.0 * frac;
+            let live_x = live_center - live_w * 0.5;
+
+            state.sync_live_layout(t, vec![(a.clone(), live_x, live_w)]);
+            state.update_settle_target(t, live_x, 10.0, live_w);
+            state.tick(t, 2.0);
+            let Some(vis) = state.floating_visual(t) else {
+                break;
+            };
+            let err = ((vis.left + vis.width * 0.5) - live_center).abs();
+            assert!(
+                err <= prev_err + 1e-3,
+                "wave collapse introduced pursuit lag at step={step}: prev_err={prev_err}, err={err}"
+            );
+            prev_err = err;
+        }
+        assert!(state.floating_key().is_none());
+        assert!(prev_err <= settle_pos_eps(2.0) + 0.05);
     }
 }

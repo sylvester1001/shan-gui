@@ -47,6 +47,7 @@ pub(super) struct WaveLayoutInput {
     pub anchor: WaveAnchor,
     pub gain: f32,
     pub cursor_x: f32,
+    pub dpi_scale: f32,
 }
 
 /// Continuous `f32` layout computed for one icon (either system or app) in the wave strip.
@@ -81,9 +82,14 @@ pub(super) struct WaveLayoutResult {
     pub items: Vec<WaveItemLayout>,
 }
 
-/// Stateful exponential smoother driving the wave enter/exit gain and cursor low-pass filter.
+/// Stateful animation controller driving the wave enter/exit gain (finite-duration
+/// ease-out with zero asymptotic staircase tail) and cursor low-pass filter.
 pub(super) struct DockWaveState {
     gain: f32,
+    gain_start: f32,
+    gain_target: f32,
+    gain_started_at: Instant,
+    gain_duration_s: f32,
     cursor_x: f32,
     raw_cursor_x: f32,
     hovered: bool,
@@ -93,13 +99,18 @@ pub(super) struct DockWaveState {
 
 impl DockWaveState {
     pub(super) fn new() -> Self {
+        let now = Instant::now();
         Self {
             gain: 0.0,
+            gain_start: 0.0,
+            gain_target: 0.0,
+            gain_started_at: now,
+            gain_duration_s: 0.0,
             cursor_x: 0.0,
             raw_cursor_x: 0.0,
             hovered: false,
             animating: false,
-            last_tick: Instant::now(),
+            last_tick: now,
         }
     }
 
@@ -119,12 +130,31 @@ impl DockWaveState {
         self.cursor_x
     }
 
+    fn retarget_gain(&mut self, target: f32, now: Instant) {
+        if (self.gain_target - target).abs() < 1e-4 {
+            return;
+        }
+        self.gain_start = self.gain;
+        self.gain_target = target;
+        self.gain_started_at = now;
+        let dist = (target - self.gain).abs();
+        let base_dur = if target > self.gain { 0.195 } else { 0.220 };
+        self.gain_duration_s = if dist > 1e-4 {
+            (base_dur * dist.sqrt()).max(0.025)
+        } else {
+            0.0
+        };
+    }
+
     /// Updates hover state and raw cursor X (bar-logical dp). Returns `true` if a repaint
     /// should be scheduled.
     pub(super) fn set_hover(&mut self, hovered: bool, raw_cursor_x: f32) -> bool {
         let was_hovered = self.hovered;
         let prev_raw = self.raw_cursor_x;
         self.hovered = hovered;
+        if hovered != was_hovered {
+            self.retarget_gain(if hovered { 1.0 } else { 0.0 }, Instant::now());
+        }
         if hovered {
             let moved = (raw_cursor_x - prev_raw).abs() >= 0.01;
             self.raw_cursor_x = raw_cursor_x;
@@ -147,10 +177,13 @@ impl DockWaveState {
         }
     }
 
-    /// Immediately targets collapse (e.g. when starting a drag reorder or disabling magnify).
+    /// Immediately targets collapse (e.g. when disabling magnify or leaving the wave band).
     pub(super) fn clear_hover(&mut self) -> bool {
         let changed = self.hovered;
         self.hovered = false;
+        if changed {
+            self.retarget_gain(0.0, Instant::now());
+        }
         changed || self.gain > 0.001
     }
 
@@ -167,17 +200,32 @@ impl DockWaveState {
         self.last_tick = now;
 
         let target_gain = if self.hovered { 1.0 } else { 0.0 };
-        let k_gain = if self.hovered { 18.0 } else { 14.0 };
-        let gain_diff = target_gain - self.gain;
-        let gain_moving = if gain_diff.abs() < 0.0015 {
+        if (self.gain_target - target_gain).abs() > 1e-4 {
+            self.retarget_gain(target_gain, now);
+        }
+        let gain_moving = if (self.gain - target_gain).abs() <= 1e-4 || self.gain_duration_s <= 1e-4
+        {
             self.gain = target_gain;
             false
         } else {
-            self.gain += gain_diff * (1.0 - (-k_gain * dt).exp());
-            if (target_gain - self.gain).abs() < 0.0015 {
+            let elapsed = now
+                .saturating_duration_since(self.gain_started_at)
+                .as_secs_f32();
+            let u = (elapsed / self.gain_duration_s).clamp(0.0, 1.0);
+            if u >= 1.0 {
                 self.gain = target_gain;
                 false
             } else {
+                // Finite-duration power ease-out: enters smoothly in 195ms and collapses with a
+                // cushioned 220ms deceleration (`(1-u)^2.2`) so icons glide softly into rest at
+                // ~1px/frame without an exponential tail that stalls and snaps late.
+                let inv = 1.0 - u;
+                if target_gain > self.gain_start {
+                    self.gain =
+                        self.gain_start + (target_gain - self.gain_start) * (1.0 - inv.powf(2.3));
+                } else {
+                    self.gain = self.gain_start * inv.powf(2.2);
+                }
                 true
             }
         };
@@ -278,6 +326,17 @@ pub(super) fn solve_wave_layout(input: &WaveLayoutInput) -> WaveLayoutResult {
         cursor += input.base_slot + gap_after_item(i, input);
     }
     let base_strip_width = cursor;
+    let base_strip_left = compute_strip_left(input.anchor, base_strip_width);
+    let dpi_scale = input.dpi_scale.max(1.0);
+    // Align each icon's resting center to an exact integer physical pixel (`N.000`, maximally
+    // 0.5px away from both `.5` rounding cliffs) and carry that exact constant offset through
+    // both `gain > 0` and `gain == 0`. This eliminates the delayed +1px snap on fractional DPI
+    // scales (e.g. 125%/150%/175%) when the wave finishes collapsing to `gain == 0`.
+    let align_dx_for = |rest_c: f32| -> f32 {
+        let raw_abs = base_strip_left + rest_c;
+        let aligned_abs = (raw_abs * dpi_scale).round() / dpi_scale;
+        aligned_abs - raw_abs
+    };
 
     let gain = input.gain.clamp(0.0, 1.0);
     let peak_scale = (input.peak_icon_dp / input.base_icon_dp.max(1.0)).max(1.0);
@@ -286,7 +345,7 @@ pub(super) fn solve_wave_layout(input: &WaveLayoutInput) -> WaveLayoutResult {
     let radius = pitch * WAVE_RADIUS_PITCHES;
 
     if gain <= 1e-4 || peak_scale <= 1.001 {
-        let strip_left = compute_strip_left(input.anchor, base_strip_width);
+        let strip_left = base_strip_left;
         let divider_x = (input.sys_count > 0 && input.app_count > 0).then(|| {
             let last_sys_right = rest_centers[input.sys_count - 1] + 0.5 * input.base_slot;
             last_sys_right + 0.5 * input.divider_span - 0.5
@@ -294,7 +353,7 @@ pub(super) fn solve_wave_layout(input: &WaveLayoutInput) -> WaveLayoutResult {
         let items = rest_centers
             .into_iter()
             .map(|c| WaveItemLayout {
-                center_x: c,
+                center_x: c + align_dx_for(c),
                 slot_width: input.base_slot,
                 scale: 1.0,
                 weight: 0.0,
@@ -337,8 +396,8 @@ pub(super) fn solve_wave_layout(input: &WaveLayoutInput) -> WaveLayoutResult {
                 cosine_kernel((rest_centers[i] - u).abs(), radius)
             };
             let slot_w = input.base_slot + gain * max_slot_delta * w;
-            let lc = strip_left + x + 0.5 * slot_w;
             let rc = rest_centers[i];
+            let lc = strip_left + x + 0.5 * slot_w + align_dx_for(rc);
             if i == 0 {
                 if u <= rc {
                     return lc + (u - rc);
@@ -400,7 +459,7 @@ pub(super) fn solve_wave_layout(input: &WaveLayoutInput) -> WaveLayoutResult {
         let k = cosine_kernel((rest_centers[i] - u).abs(), radius);
         let weight = gain * k;
         let slot_width = input.base_slot + max_slot_delta * weight;
-        let center_x = x + 0.5 * slot_width;
+        let center_x = x + 0.5 * slot_width + align_dx_for(rest_centers[i]);
         let scale = 1.0 + (peak_scale - 1.0) * weight;
         items.push(WaveItemLayout {
             center_x,
@@ -449,6 +508,8 @@ pub(super) fn solve_settled_peak_item(
         cursor += input.base_slot + gap_after_item(i, input);
     }
     let base_strip_width = cursor;
+    let base_strip_left = compute_strip_left(input.anchor, base_strip_width);
+    let dpi_scale = input.dpi_scale.max(1.0);
     let u = rest_centers[target_idx];
     let peak_scale = (input.peak_icon_dp / input.base_icon_dp.max(1.0)).max(1.0);
     let mut max_slot_delta = (input.peak_icon_dp - input.base_icon_dp).max(0.0) * SLOT_DELTA_RATIO;
@@ -470,7 +531,9 @@ pub(super) fn solve_settled_peak_item(
         let w = cosine_kernel((rest_centers[i] - u).abs(), radius);
         let slot_w = input.base_slot + max_slot_delta * w;
         if i == target_idx {
-            target_center_rel = x + 0.5 * slot_w;
+            let raw_abs = base_strip_left + rest_centers[i];
+            let align_dx = (raw_abs * dpi_scale).round() / dpi_scale - raw_abs;
+            target_center_rel = x + 0.5 * slot_w + align_dx;
             target_slot_w = slot_w;
         }
         x += slot_w + gap_after_item(i, input);
@@ -496,6 +559,7 @@ mod tests {
             anchor,
             gain,
             cursor_x,
+            dpi_scale: 2.0,
         }
     }
 
@@ -582,5 +646,141 @@ mod tests {
         ));
         assert!((clamped.strip_left - 7.0).abs() < 1e-4);
         assert!(clamped.strip_left + clamped.strip_width <= tight_right + 0.1);
+    }
+
+    #[test]
+    fn wave_collapse_tail_never_snaps_across_half_pixel_cliffs_at_any_dpi() {
+        for dpi_scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let anchor = WaveAnchor::Center {
+                center_x: 1141.0,
+                min_left: 7.0,
+                max_right: 2200.0,
+            };
+            let rest_in = WaveLayoutInput {
+                sys_count: 3,
+                app_count: 10,
+                base_slot: 46.0,
+                base_icon_dp: 32.0,
+                peak_icon_dp: 46.0,
+                sys_gap: 8.0,
+                app_gap: 8.0,
+                divider_span: 13.0,
+                anchor,
+                gain: 0.0,
+                cursor_x: 1407.0,
+                dpi_scale,
+            };
+            let rest = solve_wave_layout(&rest_in);
+            let mut tail_in = rest_in;
+            tail_in.gain = 0.003;
+            let tail = solve_wave_layout(&tail_in);
+
+            let rest_w_phys = (rest_in.base_icon_dp * dpi_scale).round();
+            let rest_cy_phys = ((42.0f32 + 60.0 * 0.5) * dpi_scale).round();
+            let rest_bottom = (rest_cy_phys + rest_w_phys * 0.5) / dpi_scale;
+            for tile in [50i32, 66, 98, 258] {
+                for (i, (r_item, t_item)) in rest.items.iter().zip(tail.items.iter()).enumerate() {
+                    let r_cx_phys = (rest.strip_left + r_item.center_x) * dpi_scale;
+                    let t_cx_phys = (tail.strip_left + t_item.center_x) * dpi_scale;
+                    let t_sz = rest_in.base_icon_dp * t_item.scale;
+                    let t_w_phys = (t_sz * dpi_scale).round();
+                    let t_by = rest_bottom - (t_sz - rest_in.base_icon_dp).max(0.0) * 0.20;
+
+                    let (r_qw, r_qh) =
+                        crate::atlas_image::padded_quad_size(tile, tile, rest_w_phys, rest_w_phys);
+                    let (t_qw, t_qh) =
+                        crate::atlas_image::padded_quad_size(tile, tile, t_w_phys, t_w_phys);
+
+                    let r_x = (r_cx_phys - (r_qw / 2) as f32).round();
+                    let t_x = (t_cx_phys - (t_qw / 2) as f32).round();
+                    let r_gy = ((r_qh as f32 - rest_w_phys) * 0.5).floor();
+                    let t_gy = ((t_qh as f32 - t_w_phys) * 0.5).floor();
+                    let r_y = (rest_bottom * dpi_scale - rest_w_phys - r_gy).round();
+                    let t_y = (t_by * dpi_scale - t_w_phys - t_gy).round();
+                    assert_eq!(
+                        (r_x, r_y),
+                        (t_x, t_y),
+                        "dpi={dpi_scale} tile={tile} item={i} jumped on final gain->0 snap: tail=({t_x},{t_y}) rest=({r_x},{r_y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave_collapse_has_zero_frozen_staircase_frames_at_60hz() {
+        let mut wave = DockWaveState::new();
+        let t0 = Instant::now();
+        wave.hovered = true;
+        wave.gain = 1.0;
+        wave.gain_start = 1.0;
+        wave.gain_target = 1.0;
+        wave.cursor_x = 1353.0;
+        wave.raw_cursor_x = 1353.0;
+        wave.retarget_gain(0.0, t0);
+        wave.hovered = false;
+
+        let anchor = WaveAnchor::Center {
+            center_x: 1141.0,
+            min_left: 7.0,
+            max_right: 2200.0,
+        };
+        let scale = 1.5f32;
+        let eval_icons = |gain: f32| -> Vec<(i32, i32, i32)> {
+            let res = solve_wave_layout(&WaveLayoutInput {
+                sys_count: 3,
+                app_count: 10,
+                base_slot: 46.0,
+                base_icon_dp: 32.0,
+                peak_icon_dp: 46.0,
+                sys_gap: 8.0,
+                app_gap: 8.0,
+                divider_span: 13.0,
+                anchor,
+                gain,
+                cursor_x: 1353.0,
+                dpi_scale: scale,
+            });
+            res.items
+                .iter()
+                .map(|it| {
+                    let sz = 32.0 * it.scale;
+                    let delta = (sz - 32.0).max(0.0);
+                    let by = 88.0 - delta * 0.20;
+                    let wp = (sz * scale).round();
+                    // Test the actual `HIGH_RES_ICON_PX = 96` (`tile = 98`) odd-quad case!
+                    let (qw, qh) = crate::atlas_image::padded_quad_size(98, 98, wp, wp);
+                    let xp = ((res.strip_left + it.center_x) * scale - (qw / 2) as f32).round()
+                        as i32;
+                    let gy = ((qh as f32 - wp) * 0.5).floor();
+                    let yp = (by * scale - wp - gy).round() as i32;
+                    (xp, yp, wp as i32)
+                })
+                .collect()
+        };
+
+        let mut prev = eval_icons(1.0);
+        let mut saw_frozen_frame = false;
+        for step in 1..=30 {
+            let t = t0 + std::time::Duration::from_micros(step * 16_667);
+            let active = wave.tick(t);
+            let cur = eval_icons(wave.gain());
+            let moved = cur != prev;
+            if moved {
+                assert!(
+                    !saw_frozen_frame,
+                    "staircase snap after frozen frame at step={step} gain={}",
+                    wave.gain()
+                );
+            } else if active {
+                saw_frozen_frame = true;
+            }
+            prev = cur;
+            if !active {
+                assert_eq!(wave.gain(), 0.0);
+                break;
+            }
+        }
+        assert_eq!(wave.gain(), 0.0);
     }
 }

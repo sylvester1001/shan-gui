@@ -48,7 +48,7 @@ use drag_input::{SlotAction, SlotPress, TrackDrag, install_track_pointer};
 use drag_motion::DragMotionState;
 use focus::{PendingFocus, WindowSnapshot};
 use track::{
-    COMPACT_APP_ICON_SIZE, WaveIconPaint, WaveIndicatorPaint, WaveSlotBox,
+    COMPACT_APP_ICON_SIZE, WaveDragContext, WaveIconPaint, WaveIndicatorPaint, WaveSlotBox,
     compact_pinned_icon_size,
 };
 use typography::resolve_typography;
@@ -418,6 +418,15 @@ impl IslandUiView {
             || self.icon_press.is_some()
     }
 
+    /// Resting bottom Y (logical dp) for a wave icon of resting size `base_icon_dp`, aligned
+    /// so its vertical center sits on an exact integer physical pixel across all DPI scales.
+    pub(super) fn wave_rest_bottom(&self, base_icon_dp: f32) -> f32 {
+        let scale = self.scale_factor.max(1.0);
+        let rest_cy_phys = ((self.overflow_top_logical + self.bar_height * 0.5) * scale).round();
+        let rest_icon_h_phys = (base_icon_dp * scale).round().max(1.0);
+        (rest_cy_phys + rest_icon_h_phys * 0.5) / scale
+    }
+
     /// Lazily resolves the closed-form settled peak `MenuAnchor` for wave item `wave_idx`
     /// only when hover/click actually triggers (zero per-frame work during animation).
     pub(super) fn settled_wave_anchor(
@@ -431,7 +440,7 @@ impl IslandUiView {
         let glass_top = self.overflow_top_logical;
         let glass_slot_top = glass_top + self.bar_inset();
         let glass_slot_bottom = glass_slot_top + self.card_height();
-        let rest_bottom = glass_top + (self.bar_height + base_icon_dp) * 0.5;
+        let rest_bottom = self.wave_rest_bottom(base_icon_dp);
         let settled_icon_sz = base_icon_dp * settled_scale;
         let settled_delta = (settled_icon_sz - base_icon_dp).max(0.0);
         let settled_icon_top = rest_bottom - settled_delta * 0.20 - settled_icon_sz;
@@ -476,7 +485,7 @@ impl IslandUiView {
         if !self.dock_wave.is_hovered() {
             return false;
         }
-        if crate::taskbar::preview::is_open() {
+        if self.is_dragging() || crate::taskbar::preview::is_open() {
             return false;
         }
         #[cfg(target_os = "windows")]
@@ -507,14 +516,33 @@ impl IslandUiView {
         false
     }
 
+    pub(super) fn is_point_in_wave_band(&self, pos: gpui::Point<gpui::Pixels>) -> bool {
+        let px_x = f32::from(pos.x);
+        let px_y = f32::from(pos.y);
+        let (x_min, x_max) = self.wave_hit_x_span;
+        x_max > x_min
+            && px_y >= 0.0
+            && px_y <= self.overflow_top_logical + self.bar_height + 2.0
+            && px_x >= x_min
+            && px_x <= x_max
+    }
+
     pub(super) fn wave_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let eligible = self.last_compact_icons
-            && self.config_watcher.config().dock_magnify
-            && !self.is_dragging();
+        let eligible = self.last_compact_icons && self.config_watcher.config().dock_magnify;
         if !eligible {
             self.menu_pinned_wave_x = None;
             if self.dock_wave.clear_hover() {
                 cx.notify();
+            }
+            return;
+        }
+        if self.is_dragging() {
+            if self.last_wave_input.is_some() {
+                let (min_x, max_x) = self.track_x_extent();
+                let wave_x = f32::from(ev.position.x).clamp(min_x, max_x);
+                if self.dock_wave.set_hover(true, wave_x) {
+                    cx.notify();
+                }
             }
             return;
         }
@@ -530,13 +558,7 @@ impl IslandUiView {
         }
         self.menu_pinned_wave_x = None;
         let px_x = f32::from(ev.position.x);
-        let px_y = f32::from(ev.position.y);
-        let (x_min, x_max) = self.wave_hit_x_span;
-        let inside = x_max > x_min
-            && px_y >= 0.0
-            && px_y <= self.overflow_top_logical + self.bar_height + 2.0
-            && px_x >= x_min
-            && px_x <= x_max;
+        let inside = self.is_point_in_wave_band(ev.position);
         if !inside && crate::taskbar::preview::is_open() {
             return;
         }
@@ -654,7 +676,6 @@ impl Render for IslandUiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::glass::bridge::note_ui_present();
         let anim_now = Instant::now();
-        let still_animating = self.drag_motion.tick(anim_now, self.scale_factor);
         let press_animating = self.tick_icon_press(anim_now);
         let cfg = self.config_watcher.config().clone();
         let tray_part_animating = self.tray_parting.tick(
@@ -953,11 +974,7 @@ impl Render for IslandUiView {
         let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
         let resting_bar_w = (base_bar_w + tray_span_w).clamp(280.0, self.bar_logical_w);
         let base_is_compact_pill = is_dock || (self.bar_logical_w - resting_bar_w) > 0.5;
-        let drag_active = self.is_dragging()
-            || still_animating
-            || self.drag_motion.is_animating(anim_now, self.scale_factor);
-        let wave_mode =
-            compact_icons && cfg.dock_magnify && !drag_active && (is_dock || !base_is_compact_pill);
+        let wave_mode = compact_icons && cfg.dock_magnify && (is_dock || !base_is_compact_pill);
 
         let bar_backdrop = div()
             .id("island-bar-backdrop")
@@ -1036,6 +1053,7 @@ impl Render for IslandUiView {
                 anchor,
                 gain: self.dock_wave.gain(),
                 cursor_x: self.dock_wave.cursor_x(),
+                dpi_scale: self.scale_factor.max(1.0),
             };
             let wave = solve_wave_layout(&wave_input);
             self.last_wave_input = Some(wave_input);
@@ -1060,7 +1078,7 @@ impl Render for IslandUiView {
                 let item = wave.items[idx];
                 let base_mag_size = base_icon_dp * item.scale;
                 let delta = (base_mag_size - base_icon_dp).max(0.0);
-                let rest_bottom = glass_top + (self.bar_height + base_icon_dp) * 0.5;
+                let rest_bottom = self.wave_rest_bottom(base_icon_dp);
                 let lift = delta * 0.20;
                 let base_bottom_y = rest_bottom - lift;
                 let base_icon_top = base_bottom_y - base_mag_size;
@@ -1133,6 +1151,11 @@ impl Render for IslandUiView {
                 app_wave_boxes.push(wb);
             }
 
+            let wave_drag_ctx = WaveDragContext {
+                strip_left: wave.strip_left,
+                gain: wave_input.gain,
+                peak_scale: (wave_input.peak_icon_dp / wave_input.base_icon_dp.max(1.0)).max(1.0),
+            };
             let track = self.render_resolved_app_track(
                 resolved_track,
                 compact_icons,
@@ -1142,6 +1165,7 @@ impl Render for IslandUiView {
                 task_gap_px,
                 anim_now,
                 Some(&app_wave_boxes),
+                Some(wave_drag_ctx),
                 Some(&mut wave_paints),
                 Some(&mut wave_indicators),
                 cx,
@@ -1190,7 +1214,8 @@ impl Render for IslandUiView {
                     }
                     for b in &wave_badges {
                         let icon_w_phys = (b.icon_size_log * scale).round().max(1.0);
-                        let icon_x_phys = (b.icon_center_x * scale - icon_w_phys * 0.5).round();
+                        let icon_x_phys =
+                            (b.icon_center_x * scale - (icon_w_phys as i32 / 2) as f32).round();
                         let icon_y_phys = (b.icon_bottom_y * scale - icon_w_phys).round();
                         // Lock the rounded-rect badge's top-right corner strictly to the icon's
                         // exact integer physical top-right corner (+5dp right, -4dp top).
@@ -1210,7 +1235,8 @@ impl Render for IslandUiView {
                     for ind in &wave_indicators {
                         let w_phys = (ind.width_log * scale).round().max(2.0);
                         let h_phys = (ind.height_log * scale).round().max(2.0);
-                        let x_phys = (ind.abs_center_x * scale - w_phys * 0.5).round();
+                        let x_phys =
+                            (ind.abs_center_x * scale - (w_phys as i32 / 2) as f32).round();
                         let y_phys = (ind.abs_bottom_y * scale - h_phys).round();
                         let quad_bounds = Bounds {
                             origin: point(px(x_phys / scale), px(y_phys / scale)),
@@ -1307,6 +1333,7 @@ impl Render for IslandUiView {
                 &typo,
                 task_gap_px,
                 anim_now,
+                None,
                 None,
                 None,
                 None,
@@ -1476,8 +1503,7 @@ impl Render for IslandUiView {
             root = root.child(bar_row);
         }
 
-        if still_animating
-            || press_animating
+        if press_animating
             || tray_part_animating
             || dock_width_animating
             || wave_animating

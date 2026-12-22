@@ -14,8 +14,8 @@ use crate::{
     config::PinnedAppConfig,
     taskbar::{
         hover_tip,
-        menu::{MenuAnchor, mark_bar_config_dirty},
-        pinned::items_for_config,
+        menu::MenuAnchor,
+        pinned::PinnedAction,
         pins::{
             ProgramRef, TrackMode, TrackOrder, index_at_pointer, merge_pinned_and_running,
             move_visual, order_pins, past_drag_threshold, pin_ids, prepare_drag,
@@ -95,7 +95,7 @@ impl IslandUiView {
             .collect()
     }
 
-    fn track_x_extent(&self) -> (f32, f32) {
+    pub(super) fn track_x_extent(&self) -> (f32, f32) {
         let Ok(slots) = self.slot_bounds.lock() else {
             return (0.0, self.bar_logical_w);
         };
@@ -229,7 +229,6 @@ impl IslandUiView {
         if let Some(drag) = self.drag.as_mut() {
             if !drag.dragging {
                 drag.dragging = true;
-                self.dock_wave.clear_hover();
                 crate::glass::fx::cancel_tab_click(drag.fx_token);
                 hover_tip::hide_now();
                 preview::hide_now();
@@ -240,7 +239,11 @@ impl IslandUiView {
             self.release_icon_press(false, cx);
         }
         if let Some((key, origin_bounds, start_press_x)) = just_started {
+            let mut live_bounds = origin_bounds;
             if let Ok(slots) = self.slot_bounds.lock() {
+                if let Some(s) = slots.iter().find(|s| s.key == key) {
+                    live_bounds = s.bounds;
+                }
                 let resting = slots
                     .iter()
                     .map(|s| {
@@ -256,16 +259,20 @@ impl IslandUiView {
             self.drag_motion.begin_drag(
                 now,
                 key,
-                f32::from(origin_bounds.origin.x),
-                f32::from(origin_bounds.origin.y),
-                f32::from(origin_bounds.size.width),
-                f32::from(origin_bounds.size.height),
+                f32::from(live_bounds.origin.x),
+                f32::from(live_bounds.origin.y),
+                f32::from(live_bounds.size.width),
+                f32::from(live_bounds.size.height),
                 start_press_x,
                 pointer_x,
                 track_min_x,
                 track_max_x,
                 self.bar_logical_w,
             );
+        }
+        if self.last_wave_input.is_some() {
+            let wave_x = pointer_x.clamp(track_min_x, track_max_x);
+            self.dock_wave.set_hover(true, wave_x);
         }
         // Pure 1D horizontal rail: keep tracking pointer_x even if the cursor drifts
         // vertically outside the 60px bar; Esc cancels and restores original order.
@@ -323,14 +330,22 @@ impl IslandUiView {
             });
             return;
         }
-        let now = Instant::now();
         if drag.persist_pins {
             self.persist_pin_order();
         }
+        let now = Instant::now();
         let target_x = self
             .resting_x_for_key(&drag.key)
             .unwrap_or_else(|| f32::from(drag.origin_bounds.origin.x));
-        self.drag_motion.end_drag(now, target_x, true);
+        let play_landing_glow = !self.last_compact_icons;
+        self.drag_motion.end_drag(now, target_x, play_landing_glow);
+        if self.last_wave_input.is_some() {
+            if self.is_point_in_wave_band(ev.position) {
+                self.dock_wave.set_hover(true, f32::from(ev.position.x));
+            } else {
+                self.dock_wave.clear_hover();
+            }
+        }
         cx.notify();
     }
 
@@ -402,8 +417,22 @@ impl IslandUiView {
         let mut next = current.clone();
         next.pinned_apps = order_pins(&next.pinned_apps, &ids, |pin| pin.id.as_str());
         self.config_watcher.update_and_save(next);
-        self.pinned = items_for_config(self.config_watcher.config());
-        mark_bar_config_dirty();
+        // Reorder existing in-memory `PinnedItem`s in place so dropping a pin never stalls
+        // the UI thread re-extracting Shell/AUMID icons or triggering a redundant config reload.
+        let mut system_items = Vec::with_capacity(self.pinned.len());
+        let mut launch_items = Vec::with_capacity(self.pinned.len());
+        for item in self.pinned.drain(..) {
+            match &item.action {
+                PinnedAction::LaunchPin(_) => launch_items.push(item),
+                _ => system_items.push(item),
+            }
+        }
+        let ordered_launch = order_pins(&launch_items, &ids, |item| match &item.action {
+            PinnedAction::LaunchPin(app) => app.id.as_str(),
+            _ => "",
+        });
+        system_items.extend(ordered_launch);
+        self.pinned = system_items;
     }
 }
 

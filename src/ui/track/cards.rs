@@ -146,7 +146,7 @@ impl IslandUiView {
         }
     }
 
-    fn resolve_pinned_image(&self, item: &PinnedItem) -> Option<Arc<RenderImage>> {
+    pub(super) fn resolve_pinned_image(&self, item: &PinnedItem) -> Option<Arc<RenderImage>> {
         if let Some(render_img) = &item.icon {
             return Some(render_img.clone());
         }
@@ -248,7 +248,7 @@ impl IslandUiView {
             if let Some(image) = self.resolve_pinned_image(item) {
                 paints.push(WaveIconPaint {
                     image,
-                    abs_center_x: wb.abs_center_x,
+                    abs_center_x: wb.abs_center_x + anim.offset_x,
                     abs_bottom_y: wb.abs_bottom_y,
                     size_log: wb.icon_size,
                 });
@@ -350,7 +350,7 @@ impl IslandUiView {
         let button = div()
             .id(elem_id)
             .relative()
-            .when(anim.offset_x.abs() > 1e-3, |this| {
+            .when(wave.is_none() && anim.offset_x.abs() > 1e-3, |this| {
                 this.left(px(anim.offset_x))
             })
             .when_else(
@@ -455,7 +455,7 @@ impl IslandUiView {
         if let Some(wb) = wave {
             tip_wrap
                 .absolute()
-                .left(px(wb.left_rel))
+                .left(px(wb.left_rel + anim.offset_x))
                 .top(px(wb.hit_top))
                 .w(px(wb.slot_w))
                 .h(px(wb.hit_h))
@@ -801,7 +801,7 @@ impl IslandUiView {
             if let Some(image) = &group.icon {
                 paints.push(WaveIconPaint {
                     image: image.clone(),
-                    abs_center_x: wb.abs_center_x,
+                    abs_center_x: wb.abs_center_x + anim.offset_x,
                     abs_bottom_y: wb.abs_bottom_y,
                     size_log: wb.icon_size,
                 });
@@ -835,7 +835,7 @@ impl IslandUiView {
         if let Some(wb) = wave {
             btn = btn
                 .absolute()
-                .left(px(wb.left_rel))
+                .left(px(wb.left_rel + anim.offset_x))
                 .top(px(wb.hit_top))
                 .w(px(wb.slot_w))
                 .h(px(wb.hit_h));
@@ -871,7 +871,7 @@ impl IslandUiView {
                 (4.0, 4.0, pal.indicator_open, None)
             };
             indicators.push(WaveIndicatorPaint {
-                abs_center_x: wb.abs_center_x,
+                abs_center_x: wb.abs_center_x + anim.offset_x,
                 abs_bottom_y: wb.indicator_bottom_y,
                 width_log,
                 height_log,
@@ -935,7 +935,7 @@ impl IslandUiView {
                 if let (Some(wb), Some(badges)) = (wave, wave_badges) {
                     badges.push(WaveBadgePaint {
                         badge,
-                        icon_center_x: wb.abs_center_x,
+                        icon_center_x: wb.abs_center_x + anim.offset_x,
                         icon_bottom_y: wb.abs_bottom_y,
                         icon_size_log: wb.icon_size,
                     });

@@ -10,10 +10,13 @@ pub(in crate::ui) use cards::{
 
 use std::time::Instant;
 
-use gpui::{AnyElement, Context, IntoElement, Pixels, Point};
+use gpui::{AnyElement, Context, IntoElement, ParentElement, Pixels, Point, Styled, div, px};
 
 use self::drag_chrome::{SlotAnim, render_drag_spacer, render_floating_drag_shell};
-use super::{IslandUiView, ProgramRef, SlotAction, SlotKey, SlotPress, typography::Typography};
+use super::{
+    IslandUiView, ProgramRef, SlotAction, SlotKey, SlotPress, components::badge::cached_count_badge,
+    typography::Typography,
+};
 use crate::{
     config::{InactiveCardStyle, PinnedAppConfig},
     taskbar::{
@@ -60,6 +63,15 @@ enum ResolvedSlot {
         window: TaskWindowItem,
         pinned: Option<PinnedAppConfig>,
     },
+}
+
+/// Continuous wave geometry context passed into [`IslandUiView::render_resolved_app_track`]
+/// so borderless Dock drag-reorder stays natively inside `wave_mode` with zero layout jump.
+#[derive(Clone, Copy)]
+pub(in crate::ui) struct WaveDragContext {
+    pub strip_left: f32,
+    pub gain: f32,
+    pub peak_scale: f32,
 }
 
 /// Output of [`IslandUiView::render_resolved_app_track`]: in-flow (or wave-positioned) track
@@ -214,6 +226,7 @@ impl IslandUiView {
         task_gap_px: f32,
         now: Instant,
         wave_boxes: Option<&[WaveSlotBox]>,
+        wave_ctx: Option<WaveDragContext>,
         mut wave_paints: Option<&mut Vec<WaveIconPaint>>,
         mut wave_indicators: Option<&mut Vec<WaveIndicatorPaint>>,
         cx: &mut Context<Self>,
@@ -224,7 +237,24 @@ impl IslandUiView {
         } = resolved_track;
 
         // Sync resting slot positions and compute zero-latency C1 FLIP offsets on any order change.
-        if self.drag_motion.floating_key().is_some()
+        if let (Some(boxes), Some(wctx)) = (wave_boxes, wave_ctx) {
+            let live_slots: Vec<(SlotKey, f32, f32)> = keys
+                .iter()
+                .cloned()
+                .zip(boxes.iter())
+                .map(|(k, wb)| (k, wctx.strip_left + wb.left_rel, wb.slot_w))
+                .collect();
+            if let Some((target_x, target_w)) = self.drag_motion.sync_live_layout(now, live_slots) {
+                if let Some(floating_key) = self.drag_motion.floating_key() {
+                    if let Some(pos) = keys.iter().position(|k| k == floating_key) {
+                        if let Some(wb) = boxes.get(pos) {
+                            self.drag_motion
+                                .update_settle_target(now, target_x, wb.hit_top, target_w);
+                        }
+                    }
+                }
+            }
+        } else if self.drag_motion.floating_key().is_some()
             || self.drag_motion.is_animating(now, self.scale_factor)
         {
             if let Some(predicted_x) = self.drag_motion.apply_order_change(now, &keys, task_gap_px)
@@ -266,6 +296,11 @@ impl IslandUiView {
             self.drag_motion.sync_resting_snapshot(resting);
         }
 
+        // Tick drag/settle physics AFTER `sync_live_layout` / `update_settle_target` so
+        // settling convergence is always checked against THIS frame's exact live slot target
+        // (eliminating 1-frame stale handoff snaps while `dock_wave` is gliding or collapsing).
+        self.drag_motion.tick(now, self.scale_factor);
+
         let pal = self.ui_palette();
         let card_height = self.card_height();
         let card_radius = self.card_radius();
@@ -277,6 +312,9 @@ impl IslandUiView {
         let mut applied_offsets = Vec::with_capacity(resolved.len());
         let mut wave_badges = Vec::new();
         let mut floating_overlay = None;
+        let mut deferred_wave_icon: Option<WaveIconPaint> = None;
+        let mut deferred_wave_badge: Option<WaveBadgePaint> = None;
+        let mut deferred_wave_indicator: Option<WaveIndicatorPaint> = None;
 
         for (idx, slot) in resolved.into_iter().enumerate() {
             let wave_box = wave_boxes.and_then(|boxes| boxes.get(idx).copied());
@@ -287,8 +325,54 @@ impl IslandUiView {
                     item,
                 } => {
                     presses.push(press);
-                    if wave_box.is_none() && floating_key.as_ref() == Some(&stable_key) {
+                    if floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
+                            if let (Some(wb), Some(wctx)) = (wave_box, wave_ctx) {
+                                let floating_cx = vis.left + vis.width * 0.5;
+                                let lift = vis.lift.clamp(0.0, 1.0);
+                                items.push(
+                                    div()
+                                        .absolute()
+                                        .left(px(wb.left_rel))
+                                        .top(px(wb.hit_top))
+                                        .w(px(wb.slot_w))
+                                        .h(px(wb.hit_h))
+                                        .into_any_element(),
+                                );
+                                applied_offsets.push(0.0);
+                                let (icon_size, abs_bottom_y) =
+                                    self.wave_floating_icon_metrics(&stable_key, wb, wctx, lift);
+                                if let Some(image) = self.resolve_pinned_image(&item) {
+                                    deferred_wave_icon = Some(WaveIconPaint {
+                                        image,
+                                        abs_center_x: floating_cx,
+                                        abs_bottom_y,
+                                        size_log: icon_size,
+                                    });
+                                } else {
+                                    let card = self.render_pinned_button_anim(
+                                        &item,
+                                        Some(stable_key),
+                                        true,
+                                        compact_icons,
+                                        SlotAnim {
+                                            floating_size: Some((vis.base_width, vis.base_height)),
+                                            ..SlotAnim::default()
+                                        },
+                                        None,
+                                        None,
+                                        cx,
+                                    );
+                                    floating_overlay = Some(render_floating_drag_shell(
+                                        vis,
+                                        card_radius,
+                                        pal,
+                                        card,
+                                        true,
+                                    ));
+                                }
+                                continue;
+                            }
                             items.push(render_drag_spacer(vis.base_width, true, card_height));
                             applied_offsets.push(0.0);
                             let card = self.render_pinned_button_anim(
@@ -304,17 +388,18 @@ impl IslandUiView {
                                 None,
                                 cx,
                             );
-                            floating_overlay =
-                                Some(render_floating_drag_shell(vis, card_radius, pal, card));
+                            floating_overlay = Some(render_floating_drag_shell(
+                                vis,
+                                card_radius,
+                                pal,
+                                card,
+                                compact_icons,
+                            ));
                             continue;
                         }
                     }
-                    let offset_x = if wave_box.is_some() {
-                        0.0
-                    } else {
-                        self.drag_motion.neighbor_offset(&stable_key, now)
-                    };
-                    let landing_glow = if wave_box.is_some() {
+                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
+                    let landing_glow = if wave_box.is_some() || compact_icons {
                         0.0
                     } else {
                         self.drag_motion.landing_glow_for(&stable_key, now)
@@ -342,8 +427,106 @@ impl IslandUiView {
                     pinned,
                 } => {
                     presses.push(press);
-                    if wave_box.is_none() && floating_key.as_ref() == Some(&stable_key) {
+                    if floating_key.as_ref() == Some(&stable_key) {
                         if let Some(vis) = floating_vis {
+                            if let (Some(wb), Some(wctx)) = (wave_box, wave_ctx) {
+                                let floating_cx = vis.left + vis.width * 0.5;
+                                let lift = vis.lift.clamp(0.0, 1.0);
+                                items.push(
+                                    div()
+                                        .absolute()
+                                        .left(px(floating_cx - wctx.strip_left - wb.slot_w * 0.5))
+                                        .top(px(wb.hit_top))
+                                        .w(px(wb.slot_w))
+                                        .h(px(wb.hit_h))
+                                        .children(self.render_active_under_glow(
+                                            group.is_active,
+                                            group.has_uac,
+                                            true,
+                                        ))
+                                        .into_any_element(),
+                                );
+                                applied_offsets.push(0.0);
+                                let (icon_size, abs_bottom_y) =
+                                    self.wave_floating_icon_metrics(&stable_key, wb, wctx, lift);
+
+                                let (ind_w, ind_h, ind_col, ind_glow) = if group.has_uac {
+                                    (
+                                        16.0,
+                                        2.5,
+                                        pal.indicator_uac,
+                                        Some(pal.indicator_uac_glow),
+                                    )
+                                } else if group.is_active {
+                                    (
+                                        16.0,
+                                        2.5,
+                                        pal.indicator_active,
+                                        Some(pal.indicator_active_glow),
+                                    )
+                                } else {
+                                    (4.0, 4.0, pal.indicator_open, None)
+                                };
+                                deferred_wave_indicator = Some(WaveIndicatorPaint {
+                                    abs_center_x: floating_cx,
+                                    abs_bottom_y: wb.indicator_bottom_y,
+                                    width_log: ind_w,
+                                    height_log: ind_h,
+                                    color: ind_col,
+                                    glow_color: ind_glow,
+                                });
+
+                                if group.windows.len() > 1 {
+                                    let scale = self.scale_factor.max(1.0);
+                                    if let Some(badge) =
+                                        cached_count_badge(group.windows.len(), scale)
+                                    {
+                                        deferred_wave_badge = Some(WaveBadgePaint {
+                                            badge,
+                                            icon_center_x: floating_cx,
+                                            icon_bottom_y: abs_bottom_y,
+                                            icon_size_log: icon_size,
+                                        });
+                                    }
+                                }
+
+                                if let Some(image) = &group.icon {
+                                    deferred_wave_icon = Some(WaveIconPaint {
+                                        image: image.clone(),
+                                        abs_center_x: floating_cx,
+                                        abs_bottom_y,
+                                        size_log: icon_size,
+                                    });
+                                } else {
+                                    let card = self
+                                        .render_group_button(
+                                            &group,
+                                            pinned,
+                                            stable_key,
+                                            SlotAnim {
+                                                floating_size: Some((
+                                                    vis.base_width,
+                                                    vis.base_height,
+                                                )),
+                                                ..SlotAnim::default()
+                                            },
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            cx,
+                                        )
+                                        .into_any_element();
+                                    floating_overlay = Some(render_floating_drag_shell(
+                                        vis,
+                                        card_radius,
+                                        pal,
+                                        card,
+                                        true,
+                                    ));
+                                }
+                                continue;
+                            }
                             items.push(render_drag_spacer(vis.base_width, true, card_height));
                             applied_offsets.push(0.0);
                             let card = self
@@ -362,17 +545,18 @@ impl IslandUiView {
                                     cx,
                                 )
                                 .into_any_element();
-                            floating_overlay =
-                                Some(render_floating_drag_shell(vis, card_radius, pal, card));
+                            floating_overlay = Some(render_floating_drag_shell(
+                                vis,
+                                card_radius,
+                                pal,
+                                card,
+                                compact_icons,
+                            ));
                             continue;
                         }
                     }
-                    let offset_x = if wave_box.is_some() {
-                        0.0
-                    } else {
-                        self.drag_motion.neighbor_offset(&stable_key, now)
-                    };
-                    let landing_glow = if wave_box.is_some() {
+                    let offset_x = self.drag_motion.neighbor_offset(&stable_key, now);
+                    let landing_glow = if wave_box.is_some() || compact_icons {
                         0.0
                     } else {
                         self.drag_motion.landing_glow_for(&stable_key, now)
@@ -423,8 +607,13 @@ impl IslandUiView {
                                     cx,
                                 )
                                 .into_any_element();
-                            floating_overlay =
-                                Some(render_floating_drag_shell(vis, card_radius, pal, card));
+                            floating_overlay = Some(render_floating_drag_shell(
+                                vis,
+                                card_radius,
+                                pal,
+                                card,
+                                false,
+                            ));
                             continue;
                         }
                     }
@@ -451,6 +640,19 @@ impl IslandUiView {
                 }
             }
         }
+        // Paint the floating dragged/settling wave icon, count badge, and indicator last so
+        // they always glide cleanly on top of neighboring icons.
+        if let (Some(icon), Some(paints)) = (deferred_wave_icon, wave_paints.as_deref_mut()) {
+            paints.push(icon);
+        }
+        if let Some(badge) = deferred_wave_badge {
+            wave_badges.push(badge);
+        }
+        if let (Some(ind), Some(indicators)) =
+            (deferred_wave_indicator, wave_indicators.as_deref_mut())
+        {
+            indicators.push(ind);
+        }
         self.slot_presses = presses;
         self.slot_keys = keys;
         RenderedTrack {
@@ -459,6 +661,26 @@ impl IslandUiView {
             floating_overlay,
             wave_badges,
         }
+    }
+
+    /// Computes `(icon_size, abs_bottom_y)` for the floating dragged/settling wave icon,
+    /// blending smoothly from the live wave peak + 3dp drag elevation back into `wb` as `lift -> 0`.
+    fn wave_floating_icon_metrics(
+        &self,
+        stable_key: &SlotKey,
+        wb: WaveSlotBox,
+        wctx: WaveDragContext,
+        lift: f32,
+    ) -> (f32, f32) {
+        let press_scale = self.icon_press_scale_for_slot(stable_key);
+        let wave_peak_size =
+            wb.base_icon_dp * (1.0 + (wctx.peak_scale - 1.0) * wctx.gain) * press_scale;
+        let peak_delta = (wave_peak_size - wb.base_icon_dp).max(0.0);
+        let rest_bottom = self.wave_rest_bottom(wb.base_icon_dp);
+        let peak_bottom_y = rest_bottom - peak_delta * 0.20 - 3.0;
+        let icon_size = wb.icon_size + (wave_peak_size - wb.icon_size) * lift;
+        let abs_bottom_y = wb.abs_bottom_y + (peak_bottom_y - wb.abs_bottom_y) * lift;
+        (icon_size, abs_bottom_y)
     }
 
     pub(in crate::ui) fn pin_configs(&self) -> Vec<PinnedAppConfig> {
