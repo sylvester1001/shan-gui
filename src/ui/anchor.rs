@@ -178,7 +178,7 @@ impl IslandUiView {
         }
     }
 
-    fn live_ui_origin_phys(&self) -> (i32, i32) {
+    pub(super) fn live_ui_origin_phys(&self) -> (i32, i32) {
         crate::win32::window::client_origin_phys(self.ui_hwnd_raw)
             .unwrap_or((self.bar_left_phys, self.bar_top_phys - self.overflow_top_phys))
     }

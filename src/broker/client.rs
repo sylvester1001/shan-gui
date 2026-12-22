@@ -17,7 +17,7 @@ use windows::{
 };
 
 use super::identity::{is_trusted_peer, pipe_name};
-use super::protocol::{self, ErrCode, Request};
+use super::protocol::{self, ErrCode, Request, TrayClickRequest};
 use crate::taskbar::tasks::{WindowAction, WindowController};
 
 #[derive(Debug)]
@@ -61,11 +61,21 @@ pub fn is_available() -> bool {
 
 /// Blocks for at most 400ms. Spawn this off the UI thread.
 pub fn send(action: WindowAction, hwnd_raw: isize) -> Result<(), BrokerError> {
+    send_request(Request::Window { action, hwnd_raw })
+}
+
+/// Dispatches an elevated tray icon click via the broker. Blocks for at most 400ms;
+/// invoke off the UI thread.
+pub fn send_tray_click(req: TrayClickRequest) -> Result<(), BrokerError> {
+    send_request(Request::TrayClick(req))
+}
+
+fn send_request(request: Request) -> Result<(), BrokerError> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("broker-send".into())
         .spawn(move || {
-            let _ = tx.send(send_blocking(action, hwnd_raw));
+            let _ = tx.send(send_blocking(request));
         });
     if spawned.is_err() {
         return Err(BrokerError::Io(io::Error::other(
@@ -78,7 +88,7 @@ pub fn send(action: WindowAction, hwnd_raw: isize) -> Result<(), BrokerError> {
     }
 }
 
-fn send_blocking(action: WindowAction, hwnd_raw: isize) -> Result<(), BrokerError> {
+fn send_blocking(request: Request) -> Result<(), BrokerError> {
     let name = pipe_name().map_err(|_| BrokerError::Unavailable)?;
     let mut file = open_pipe(&name)?;
     let mut pid = 0u32;
@@ -89,8 +99,8 @@ fn send_blocking(action: WindowAction, hwnd_raw: isize) -> Result<(), BrokerErro
         log::warn!("[broker-client] untrusted server pid={pid}");
         return Err(BrokerError::Untrusted);
     }
-    let request = protocol::encode_request(&Request { action, hwnd_raw });
-    file.write_all(request.as_bytes())
+    let encoded = protocol::encode_request(&request);
+    file.write_all(encoded.as_bytes())
         .map_err(BrokerError::Io)?;
     file.flush().map_err(BrokerError::Io)?;
     let line = read_line(&mut file)?;

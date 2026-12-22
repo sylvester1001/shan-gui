@@ -97,6 +97,11 @@ pub struct IslandUiView {
     last_window_sample_gen: u64,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
+    promoted_tray_icons: Vec<crate::taskbar::shell::tray_host::TrayIconEntry>,
+    last_tray_host_gen: u64,
+    tray_drag_visual: Option<crate::taskbar::shell::tray_drag::TrayDragVisual>,
+    last_tray_drag_gen: u64,
+    tray_parting: right_zone::TrayPartingAnim,
     search_open: bool,
     light_theme: bool,
     last_glass_theme: crate::theme::GlassThemeKind,
@@ -116,6 +121,7 @@ pub struct IslandUiView {
     dock_width_initialized: bool,
     dock_width_animating: bool,
     dock_width_last_tick: Instant,
+    was_dock_mode: bool,
     dock_wave: DockWaveState,
     wave_hit_x_span: (f32, f32),
     last_wave_input: Option<WaveLayoutInput>,
@@ -154,6 +160,7 @@ impl IslandUiView {
 
         let mut config_watcher = BarConfigWatcher::new(crate::paths::config_file_path());
         crate::taskbar::pins::import_native_pins_if_needed(&mut config_watcher);
+        crate::taskbar::shell::tray_host::import_native_tray_pins_if_needed(&mut config_watcher);
         let pinned = items_for_config(config_watcher.config());
         let light_theme = crate::taskbar::tasks::system_uses_light_theme();
         let initial_glass_theme =
@@ -167,6 +174,8 @@ impl IslandUiView {
             crate::theme::resolve_settings_is_light(config_watcher.config().theme, light_theme),
             cx,
         );
+
+        let initial_dock_mode = config_watcher.config().is_dock_mode();
 
         Self {
             ui_hwnd_raw,
@@ -188,6 +197,11 @@ impl IslandUiView {
             last_window_sample_gen: 0,
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
+            promoted_tray_icons: Vec::new(),
+            last_tray_host_gen: 0,
+            tray_drag_visual: None,
+            last_tray_drag_gen: 0,
+            tray_parting: right_zone::TrayPartingAnim::default(),
             search_open: false,
             light_theme,
             last_glass_theme: initial_glass_theme,
@@ -207,6 +221,7 @@ impl IslandUiView {
             dock_width_initialized: false,
             dock_width_animating: false,
             dock_width_last_tick: Instant::now(),
+            was_dock_mode: initial_dock_mode,
             dock_wave: DockWaveState::new(),
             wave_hit_x_span: (0.0, 0.0),
             last_wave_input: None,
@@ -269,12 +284,36 @@ impl IslandUiView {
         }
     }
 
+    pub(super) fn tray_overflow_menu_anchor(&self) -> crate::taskbar::menu::MenuAnchor {
+        let (ui_x, ui_y) = self.live_ui_origin_phys();
+        let glass_top = ui_y + self.overflow_top_phys;
+        let scale = self.scale_factor.max(1.0);
+        let bar_h = (self.bar_height * scale).round().max(1.0) as i32;
+        let half_w = (16.0 * scale).round() as i32;
+        let cx = self
+            .tray_overflow_anchor_x_phys()
+            .unwrap_or(ui_x + self.bar_width_phys - (200.0 * scale).round() as i32);
+        crate::taskbar::menu::MenuAnchor {
+            button: crate::layout::PhysRect {
+                left: cx - half_w,
+                top: glass_top,
+                right: cx + half_w,
+                bottom: glass_top + bar_h,
+            },
+            bar_left: ui_x,
+            bar_right: ui_x + self.bar_width_phys,
+            bar_top: glass_top,
+            scale,
+        }
+    }
+
     pub(super) fn tray_overflow_anchor_x_phys(&self) -> Option<i32> {
         let is_dock = self.config_watcher.config().is_dock_mode();
-        let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
+        let resting_bar_w = (self.dock_width_current + self.tray_parting.live_span_width())
+            .clamp(280.0, self.bar_logical_w);
         if let Ok(guard) = self.tray_chevron_from_pill_right_log.lock() {
             if let Some(dist_log) = *guard {
-                let pill_right = self.resting_pill_right_phys(is_dock, base_bar_w);
+                let pill_right = self.resting_pill_right_phys(is_dock, resting_bar_w);
                 return Some(pill_right - (dist_log * self.scale_factor).round() as i32);
             }
         }
@@ -374,6 +413,7 @@ impl IslandUiView {
     pub(super) fn is_actively_animating(&self) -> bool {
         self.dock_wave.is_animating()
             || self.dock_width_animating
+            || self.tray_parting.is_animating()
             || self.is_dragging()
             || self.icon_press.is_some()
     }
@@ -605,7 +645,7 @@ impl IslandUiView {
                 cfg.cjk_font_weight,
                 self.resolved_glass_theme(),
             ),
-            suppressed: self.is_dragging(),
+            suppressed: self.is_dragging() || crate::taskbar::shell::tray_drag::is_dragging(),
         }
     }
 }
@@ -616,8 +656,18 @@ impl Render for IslandUiView {
         let anim_now = Instant::now();
         let still_animating = self.drag_motion.tick(anim_now, self.scale_factor);
         let press_animating = self.tick_icon_press(anim_now);
-
         let cfg = self.config_watcher.config().clone();
+        let tray_part_animating = self.tray_parting.tick(
+            anim_now,
+            &self.promoted_tray_icons,
+            self.tray_drag_visual.as_ref(),
+        );
+        // Snap `tray_span_w` to exact integer physical pixels so `tray_strip`, `right_capsule`,
+        // `placed_right`, and `live_bar_w` all advance in lockstep whole-pixel increments and
+        // never drift the subpixel phase of IME / Quick Settings / Clock / Date labels.
+        let tray_scale = self.scale_factor.max(1.0);
+        let tray_span_w = (self.tray_parting.live_span_width() * tray_scale).round() / tray_scale;
+        let tray_span_animating = self.tray_parting.is_span_animating();
         let alignment = cfg.effective_alignment(self.config_watcher.sys_settings());
         let compact_icons = self.effective_compact_icons();
         self.last_compact_icons = compact_icons;
@@ -652,6 +702,84 @@ impl Render for IslandUiView {
 
         let chevron_dist_slot = self.tray_chevron_from_pill_right_log.clone();
         let bar_inset_for_chevron = self.bar_inset();
+        let (ui_x_for_tray, ui_y_for_tray) = self.live_ui_origin_phys();
+        let scale_for_tray = self.scale_factor.max(1.0);
+        let freeze_tray_metrics =
+            crate::taskbar::shell::tray_drag::is_dragging() || tray_span_animating;
+        let promoted_keys_for_rects: Vec<crate::taskbar::shell::tray_host::TrayIconKey> = self
+            .promoted_tray_icons
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
+        let tray_strip = div()
+            .w(px(tray_span_w))
+            .h(px(self.inner_item_height()))
+            .pl(px(tray_span_w.min(2.0)))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if freeze_tray_metrics {
+                    return;
+                }
+                let mut icon_rects = Vec::with_capacity(promoted_keys_for_rects.len());
+                for (i, key) in promoted_keys_for_rects.iter().enumerate() {
+                    if let Some(b) = bounds.get(i) {
+                        icon_rects.push((
+                            key.clone(),
+                            crate::layout::PhysRect {
+                                left: ui_x_for_tray
+                                    + (f32::from(b.origin.x) * scale_for_tray).round() as i32,
+                                top: ui_y_for_tray
+                                    + (f32::from(b.origin.y) * scale_for_tray).round() as i32,
+                                right: ui_x_for_tray
+                                    + ((f32::from(b.origin.x) + f32::from(b.size.width))
+                                        * scale_for_tray)
+                                        .round() as i32,
+                                bottom: ui_y_for_tray
+                                    + ((f32::from(b.origin.y) + f32::from(b.size.height))
+                                        * scale_for_tray)
+                                        .round() as i32,
+                            },
+                        ));
+                    }
+                }
+                crate::taskbar::shell::tray_host::set_bar_icon_rects(icon_rects);
+            })
+            .children(self.render_promoted_tray_buttons(cx));
+
+        let tray_cluster = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if freeze_tray_metrics {
+                    return;
+                }
+                if let Some(chevron_b) = bounds.first() {
+                    crate::taskbar::shell::tray_host::set_chevron_rect(crate::layout::PhysRect {
+                        left: ui_x_for_tray
+                            + (f32::from(chevron_b.origin.x) * scale_for_tray).round() as i32,
+                        top: ui_y_for_tray
+                            + (f32::from(chevron_b.origin.y) * scale_for_tray).round() as i32,
+                        right: ui_x_for_tray
+                            + ((f32::from(chevron_b.origin.x) + f32::from(chevron_b.size.width))
+                                * scale_for_tray)
+                                .round() as i32,
+                        bottom: ui_y_for_tray
+                            + ((f32::from(chevron_b.origin.y) + f32::from(chevron_b.size.height))
+                                * scale_for_tray)
+                                .round() as i32,
+                    });
+                }
+            })
+            .child(self.render_tray_overflow_button(cx))
+            .child(tray_strip);
+
         let right_capsule = div()
             .h(px(self.card_height()))
             .px(px(4.0))
@@ -665,9 +793,12 @@ impl Render for IslandUiView {
             .gap(px(2.0))
             .flex_shrink_0()
             .on_children_prepainted(move |bounds, _, _| {
-                if let (Some(chevron_b), Some(clock_b)) = (bounds.first(), bounds.last()) {
-                    let chevron_cx =
-                        f32::from(chevron_b.origin.x) + f32::from(chevron_b.size.width) * 0.5;
+                if freeze_tray_metrics {
+                    return;
+                }
+                if let (Some(cluster_b), Some(clock_b)) = (bounds.first(), bounds.last()) {
+                    let chevron_w = (f32::from(cluster_b.size.width) - tray_span_w).max(20.0);
+                    let chevron_cx = f32::from(cluster_b.origin.x) + chevron_w * 0.5;
                     let capsule_right =
                         f32::from(clock_b.origin.x) + f32::from(clock_b.size.width) + 5.0;
                     let dist = (capsule_right - chevron_cx) + bar_inset_for_chevron;
@@ -686,28 +817,7 @@ impl Render for IslandUiView {
                     cx.stop_propagation();
                 }),
             )
-            .child(self.render_utility_button(
-                "btn-tray-overflow",
-                self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
-                |_| "显示隐藏的图标".to_string(),
-                |view, _, _| {
-                    let anchor_x = view.tray_overflow_anchor_x_phys();
-                    crate::taskbar::shell::tray_probe::invoke_tray_overflow(
-                        view.target_workarea.map(|w| w.bottom),
-                        anchor_x,
-                    );
-                },
-                |view, _, _, _| {
-                    hover_tip::hide_now();
-                    crate::taskbar::preview::hide_now();
-                    let anchor_x = view.tray_overflow_anchor_x_phys();
-                    crate::taskbar::shell::tray_probe::invoke_tray_overflow(
-                        view.target_workarea.map(|w| w.bottom),
-                        anchor_x,
-                    );
-                },
-                cx,
-            ))
+            .child(tray_cluster)
             .child(self.render_utility_button(
                 "btn-ime",
                 self.crisp_inline_label(
@@ -736,15 +846,22 @@ impl Render for IslandUiView {
             .flex_row()
             .items_center()
             .flex_shrink_0()
-            .on_children_prepainted(move |bounds, _, _| {
+            .on_children_prepainted(move |bounds, window, _| {
+                if freeze_tray_metrics {
+                    return;
+                }
                 if let Some(b) = bounds.first() {
-                    let w = f32::from(b.size.width).ceil();
-                    if w > 40.0 {
+                    // Store ONLY the resting base width excluding the deterministic animated
+                    // `tray_strip` span, so adding/removing promoted tray icons never causes
+                    // a 1-frame lag or two-stage Dock width jump.
+                    let base_w = (f32::from(b.size.width) - tray_span_w).ceil();
+                    if base_w > 40.0 {
                         if let Ok(mut slot) = right_w_slot.lock() {
                             // Ignore sub-pixel/1px DPI rounding jitter so Dock width never
                             // micro-oscillates left and right.
-                            if (w - *slot).abs() >= 1.5 {
-                                *slot = w;
+                            if (base_w - *slot).abs() >= 1.5 {
+                                *slot = base_w;
+                                window.request_animation_frame();
                             }
                         }
                     }
@@ -764,13 +881,15 @@ impl Render for IslandUiView {
         let side = self.card_height();
         let pinned_w = sys_btn_count as f32 * side
             + (sys_btn_count.saturating_sub(1)) as f32 * sys_gap_px;
-        let right_w = self
+        let right_base_w = self
             .right_zone_width_log
             .lock()
             .map(|g| *g)
             .unwrap_or(266.0);
+        let right_w = right_base_w + tray_span_w;
         let is_dock = cfg.is_dock_mode();
         let divider_span = if compact_icons { 13.0f32 } else { 17.0f32 }; // compact 6+1+6 macOS hairline in merged/Dock mode
+        let max_base_w = (self.bar_logical_w - tray_span_w).max(280.0);
         let base_target_bar_w = if is_dock {
             let task_w = app_count as f32 * side
                 + (app_count.saturating_sub(1)) as f32 * task_gap_px;
@@ -785,16 +904,17 @@ impl Render for IslandUiView {
                 + between_sys_and_app
                 + task_w
                 + right_gap
-                + right_w;
-            content_w.clamp(280.0, self.bar_logical_w)
+                + right_base_w;
+            content_w.clamp(280.0, max_base_w)
         } else {
-            self.bar_logical_w
+            max_base_w
         };
 
         // Strictly monotonic analytic exponential ease (`1 - exp(-k * dt)`): drives ONLY the
-        // resting base bar width (mode switching and window count changes). Hover wave expansion
-        // is added algebraically on the exact same frame (`live_bar_w = base + wave.extra_width`)
-        // so the glass edges never lag behind the magnified icons.
+        // resting base bar width (excluding `tray_span_w`, for mode switching and window count
+        // changes). Both `tray_span_w` and hover wave expansion are added algebraically on the
+        // exact same frame (`live_bar_w = base + tray_span_w + wave.extra_width`) so the glass
+        // edges never lag behind promoted tray icons or magnified app icons.
         let dt = if self.dock_width_animating {
             anim_now
                 .saturating_duration_since(self.dock_width_last_tick)
@@ -807,6 +927,9 @@ impl Render for IslandUiView {
 
         let dock_width_animating = if !self.dock_width_initialized {
             self.dock_width_initialized = true;
+            self.dock_width_current = base_target_bar_w;
+            false
+        } else if !is_dock && !self.was_dock_mode && !self.dock_width_animating {
             self.dock_width_current = base_target_bar_w;
             false
         } else {
@@ -826,8 +949,10 @@ impl Render for IslandUiView {
             }
         };
         self.dock_width_animating = dock_width_animating;
+        self.was_dock_mode = is_dock;
         let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
-        let base_is_compact_pill = is_dock || (self.bar_logical_w - base_bar_w) > 0.5;
+        let resting_bar_w = (base_bar_w + tray_span_w).clamp(280.0, self.bar_logical_w);
+        let base_is_compact_pill = is_dock || (self.bar_logical_w - resting_bar_w) > 0.5;
         let drag_active = self.is_dragging()
             || still_animating
             || self.drag_motion.is_animating(anim_now, self.scale_factor);
@@ -871,7 +996,7 @@ impl Render for IslandUiView {
             .child(bar_backdrop);
 
         let mut wave_animating = false;
-        let mut live_bar_w = base_bar_w;
+        let mut live_bar_w = resting_bar_w;
         let mut overflow_hit_phys: Option<PhysRect> = None;
         let floating_overlay;
 
@@ -920,7 +1045,7 @@ impl Render for IslandUiView {
                 wave.strip_left + wave.strip_width + 4.0,
             );
             if is_dock {
-                live_bar_w = (base_bar_w + wave.extra_width).clamp(280.0, self.bar_logical_w);
+                live_bar_w = (resting_bar_w + wave.extra_width).clamp(280.0, self.bar_logical_w);
             }
 
             let glass_top = self.overflow_top_logical;
@@ -1253,7 +1378,7 @@ impl Render for IslandUiView {
 
             if is_compact_pill {
                 let mut shell = div()
-                    .w(px(base_bar_w))
+                    .w(px(live_bar_w))
                     .h_full()
                     .px(px(self.bar_inset()))
                     .flex()
@@ -1358,6 +1483,7 @@ impl Render for IslandUiView {
 
         if still_animating
             || press_animating
+            || tray_part_animating
             || dock_width_animating
             || wave_animating
             || self.drag_motion.is_animating(anim_now, self.scale_factor)
@@ -1365,19 +1491,12 @@ impl Render for IslandUiView {
             window.request_animation_frame();
         }
 
-        // Publish the resting Dock pill's right edge and `^` chevron center X (independent of
-        // 120Hz hover wave) so native Quick Settings and Tray Overflow stay pre-aligned even
-        // before the first click, and cleanly restore in Standard mode.
-        let resting_pill_right = self.resting_pill_right_phys(is_dock, base_bar_w);
+        // Publish the resting Dock pill's right edge (independent of 120Hz hover wave) so
+        // native Quick Settings stays pre-aligned even before the first click, and cleanly
+        // restores in Standard mode.
+        let resting_pill_right = self.resting_pill_right_phys(is_dock, resting_bar_w);
         let dock_flyout_right_phys = is_dock.then_some(resting_pill_right);
         crate::taskbar::shell::flyout::set_dock_right_edge_phys(dock_flyout_right_phys);
-        let tray_anchor_x_phys = self
-            .tray_chevron_from_pill_right_log
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .map(|dist_log| resting_pill_right - (dist_log * self.scale_factor).round() as i32);
-        crate::taskbar::shell::flyout::set_tray_overflow_anchor_x_phys(tray_anchor_x_phys);
 
         let is_compact_pill = is_dock || (self.bar_logical_w - live_bar_w) > 0.5;
         let pill_publish = if is_compact_pill {

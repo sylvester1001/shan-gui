@@ -3,21 +3,41 @@
 //! One connection carries one request and one response:
 //! ```text
 //! TBB1 <ACTION> <HWND>\n
+//! TBB1 TRAY_CLICK <HWND> <UID> <CB_MSG> <VER> <CLICK> <X> <Y>\n
 //! OK\n
 //! ERR <CODE>\n
 //! ```
 //! The whole line, including the trailing newline, is at most [`MAX_LINE`] bytes.
 //! Actions and error codes are case-sensitive and uppercase. `HWND` is an unsigned decimal
-//! and must not be zero.
+//! and must not be zero. `TRAY_CLICK` strictly restricts `<CB_MSG>` to application-defined
+//! / registered messages (`0x0400..=0xFFFF`) and never allows arbitrary system messages or
+//! caller-chosen `wParam`/`lParam`.
 
+use crate::taskbar::shell::tray_host::TrayClickKind;
 use crate::taskbar::tasks::WindowAction;
 
-pub const MAX_LINE: usize = 64;
+pub const MAX_LINE: usize = 128;
+const MIN_TRAY_CALLBACK_MSG: u32 = 0x0400; // WM_USER
+const MAX_TRAY_CALLBACK_MSG: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Request {
-    pub action: WindowAction,
+pub struct TrayClickRequest {
     pub hwnd_raw: isize,
+    pub uid: u32,
+    pub callback_message: u32,
+    pub version: u32,
+    pub click: TrayClickKind,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Window {
+        action: WindowAction,
+        hwnd_raw: isize,
+    },
+    TrayClick(TrayClickRequest),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,11 +79,21 @@ impl ErrCode {
 }
 
 pub fn encode_request(request: &Request) -> String {
-    format!(
-        "TBB1 {} {}\n",
-        action_token(request.action),
-        request.hwnd_raw as u64
-    )
+    match request {
+        Request::Window { action, hwnd_raw } => {
+            format!("TBB1 {} {}\n", action_token(*action), *hwnd_raw as u64)
+        }
+        Request::TrayClick(t) => format!(
+            "TBB1 TRAY_CLICK {} {} {} {} {} {} {}\n",
+            t.hwnd_raw as u64,
+            t.uid,
+            t.callback_message,
+            t.version,
+            click_token(t.click),
+            t.cursor_x,
+            t.cursor_y,
+        ),
+    }
 }
 
 /// `line` is the request text without its trailing `\n`. The newline still counts toward [`MAX_LINE`].
@@ -78,19 +108,70 @@ pub fn parse_request(line: &str) -> Result<Request, ErrCode> {
     let Some(magic) = parts.next() else {
         return Err(ErrCode::BadRequest);
     };
-    let Some(action) = parts.next() else {
+    let Some(verb) = parts.next() else {
         return Err(ErrCode::BadRequest);
     };
+    if magic != "TBB1" {
+        return Err(ErrCode::BadRequest);
+    }
+
+    if verb == "TRAY_CLICK" {
+        let Some(hwnd) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        let Some(uid) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        let Some(cb_msg) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        let Some(ver) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        let Some(click) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        let Some(x) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        let Some(y) = parts.next() else {
+            return Err(ErrCode::BadRequest);
+        };
+        if parts.next().is_some() {
+            return Err(ErrCode::BadRequest);
+        }
+        let callback_message = parse_u32(cb_msg)?;
+        if !(MIN_TRAY_CALLBACK_MSG..=MAX_TRAY_CALLBACK_MSG).contains(&callback_message) {
+            return Err(ErrCode::BadRequest);
+        }
+        let version = parse_u32(ver)?;
+        if !matches!(version, 0 | 3 | 4) {
+            return Err(ErrCode::BadRequest);
+        }
+        let Some(click) = parse_click(click) else {
+            return Err(ErrCode::BadRequest);
+        };
+        return Ok(Request::TrayClick(TrayClickRequest {
+            hwnd_raw: parse_hwnd(hwnd)?,
+            uid: parse_u32(uid)?,
+            callback_message,
+            version,
+            click,
+            cursor_x: parse_i32(x)?,
+            cursor_y: parse_i32(y)?,
+        }));
+    }
+
     let Some(hwnd) = parts.next() else {
         return Err(ErrCode::BadRequest);
     };
-    if parts.next().is_some() || magic != "TBB1" {
+    if parts.next().is_some() {
         return Err(ErrCode::BadRequest);
     }
-    let Some(action) = parse_action(action) else {
+    let Some(action) = parse_action(verb) else {
         return Err(ErrCode::BadRequest);
     };
-    Ok(Request {
+    Ok(Request::Window {
         action,
         hwnd_raw: parse_hwnd(hwnd)?,
     })
@@ -145,6 +226,40 @@ fn parse_action(token: &str) -> Option<WindowAction> {
         "CLOSE" => Some(WindowAction::Close),
         _ => None,
     }
+}
+
+fn click_token(click: TrayClickKind) -> &'static str {
+    match click {
+        TrayClickKind::Left => "LEFT",
+        TrayClickKind::DoubleLeft => "DOUBLE_LEFT",
+        TrayClickKind::Right => "RIGHT",
+        TrayClickKind::Middle => "MIDDLE",
+    }
+}
+
+fn parse_click(token: &str) -> Option<TrayClickKind> {
+    match token {
+        "LEFT" => Some(TrayClickKind::Left),
+        "DOUBLE_LEFT" => Some(TrayClickKind::DoubleLeft),
+        "RIGHT" => Some(TrayClickKind::Right),
+        "MIDDLE" => Some(TrayClickKind::Middle),
+        _ => None,
+    }
+}
+
+fn parse_u32(token: &str) -> Result<u32, ErrCode> {
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ErrCode::BadRequest);
+    }
+    token.parse::<u32>().map_err(|_| ErrCode::BadRequest)
+}
+
+fn parse_i32(token: &str) -> Result<i32, ErrCode> {
+    let digits = token.strip_prefix('-').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ErrCode::BadRequest);
+    }
+    token.parse::<i32>().map_err(|_| ErrCode::BadRequest)
 }
 
 fn parse_hwnd(token: &str) -> Result<isize, ErrCode> {
@@ -211,10 +326,33 @@ mod tests {
             WindowAction::Close,
         ] {
             for hwnd in [1isize, 0x1_FFFF, isize::MAX, isize::MIN] {
-                let request = Request {
+                let request = Request::Window {
                     action,
                     hwnd_raw: hwnd,
                 };
+                let encoded = encode_request(&request);
+                assert!(encoded.ends_with('\n'));
+                assert!(encoded.len() <= MAX_LINE, "{encoded:?}");
+                assert_eq!(parse_request(strip(&encoded)).unwrap(), request);
+            }
+        }
+
+        for click in [
+            TrayClickKind::Left,
+            TrayClickKind::DoubleLeft,
+            TrayClickKind::Right,
+            TrayClickKind::Middle,
+        ] {
+            for version in [0u32, 3, 4] {
+                let request = Request::TrayClick(TrayClickRequest {
+                    hwnd_raw: 0x0012_3456,
+                    uid: 7,
+                    callback_message: 0x8001,
+                    version,
+                    click,
+                    cursor_x: -120,
+                    cursor_y: 2140,
+                });
                 let encoded = encode_request(&request);
                 assert!(encoded.ends_with('\n'));
                 assert!(encoded.len() <= MAX_LINE, "{encoded:?}");
@@ -257,6 +395,15 @@ mod tests {
             "TBB1\tACTIVATE 12",
             "OK",
             "ERR BAD_REQUEST",
+            "TBB1 TRAY_CLICK",
+            "TBB1 TRAY_CLICK 0 1 1024 4 LEFT 10 20",
+            "TBB1 TRAY_CLICK 12 1 16 4 LEFT 10 20",      // WM_CLOSE (< WM_USER) forbidden
+            "TBB1 TRAY_CLICK 12 1 273 4 LEFT 10 20",     // WM_COMMAND (< WM_USER) forbidden
+            "TBB1 TRAY_CLICK 12 1 65536 4 LEFT 10 20",   // > 0xFFFF forbidden
+            "TBB1 TRAY_CLICK 12 1 1024 2 LEFT 10 20",    // invalid version
+            "TBB1 TRAY_CLICK 12 1 1024 4 left 10 20",    // lowercase click
+            "TBB1 TRAY_CLICK 12 1 1024 4 LEFT +10 20",   // '+' sign forbidden
+            "TBB1 TRAY_CLICK 12 1 1024 4 LEFT 10 20 extra",
         ];
         for line in bad {
             assert_eq!(
@@ -283,8 +430,11 @@ mod tests {
     fn actions_are_case_sensitive() {
         assert_eq!(parse_request("TBB1 minimize 42"), Err(ErrCode::BadRequest));
         assert_eq!(
-            parse_request("TBB1 MINIMIZE 42").unwrap().action,
-            WindowAction::Minimize
+            parse_request("TBB1 MINIMIZE 42").unwrap(),
+            Request::Window {
+                action: WindowAction::Minimize,
+                hwnd_raw: 42,
+            }
         );
     }
 

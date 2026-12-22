@@ -7,7 +7,8 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindow, PostMessageW, SC_CLOSE,
-        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_SYSCOMMAND,
+        SC_MINIMIZE, SW_MAXIMIZE, SW_MINIMIZE, SetForegroundWindow, ShowWindowAsync,
+        SwitchToThisWindow, WM_SYSCOMMAND,
     },
 };
 
@@ -68,20 +69,36 @@ impl WindowController for DirectController {
                 WindowAction::Activate => {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                     if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                        // Single atomic Explorer / Alt-Tab restore + foreground activation:
+                        // sends `SC_RESTORE` and activates without stacking duplicate async
+                        // restore transitions that hitch DWM / WinUI 3 windows.
+                        SwitchToThisWindow(hwnd, true);
+                    } else if !SetForegroundWindow(hwnd).as_bool() {
+                        SwitchToThisWindow(hwnd, true);
                     }
-                    let _ = SetForegroundWindow(hwnd);
                 }
                 WindowAction::Restore => {
-                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    SwitchToThisWindow(hwnd, true);
                 }
                 WindowAction::Maximize => {
                     let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
                     let _ = SetForegroundWindow(hwnd);
                 }
                 WindowAction::Minimize => {
-                    let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                    // Send `WM_SYSCOMMAND(SC_MINIMIZE)` just like Explorer's native taskbar and
+                    // the window's `-` button so custom-frame / minimize-to-tray apps (including
+                    // Win11 Task Manager) actually minimize instead of ignoring `ShowWindowAsync`.
+                    if PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MINIMIZE as usize),
+                        LPARAM(0),
+                    )
+                    .is_err()
+                    {
+                        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                    }
                 }
                 WindowAction::Close => {
                     let _ = PostMessageW(

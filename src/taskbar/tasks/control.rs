@@ -24,7 +24,7 @@ use super::elevation::window_needs_broker;
 use super::foreground::{clear_last_external_fg, last_external_fg, set_last_external_fg};
 use super::model::ClickOutcome;
 use super::route::{FallbackRoute, ImmediateRoute, fallback_route, has_fallback, immediate_route};
-use super::uac::build_native_target;
+use super::uac::{build_native_target, is_uac_hwnd_fast};
 use super::win_util::is_own_process_window;
 
 /// Safety-net deadline for UIPI silent drops: Win32 `ShowWindowAsync` / `SetForegroundWindow`
@@ -282,7 +282,7 @@ pub fn perform_action(hwnd_raw: isize, action: WindowAction) {
     }
 
     let epoch = coordinator().begin_action(hwnd_raw);
-    let is_uac = build_native_target(hwnd).is_uac;
+    let is_uac = is_uac_hwnd_fast(hwnd);
     let needs_broker = !is_uac && window_needs_broker(hwnd_raw);
     let available = crate::broker::is_available();
     let route = immediate_route(is_uac, needs_broker, available);
