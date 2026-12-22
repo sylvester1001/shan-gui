@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod flyout;
 pub mod restore;
 pub mod shell_bar;
+pub mod tray_drag;
 pub mod tray_host;
 pub mod tray_icon;
 pub mod tray_overflow;

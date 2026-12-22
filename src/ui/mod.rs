@@ -99,6 +99,8 @@ pub struct IslandUiView {
     sys_status: SystemStatus,
     promoted_tray_icons: Vec<crate::taskbar::shell::tray_host::TrayIconEntry>,
     last_tray_host_gen: u64,
+    tray_drag_visual: Option<crate::taskbar::shell::tray_drag::TrayDragVisual>,
+    last_tray_drag_gen: u64,
     search_open: bool,
     light_theme: bool,
     last_glass_theme: crate::theme::GlassThemeKind,
@@ -193,6 +195,8 @@ impl IslandUiView {
             sys_status: current_system_status(),
             promoted_tray_icons: Vec::new(),
             last_tray_host_gen: 0,
+            tray_drag_visual: None,
+            last_tray_drag_gen: 0,
             search_open: false,
             light_theme,
             last_glass_theme: initial_glass_theme,
@@ -741,32 +745,7 @@ impl Render for IslandUiView {
                     cx.stop_propagation();
                 }),
             )
-            .child(self.render_utility_button(
-                "btn-tray-overflow",
-                self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
-                |_| "显示隐藏的图标".to_string(),
-                |view, _, cx| {
-                    hover_tip::hide_now();
-                    crate::taskbar::preview::hide_now();
-                    view.clear_wave_menu_pin(cx);
-                    let anchor = view.tray_overflow_menu_anchor();
-                    crate::taskbar::shell::tray_overflow::toggle_tray_overflow(
-                        anchor,
-                        view.menu_look(),
-                    );
-                },
-                |view, _, _, cx| {
-                    hover_tip::hide_now();
-                    crate::taskbar::preview::hide_now();
-                    view.clear_wave_menu_pin(cx);
-                    let anchor = view.tray_overflow_menu_anchor();
-                    crate::taskbar::shell::tray_overflow::toggle_tray_overflow(
-                        anchor,
-                        view.menu_look(),
-                    );
-                },
-                cx,
-            ))
+            .child(self.render_tray_overflow_button(cx))
             .children(self.render_promoted_tray_buttons(cx))
             .child(self.render_utility_button(
                 "btn-ime",

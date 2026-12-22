@@ -280,6 +280,150 @@ pub fn match_promoted_indices(
     matched
 }
 
+/// Inserts or moves `entry` into `rules` so it appears directly before
+/// `visible_promoted[insert_before_visible_idx]` on the bar (or after the last visible
+/// promoted icon if `insert_before_visible_idx >= visible_promoted.len()`).
+///
+/// Works identically for promoting an icon from `^` overflow AND reordering an existing
+/// bar icon while keeping offline rules in `config.toml` untouched.
+pub fn promote_or_reorder_tray_icon(
+    rules: &mut Vec<PinnedTrayIconConfig>,
+    entry_cand: &TrayMatchCandidate,
+    entry_cfg: PinnedTrayIconConfig,
+    visible_promoted: &[TrayMatchCandidate],
+    insert_before_visible_idx: usize,
+) -> bool {
+    let orig = rules.clone();
+
+    // Match all currently visible promoted icons plus the dragged entry to locate exact rule indices.
+    let mut all_cands = Vec::with_capacity(visible_promoted.len() + 1);
+    all_cands.extend_from_slice(visible_promoted);
+    let existing_vis_pos = visible_promoted.iter().position(|c| {
+        if let (Some(a), Some(b)) = (&c.guid_upper, &entry_cand.guid_upper) {
+            a == b
+        } else {
+            c.guid_upper.is_none()
+                && entry_cand.guid_upper.is_none()
+                && c.exe_norm == entry_cand.exe_norm
+                && c.uid == entry_cand.uid
+        }
+    });
+    if existing_vis_pos.is_none() {
+        all_cands.push(entry_cand.clone());
+    }
+    let matched = match_promoted_indices(&all_cands, rules);
+
+    let dragged_rule_idx = match existing_vis_pos {
+        Some(pos) => matched[pos],
+        None => *matched.last().unwrap_or(&None),
+    };
+
+    // Determine the anchor rule index *before* removing the dragged rule.
+    let anchor_rule_idx = if insert_before_visible_idx < visible_promoted.len() {
+        matched[insert_before_visible_idx]
+    } else {
+        None
+    };
+    let last_visible_rule_idx = matched[..visible_promoted.len()]
+        .iter()
+        .filter_map(|&idx| idx)
+        .max();
+
+    // If reordering the same icon onto its own adjacent slot (no-op), return early.
+    if let Some(old_pos) = existing_vis_pos {
+        if insert_before_visible_idx == old_pos || insert_before_visible_idx == old_pos + 1 {
+            return false;
+        }
+    }
+
+    let mut rule_to_insert = if let Some(ri) = dragged_rule_idx {
+        let mut existing = rules.remove(ri);
+        // Refresh label / exe_path if newly available while preserving GUID priority.
+        if existing.guid.is_none() && entry_cfg.guid.is_some() {
+            existing.guid = entry_cfg.guid;
+            existing.uid = None;
+        }
+        if entry_cfg.label.is_some() {
+            existing.label = entry_cfg.label;
+        }
+        if entry_cfg.exe_path.is_some() {
+            existing.exe_path = entry_cfg.exe_path;
+        }
+        existing
+    } else {
+        entry_cfg
+    };
+
+    // Ensure normalized guid/exe_path.
+    rule_to_insert.guid = rule_to_insert
+        .guid
+        .as_deref()
+        .and_then(normalize_guid_str);
+    rule_to_insert.exe_path = rule_to_insert
+        .exe_path
+        .as_deref()
+        .map(normalize_tray_exe_path)
+        .filter(|s| !s.is_empty());
+
+    let adjust = |idx: usize| -> usize {
+        if let Some(removed) = dragged_rule_idx {
+            if idx > removed {
+                idx - 1
+            } else {
+                idx
+            }
+        } else {
+            idx
+        }
+    };
+
+    let target_pos = if let Some(anchor_ri) = anchor_rule_idx {
+        adjust(anchor_ri).min(rules.len())
+    } else if let Some(last_ri) = last_visible_rule_idx {
+        (adjust(last_ri) + 1).min(rules.len())
+    } else {
+        rules.len()
+    };
+
+    rules.insert(target_pos, rule_to_insert);
+    *rules != orig
+}
+
+/// Removes the rule matching `entry_cand` from `rules` so the icon moves into `^` overflow.
+/// Returns `true` if a rule was removed.
+pub fn demote_tray_icon(
+    rules: &mut Vec<PinnedTrayIconConfig>,
+    entry_cand: &TrayMatchCandidate,
+    all_live_candidates: &[TrayMatchCandidate],
+) -> bool {
+    let mut cands = Vec::with_capacity(all_live_candidates.len() + 1);
+    cands.extend_from_slice(all_live_candidates);
+    let target_pos = cands.iter().position(|c| {
+        if let (Some(a), Some(b)) = (&c.guid_upper, &entry_cand.guid_upper) {
+            a == b
+        } else {
+            c.guid_upper.is_none()
+                && entry_cand.guid_upper.is_none()
+                && c.exe_norm == entry_cand.exe_norm
+                && c.uid == entry_cand.uid
+        }
+    });
+    let pos = match target_pos {
+        Some(p) => p,
+        None => {
+            cands.push(entry_cand.clone());
+            cands.len() - 1
+        }
+    };
+    let matched = match_promoted_indices(&cands, rules);
+    if let Some(rule_idx) = matched[pos] {
+        rules.remove(rule_idx);
+        true
+    } else {
+        false
+    }
+}
+
 /// Resolves Windows `NotifyIconSettings` KnownFolder prefixes like
 /// `{6D809377-6AF0-444B-8957-A3773F02200E}\Microsoft OneDrive\OneDrive.exe`.
 fn resolve_known_folder_prefix(raw: &str) -> String {
@@ -474,5 +618,77 @@ mod tests {
         assert_eq!(g.data2, 0x6AF0);
         assert_eq!(g.data3, 0x444B);
         assert_eq!(g.data4, [0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E]);
+    }
+
+    #[test]
+    fn promote_reorder_and_demote_preserve_offline_rules_and_order() {
+        let rule_a = PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"c:\app\a.exe".into()),
+            uid: Some(1),
+            label: Some("A".into()),
+        };
+        let rule_offline = PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"c:\app\offline.exe".into()),
+            uid: Some(1),
+            label: Some("Offline".into()),
+        };
+        let rule_b = PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"c:\app\b.exe".into()),
+            uid: Some(2),
+            label: Some("B".into()),
+        };
+        let cand_a = TrayMatchCandidate::new(None, Some(r"C:\app\a.exe"), 1);
+        let cand_b = TrayMatchCandidate::new(None, Some(r"C:\app\b.exe"), 2);
+        let cand_c = TrayMatchCandidate::new(None, Some(r"C:\app\c.exe"), 3);
+        let cfg_c = PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"c:\app\c.exe".into()),
+            uid: Some(3),
+            label: Some("C".into()),
+        };
+
+        let mut rules = vec![rule_a.clone(), rule_offline.clone(), rule_b.clone()];
+        // 1. Promote C between visible A (0) and B (1) -> inserts right before B's rule.
+        assert!(promote_or_reorder_tray_icon(
+            &mut rules,
+            &cand_c,
+            cfg_c.clone(),
+            &[cand_a.clone(), cand_b.clone()],
+            1
+        ));
+        let labels: Vec<&str> = rules.iter().filter_map(|r| r.label.as_deref()).collect();
+        assert_eq!(labels, vec!["A", "Offline", "C", "B"]);
+
+        // 2. Reorder B (visible idx 2) to front (insert_before = 0).
+        assert!(promote_or_reorder_tray_icon(
+            &mut rules,
+            &cand_b,
+            rule_b.clone(),
+            &[cand_a.clone(), cand_c.clone(), cand_b.clone()],
+            0
+        ));
+        let labels: Vec<&str> = rules.iter().filter_map(|r| r.label.as_deref()).collect();
+        assert_eq!(labels, vec!["B", "A", "Offline", "C"]);
+
+        // 3. No-op reorder onto own slot returns false.
+        assert!(!promote_or_reorder_tray_icon(
+            &mut rules,
+            &cand_b,
+            rule_b.clone(),
+            &[cand_b.clone(), cand_a.clone(), cand_c.clone()],
+            0
+        ));
+
+        // 4. Demote C removes only C and leaves Offline untouched.
+        assert!(demote_tray_icon(
+            &mut rules,
+            &cand_c,
+            &[cand_b.clone(), cand_a.clone(), cand_c.clone()]
+        ));
+        let labels: Vec<&str> = rules.iter().filter_map(|r| r.label.as_deref()).collect();
+        assert_eq!(labels, vec!["B", "A", "Offline"]);
     }
 }

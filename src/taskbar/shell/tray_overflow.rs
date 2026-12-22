@@ -26,16 +26,17 @@ use windows::{
                 GetForegroundWindow, GetMessageW, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow,
                 KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SW_HIDE,
                 SW_SHOWNA, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-                ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONUP,
-                WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+                WM_TIMER, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
     core::w,
 };
 
+use super::tray_drag::{self, TrayDragSource};
 use super::tray_host::{
     TrayClickKind, TrayIconEntry, TrayIconKey, clear_overflow_icon_rects, dispatch_tray_click,
     dispatch_tray_hover, overflow_tray_icons, set_overflow_icon_rects, tray_host_generation,
@@ -174,6 +175,7 @@ struct ActiveOverflow {
     layout: GridLayout,
     content: PhysRect,
     tray_gen: u64,
+    drag_gen: u64,
     icons: Vec<TrayIconEntry>,
     hovered: Option<usize>,
     tracking_leave: bool,
@@ -198,6 +200,21 @@ pub fn close_now() {
         return;
     }
     post_cmd(OverflowCmd::Close);
+}
+
+/// Opens ShanGui's Liquid Glass `^` tray overflow popup when a bar tray icon is dragged
+/// toward `^` or lifted above the bar (ignores toggle debounce and no-ops if already open).
+pub fn open_for_drag(anchor: MenuAnchor, look: MenuLook) {
+    if is_open() {
+        return;
+    }
+    crate::taskbar::hover_tip::hide_now();
+    let token = claim_menu_token();
+    post_cmd(OverflowCmd::Open {
+        token,
+        anchor,
+        look,
+    });
 }
 
 /// Toggles ShanGui's Liquid Glass `^` tray overflow popup anchored above the chevron button.
@@ -420,7 +437,7 @@ fn open_overflow(token: u64, anchor: MenuAnchor, look: MenuLook) {
         .min(content.width() as f32 * 0.5)
         .min(content.height() as f32 * 0.5);
 
-    let pixels = rasterize_grid(&layout, &icons, None, &look, scale);
+    let pixels = rasterize_grid(&layout, &icons, None, None, &look, scale);
     let baseline_fg = unsafe { GetForegroundWindow().0 as isize };
 
     unsafe {
@@ -478,6 +495,7 @@ fn open_overflow(token: u64, anchor: MenuAnchor, look: MenuLook) {
             layout,
             content,
             tray_gen,
+            drag_gen: tray_drag::drag_generation(),
             icons,
             hovered: None,
             tracking_leave: false,
@@ -631,13 +649,14 @@ fn publish_cell_rects(layout: &GridLayout, content: PhysRect, icons: &[TrayIconE
             },
         ));
     }
-    set_overflow_icon_rects(rects);
+    set_overflow_icon_rects(content, rects);
 }
 
 fn rasterize_grid(
     layout: &GridLayout,
     icons: &[TrayIconEntry],
     hovered: Option<usize>,
+    dragged_key: Option<&TrayIconKey>,
     look: &MenuLook,
     scale: f32,
 ) -> Vec<u32> {
@@ -688,6 +707,11 @@ fn rasterize_grid(
         let Some(ref bmp) = entry.icon_bitmap else {
             continue;
         };
+        let opacity = if dragged_key.is_some_and(|k| k == &entry.key) {
+            0.28
+        } else {
+            1.0
+        };
         let (l, t, _, _) = layout.cell_local_rect(idx);
         let dx = l + (layout.cell - layout.icon_sz) / 2;
         let dy = t + (layout.cell - layout.icon_sz) / 2;
@@ -700,7 +724,7 @@ fn rasterize_grid(
             dy,
             layout.icon_sz,
             layout.icon_sz,
-            1.0,
+            opacity,
             over_rounded,
         );
     }
@@ -708,10 +732,13 @@ fn rasterize_grid(
 }
 
 fn republish_active_overlay(active: &ActiveOverflow) {
+    let dragged = tray_drag::active_drag_visual();
+    let dragged_key = dragged.as_ref().map(|v| &v.dragged_key);
     let pixels = rasterize_grid(
         &active.layout,
         &active.icons,
         active.hovered,
+        dragged_key,
         &active.look,
         active.scale,
     );
@@ -759,10 +786,13 @@ fn sync_live_tray_updates(active: &mut ActiveOverflow) {
             .round()
             .min(content.width() as f32 * 0.5)
             .min(content.height() as f32 * 0.5);
+        let dragged = tray_drag::active_drag_visual();
+        let dragged_key = dragged.as_ref().map(|v| &v.dragged_key);
         let pixels = rasterize_grid(
             &active.layout,
             &active.icons,
             active.hovered,
+            dragged_key,
             &active.look,
             active.scale,
         );
@@ -885,7 +915,39 @@ unsafe extern "system" fn hit_wndproc(
             });
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            let (lx, ly) = point_of(lparam);
+            let (sx, sy) = cursor_screen_pos();
+            ACTIVE.with(|slot| {
+                let guard = slot.borrow();
+                let Some(active) = guard.as_ref() else {
+                    return;
+                };
+                let Some(idx) = active.layout.hit_test(active.icons.len(), lx, ly) else {
+                    return;
+                };
+                let Some(entry) = active.icons.get(idx) else {
+                    return;
+                };
+                if !entry.is_self {
+                    tray_drag::arm_drag(
+                        TrayDragSource::Overflow,
+                        entry.clone(),
+                        sx,
+                        sy,
+                        active.scale,
+                        None,
+                    );
+                }
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            if msg == WM_LBUTTONUP
+                && (tray_drag::is_dragging() || tray_drag::was_recent_drag_end())
+            {
+                return LRESULT(0);
+            }
             let (lx, ly) = point_of(lparam);
             let (sx, sy) = cursor_screen_pos();
             let action = ACTIVE.with(|slot| {
@@ -956,13 +1018,26 @@ unsafe extern "system" fn hit_wndproc(
                 if is_key_down(VK_ESCAPE.0 as i32) {
                     return TickAction::CloseAndHidePlate;
                 }
+                let dragging = tray_drag::is_dragging();
+                let armed_or_dragging = tray_drag::is_armed_or_dragging();
+                if dragging {
+                    close_tip_only(active);
+                }
+                let latest_drag_gen = tray_drag::drag_generation();
+                if latest_drag_gen != active.drag_gen {
+                    active.drag_gen = latest_drag_gen;
+                    republish_active_overlay(active);
+                }
                 let ldown = is_key_down(VK_LBUTTON.0 as i32);
                 let rdown = is_key_down(VK_RBUTTON.0 as i32);
                 if !active.armed {
                     if !ldown && !rdown && active.opened_at.elapsed().as_millis() >= 60 {
                         active.armed = true;
                     }
-                } else if ldown || rdown {
+                } else if !armed_or_dragging
+                    && !tray_drag::was_recent_drag_end()
+                    && (ldown || rdown)
+                {
                     let (sx, sy) = cursor_screen_pos();
                     let inside = sx >= active.content.left
                         && sx < active.content.right

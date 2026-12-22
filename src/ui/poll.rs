@@ -145,7 +145,12 @@ impl IslandUiView {
         cx.spawn(async move |this, cx| {
             let mut last_heavy_poll = Instant::now();
             loop {
-                Timer::after(Duration::from_millis(150)).await;
+                let sleep_ms = if crate::taskbar::shell::tray_drag::is_dragging() {
+                    16
+                } else {
+                    150
+                };
+                Timer::after(Duration::from_millis(sleep_ms)).await;
                 let mut open_settings_req = false;
                 let mut settings_light_sync: Option<bool> = None;
                 let ok = this
@@ -156,10 +161,14 @@ impl IslandUiView {
                         // is actively running; cap deferral at 750ms so state never goes stale
                         // during prolonged sweeping. Window enumeration and icon extraction itself
                         // now runs on the background `task-window-sampler` STA thread.
-                        if view.is_actively_animating()
+                        if (view.is_actively_animating()
+                            || crate::taskbar::shell::tray_drag::is_dragging())
                             && last_heavy_poll.elapsed() < Duration::from_millis(750)
                         {
-                            if view.reconcile_wave_cursor_bounds() {
+                            let wave = view.reconcile_wave_cursor_bounds();
+                            let drag = view.refresh_tray_drag_visual();
+                            let tray = view.refresh_promoted_tray_icons();
+                            if wave || drag || tray {
                                 cx.notify();
                             }
                             return;
@@ -213,6 +222,7 @@ impl IslandUiView {
                         }
                         let sys_changed = view.refresh_system_status();
                         let tray_changed = view.refresh_promoted_tray_icons();
+                        let tray_drag_changed = view.refresh_tray_drag_visual();
                         let win_changed = view.refresh_windows();
                         let search_open = crate::taskbar::shell::flyout::current_foreground_flyout()
                             == crate::taskbar::shell::flyout::FLYOUT_SEARCH;
@@ -239,6 +249,7 @@ impl IslandUiView {
                             || actions.toggle_takeover
                             || sys_changed
                             || tray_changed
+                            || tray_drag_changed
                             || win_changed
                             || search_changed
                             || theme_changed
@@ -279,6 +290,16 @@ impl IslandUiView {
         let (sample_gen, icons) = crate::taskbar::shell::tray_host::promoted_tray_icons();
         self.last_tray_host_gen = sample_gen;
         self.promoted_tray_icons = icons;
+        true
+    }
+
+    pub(super) fn refresh_tray_drag_visual(&mut self) -> bool {
+        let latest_gen = crate::taskbar::shell::tray_drag::drag_generation();
+        if latest_gen == self.last_tray_drag_gen {
+            return false;
+        }
+        self.last_tray_drag_gen = latest_gen;
+        self.tray_drag_visual = crate::taskbar::shell::tray_drag::active_drag_visual();
         true
     }
 

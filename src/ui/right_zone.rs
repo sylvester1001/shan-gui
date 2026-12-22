@@ -12,7 +12,10 @@ use super::text_shadow::{self, ShadowFontSpec, TextAlign};
 use super::typography::Typography;
 use crate::taskbar::{
     menu::{SystemCornerKind, request_system_corner_menu},
-    shell::tray_host::{TrayClickKind, dispatch_tray_click},
+    shell::{
+        tray_drag::{self, TrayDragSource, TrayDropTarget},
+        tray_host::{TrayClickKind, dispatch_tray_click},
+    },
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
         adjust_volume_steps, toggle_mute, toggle_notification_center, toggle_quick_settings,
@@ -95,6 +98,73 @@ impl IslandUiView {
         glass_tooltip(id, btn, tooltip, self.tooltip_host(), cx)
     }
 
+    pub(super) fn render_tray_overflow_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.ui_palette();
+        let hover_bg: Hsla = rgba(pal.right_item_hover).into();
+        let active_bg: Hsla = rgba(pal.right_item_pressed).into();
+        let drop_on_overflow = self
+            .tray_drag_visual
+            .as_ref()
+            .is_some_and(|v| v.target == TrayDropTarget::Overflow);
+        let drop_empty_bar = self.promoted_tray_icons.is_empty()
+            && self
+                .tray_drag_visual
+                .as_ref()
+                .is_some_and(|v| v.target == TrayDropTarget::BarInsert(0));
+
+        let mut btn = div()
+            .id("btn-tray-overflow")
+            .relative()
+            .px(px(9.0))
+            .h(px(self.inner_item_height()))
+            .rounded(px(self.inner_item_radius()))
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0))
+            .on_click(cx.listener(|view, _, _, cx| {
+                crate::taskbar::hover_tip::hide_now();
+                crate::taskbar::preview::hide_now();
+                view.clear_wave_menu_pin(cx);
+                let anchor = view.tray_overflow_menu_anchor();
+                crate::taskbar::shell::tray_overflow::toggle_tray_overflow(
+                    anchor,
+                    view.menu_look(),
+                );
+            }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    cx.stop_propagation();
+                    crate::taskbar::hover_tip::hide_now();
+                    crate::taskbar::preview::hide_now();
+                    view.clear_wave_menu_pin(cx);
+                    let anchor = view.tray_overflow_menu_anchor();
+                    crate::taskbar::shell::tray_overflow::toggle_tray_overflow(
+                        anchor,
+                        view.menu_look(),
+                    );
+                }),
+            );
+        if drop_on_overflow {
+            btn = btn.bg(hover_bg);
+        }
+        if drop_empty_bar {
+            btn = btn.child(tray_drop_line(false));
+        }
+        glass_tooltip(
+            "btn-tray-overflow",
+            btn,
+            |_| "显示隐藏的图标".to_string(),
+            self.tooltip_host(),
+            cx,
+        )
+    }
+
     pub(super) fn render_promoted_tray_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.promoted_tray_icons.is_empty() {
             return Vec::new();
@@ -105,6 +175,8 @@ impl IslandUiView {
         let item_h = self.inner_item_height();
         let item_r = self.inner_item_radius();
         let tip_host = self.tooltip_host();
+        let total = self.promoted_tray_icons.len();
+        let drag_vis = self.tray_drag_visual.as_ref();
 
         self.promoted_tray_icons
             .iter()
@@ -112,24 +184,33 @@ impl IslandUiView {
             .map(|(idx, entry)| {
                 let id_str = format!("tray-{idx}-{:x}-{}", entry.key.hwnd_raw, entry.key.uid);
                 let btn_id = SharedString::from(id_str.clone());
+                let is_dragged = drag_vis.is_some_and(|v| v.dragged_key == entry.key);
+                let show_left_line = drag_vis
+                    .is_some_and(|v| v.target == TrayDropTarget::BarInsert(idx));
+                let show_right_line = idx + 1 == total
+                    && drag_vis.is_some_and(|v| v.target == TrayDropTarget::BarInsert(total));
+
                 let icon_el: AnyElement = if let Some(ref icon) = entry.icon {
-                    img(icon.clone())
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .into_any_element()
+                    let mut image_el = img(icon.clone()).w(px(16.0)).h(px(16.0));
+                    if is_dragged {
+                        image_el = image_el.opacity(0.28);
+                    }
+                    image_el.into_any_element()
                 } else {
                     // Preserve exact 16dp slot during explicit `hIcon=0` blink frames (e.g. WeChat)
                     // without flashing a placeholder glyph or collapsing Dock width.
                     div().w(px(16.0)).h(px(16.0)).into_any_element()
                 };
 
+                let entry_down = entry.clone();
                 let entry_left = entry.clone();
                 let entry_right = entry.clone();
                 let entry_mid = entry.clone();
                 let tip_text = entry.display_tooltip();
 
-                let btn = div()
+                let mut btn = div()
                     .id(btn_id)
+                    .relative()
                     .w(px(28.0))
                     .h(px(item_h))
                     .rounded(px(item_r))
@@ -141,10 +222,30 @@ impl IslandUiView {
                     .justify_center()
                     .flex_shrink_0()
                     .child(icon_el)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            let (x, y) = current_cursor_screen_pos();
+                            let open_ctx = Some((view.tray_overflow_menu_anchor(), view.menu_look()));
+                            tray_drag::arm_drag(
+                                TrayDragSource::Bar,
+                                entry_down.clone(),
+                                x,
+                                y,
+                                view.scale_factor,
+                                open_ctx,
+                            );
+                        }),
+                    )
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
                             cx.stop_propagation();
+                            if tray_drag::is_dragging() || tray_drag::was_recent_drag_end() {
+                                return;
+                            }
+                            crate::taskbar::shell::tray_overflow::close_now();
                             crate::taskbar::hover_tip::hide_now();
                             crate::taskbar::preview::hide_now();
                             view.clear_wave_menu_pin(cx);
@@ -179,6 +280,12 @@ impl IslandUiView {
                             dispatch_tray_click(&entry_mid, TrayClickKind::Middle, x, y);
                         }),
                     );
+                if show_left_line {
+                    btn = btn.child(tray_drop_line(true));
+                }
+                if show_right_line {
+                    btn = btn.child(tray_drop_line(false));
+                }
 
                 glass_tooltip(id_str, btn, move |_| tip_text.clone(), tip_host.clone(), cx)
                     .into_any_element()
@@ -390,6 +497,22 @@ impl IslandUiView {
             cx,
         )
     }
+}
+
+fn tray_drop_line(on_left: bool) -> AnyElement {
+    let mut bar = div()
+        .absolute()
+        .top(px(6.0))
+        .bottom(px(6.0))
+        .w(px(2.5))
+        .rounded(px(1.5))
+        .bg(rgba(0xFFFF_FFE6));
+    bar = if on_left {
+        bar.left(px(-2.0))
+    } else {
+        bar.right(px(-2.0))
+    };
+    bar.into_any_element()
 }
 
 fn current_cursor_screen_pos() -> (i32, i32) {

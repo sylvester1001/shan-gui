@@ -253,11 +253,19 @@ fn published_snapshot() -> &'static Mutex<PublishedTraySnapshot> {
     SNAP.get_or_init(|| Mutex::new(PublishedTraySnapshot::default()))
 }
 
+#[derive(Clone, Default)]
+pub struct TrayRectSnapshot {
+    pub chevron_rect: Option<PhysRect>,
+    pub bar_icon_rects: Vec<(TrayIconKey, PhysRect)>,
+    pub overflow_popup_rect: Option<PhysRect>,
+}
+
 #[derive(Default)]
 struct TrayRectRegistry {
     chevron_rect: Option<PhysRect>,
     bar_icon_rects: Vec<(TrayIconKey, PhysRect)>,
     overflow_icon_rects: Vec<(TrayIconKey, PhysRect)>,
+    overflow_popup_rect: Option<PhysRect>,
 }
 
 fn rect_registry() -> &'static Mutex<TrayRectRegistry> {
@@ -440,17 +448,103 @@ pub fn set_bar_icon_rects(rects: Vec<(TrayIconKey, PhysRect)>) {
     }
 }
 
-/// Publishes the exact physical screen rects of overflow tray icons while the `^` popup is open.
-pub fn set_overflow_icon_rects(rects: Vec<(TrayIconKey, PhysRect)>) {
+/// Publishes the exact physical screen rects of overflow tray icons and popup bounds
+/// while the `^` popup is open.
+pub fn set_overflow_icon_rects(popup_rect: PhysRect, rects: Vec<(TrayIconKey, PhysRect)>) {
     if let Ok(mut reg) = rect_registry().lock() {
+        reg.overflow_popup_rect = Some(popup_rect);
         reg.overflow_icon_rects = rects;
     }
 }
 
 pub fn clear_overflow_icon_rects() {
     if let Ok(mut reg) = rect_registry().lock() {
+        reg.overflow_popup_rect = None;
         reg.overflow_icon_rects.clear();
     }
+}
+
+/// Returns a snapshot of the live physical rects used for cross-window tray drag hit testing.
+pub fn tray_rect_snapshot() -> TrayRectSnapshot {
+    rect_registry()
+        .lock()
+        .map(|reg| TrayRectSnapshot {
+            chevron_rect: reg.chevron_rect,
+            bar_icon_rects: reg.bar_icon_rects.clone(),
+            overflow_popup_rect: reg.overflow_popup_rect,
+        })
+        .unwrap_or_default()
+}
+
+/// Persists a tray promote or bar-reorder mutation into `config.toml` and immediately
+/// updates `tray_host` + marks `BarConfigWatcher` dirty so all views stay in sync.
+pub fn commit_promote_or_reorder(entry: &TrayIconEntry, insert_before_visible_idx: usize) -> bool {
+    if entry.is_self {
+        return false;
+    }
+    let (_, promoted_now) = promoted_tray_icons();
+    let visible_cands: Vec<TrayMatchCandidate> = promoted_now
+        .iter()
+        .map(|e| TrayMatchCandidate::new(e.key.guid, e.exe_path.as_deref(), e.key.uid))
+        .collect();
+    let entry_cand = TrayMatchCandidate::new(entry.key.guid, entry.exe_path.as_deref(), entry.key.uid);
+    let entry_cfg = entry.to_pinned_config();
+
+    let path = crate::paths::config_file_path();
+    let mut cfg = crate::config::BarConfig::load_or_default(&path);
+    cfg.pinned_tray_icons_initialized = true;
+    let changed = promoted::promote_or_reorder_tray_icon(
+        &mut cfg.pinned_tray_icons,
+        &entry_cand,
+        entry_cfg,
+        &visible_cands,
+        insert_before_visible_idx,
+    );
+    if !changed {
+        return false;
+    }
+    if let Err(err) = cfg.save(&path) {
+        log::warn!("[tray-host] failed to save reordered tray pins to {:?}: {err}", path);
+        return false;
+    }
+    set_pinned_tray_icons(cfg.pinned_tray_icons);
+    crate::taskbar::menu::mark_bar_config_dirty();
+    true
+}
+
+/// Persists a tray demote (hide into `^` overflow) mutation into `config.toml` and immediately
+/// updates `tray_host` + marks `BarConfigWatcher` dirty.
+pub fn commit_demote_tray_icon(entry: &TrayIconEntry) -> bool {
+    if entry.is_self {
+        return false;
+    }
+    let (_, promoted_now) = promoted_tray_icons();
+    let (_, overflow_now) = overflow_tray_icons();
+    let mut all_cands: Vec<TrayMatchCandidate> = Vec::with_capacity(promoted_now.len() + overflow_now.len());
+    for e in promoted_now.iter().chain(overflow_now.iter()) {
+        if !e.is_self {
+            all_cands.push(TrayMatchCandidate::new(
+                e.key.guid,
+                e.exe_path.as_deref(),
+                e.key.uid,
+            ));
+        }
+    }
+    let entry_cand = TrayMatchCandidate::new(entry.key.guid, entry.exe_path.as_deref(), entry.key.uid);
+
+    let path = crate::paths::config_file_path();
+    let mut cfg = crate::config::BarConfig::load_or_default(&path);
+    cfg.pinned_tray_icons_initialized = true;
+    if !promoted::demote_tray_icon(&mut cfg.pinned_tray_icons, &entry_cand, &all_cands) {
+        return false;
+    }
+    if let Err(err) = cfg.save(&path) {
+        log::warn!("[tray-host] failed to save demoted tray pins to {:?}: {err}", path);
+        return false;
+    }
+    set_pinned_tray_icons(cfg.pinned_tray_icons);
+    crate::taskbar::menu::mark_bar_config_dirty();
+    true
 }
 
 fn align_proxy_geometry(rect: PhysRect) {
