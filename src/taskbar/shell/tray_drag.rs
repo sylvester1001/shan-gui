@@ -52,7 +52,7 @@ use crate::theme::MenuLook;
 
 const WM_APP_DRAG_CMD: u32 = WM_APP + 0x41;
 const TIMER_DRAG_TICK: usize = 1;
-const TICK_MS: u32 = 16;
+const TICK_MS: u32 = 8;
 const DRAG_THRESHOLD_LOG: f32 = 6.0;
 const GHOST_SIZE_LOG: f32 = 34.0;
 const GHOST_ICON_LOG: f32 = 18.0;

@@ -146,7 +146,7 @@ impl IslandUiView {
             let mut last_heavy_poll = Instant::now();
             loop {
                 let sleep_ms = if crate::taskbar::shell::tray_drag::is_dragging() {
-                    16
+                    8
                 } else {
                     150
                 };
