@@ -3,7 +3,7 @@
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgba,
+    StatefulInteractiveElement, Styled, Window, div, img, px, rgba,
 };
 
 use super::IslandUiView;
@@ -12,6 +12,7 @@ use super::text_shadow::{self, ShadowFontSpec, TextAlign};
 use super::typography::Typography;
 use crate::taskbar::{
     menu::{SystemCornerKind, request_system_corner_menu},
+    shell::tray_host::{TrayClickKind, dispatch_tray_click},
     status_glyphs::{battery_glyph, network_glyph, volume_glyph},
     sys_controls::{
         adjust_volume_steps, toggle_mute, toggle_notification_center, toggle_quick_settings,
@@ -92,6 +93,97 @@ impl IslandUiView {
                 }),
             );
         glass_tooltip(id, btn, tooltip, self.tooltip_host(), cx)
+    }
+
+    pub(super) fn render_promoted_tray_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.promoted_tray_icons.is_empty() {
+            return Vec::new();
+        }
+        let pal = self.ui_palette();
+        let hover_bg: Hsla = rgba(pal.right_item_hover).into();
+        let active_bg: Hsla = rgba(pal.right_item_pressed).into();
+        let item_h = self.inner_item_height();
+        let item_r = self.inner_item_radius();
+        let tip_host = self.tooltip_host();
+
+        self.promoted_tray_icons
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let id_str = format!("tray-{idx}-{:x}-{}", entry.key.hwnd_raw, entry.key.uid);
+                let btn_id = SharedString::from(id_str.clone());
+                let icon_el: AnyElement = if let Some(ref icon) = entry.icon {
+                    img(icon.clone())
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .into_any_element()
+                } else {
+                    // Preserve exact 16dp slot during explicit `hIcon=0` blink frames (e.g. WeChat)
+                    // without flashing a placeholder glyph or collapsing Dock width.
+                    div().w(px(16.0)).h(px(16.0)).into_any_element()
+                };
+
+                let entry_left = entry.clone();
+                let entry_right = entry.clone();
+                let entry_mid = entry.clone();
+                let tip_text = entry.display_tooltip();
+
+                let btn = div()
+                    .id(btn_id)
+                    .w(px(28.0))
+                    .h(px(item_h))
+                    .rounded(px(item_r))
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon_el)
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |view, ev: &MouseUpEvent, _, cx| {
+                            cx.stop_propagation();
+                            crate::taskbar::hover_tip::hide_now();
+                            crate::taskbar::preview::hide_now();
+                            view.clear_wave_menu_pin(cx);
+                            let (x, y) = current_cursor_screen_pos();
+                            let kind = if ev.click_count >= 2 {
+                                TrayClickKind::DoubleLeft
+                            } else {
+                                TrayClickKind::Left
+                            };
+                            dispatch_tray_click(&entry_left, kind, x, y);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            crate::taskbar::hover_tip::hide_now();
+                            crate::taskbar::preview::hide_now();
+                            view.clear_wave_menu_pin(cx);
+                            let (x, y) = current_cursor_screen_pos();
+                            dispatch_tray_click(&entry_right, TrayClickKind::Right, x, y);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            crate::taskbar::hover_tip::hide_now();
+                            crate::taskbar::preview::hide_now();
+                            view.clear_wave_menu_pin(cx);
+                            let (x, y) = current_cursor_screen_pos();
+                            dispatch_tray_click(&entry_mid, TrayClickKind::Middle, x, y);
+                        }),
+                    );
+
+                glass_tooltip(id_str, btn, move |_| tip_text.clone(), tip_host.clone(), cx)
+                    .into_any_element()
+            })
+            .collect()
     }
 
     pub(super) fn render_quick_settings_button(
@@ -298,4 +390,16 @@ impl IslandUiView {
             cx,
         )
     }
+}
+
+fn current_cursor_screen_pos() -> (i32, i32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            return (pt.x, pt.y);
+        }
+    }
+    (0, 0)
 }

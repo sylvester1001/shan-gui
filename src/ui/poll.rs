@@ -50,6 +50,7 @@ impl IslandUiView {
             }
             start_status_sampler(ui_hwnd_raw);
             start_window_sampler(ui_hwnd_raw);
+            crate::taskbar::shell::tray_host::spawn_tray_host_once();
             crate::taskbar::shell::tray_icon::spawn_tray_icon_once();
             crate::taskbar::shell::tray_probe::spawn_tray_probe_once();
             crate::taskbar::jumplist::warm_aumid_index_async();
@@ -182,6 +183,8 @@ impl IslandUiView {
                         }
                         let actions = take_bar_menu_actions();
                         if actions.quit {
+                            crate::taskbar::shell::tray_overflow::close_now();
+                            crate::taskbar::shell::tray_host::shutdown_tray_host();
                             crate::taskbar::shell::tray_icon::shutdown_tray_icon();
                             crate::taskbar::shell::shell_bar::restore_native_taskbar();
                             cx.quit();
@@ -190,6 +193,9 @@ impl IslandUiView {
                         open_settings_req = actions.open_settings;
                         if actions.toggle_takeover {
                             crate::taskbar::shell::shell_bar::toggle_takeover(view.target_workarea);
+                            if crate::taskbar::shell::shell_bar::is_takeover_active() {
+                                crate::taskbar::shell::tray_host::spawn_tray_host_once();
+                            }
                         }
                         if cfg_changed {
                             let cfg = view.config_watcher.config();
@@ -200,6 +206,7 @@ impl IslandUiView {
                             view.pinned = items_for_config(cfg);
                         }
                         let sys_changed = view.refresh_system_status();
+                        let tray_changed = view.refresh_promoted_tray_icons();
                         let win_changed = view.refresh_windows();
                         let search_open = crate::taskbar::shell::flyout::current_foreground_flyout()
                             == crate::taskbar::shell::flyout::FLYOUT_SEARCH;
@@ -225,6 +232,7 @@ impl IslandUiView {
                             || cfg_changed
                             || actions.toggle_takeover
                             || sys_changed
+                            || tray_changed
                             || win_changed
                             || search_changed
                             || theme_changed
@@ -255,6 +263,17 @@ impl IslandUiView {
         } else {
             false
         }
+    }
+
+    pub(super) fn refresh_promoted_tray_icons(&mut self) -> bool {
+        let latest_gen = crate::taskbar::shell::tray_host::tray_host_generation();
+        if latest_gen == 0 || latest_gen == self.last_tray_host_gen {
+            return false;
+        }
+        let (sample_gen, icons) = crate::taskbar::shell::tray_host::promoted_tray_icons();
+        self.last_tray_host_gen = sample_gen;
+        self.promoted_tray_icons = icons;
+        true
     }
 
     pub(super) fn apply_click_optimistic(

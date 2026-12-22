@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::HWND,
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Accessibility::{
@@ -16,20 +16,13 @@ use windows::{
                 UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
                 UIA_SelectionItemPatternId, UIA_TogglePatternId,
             },
-            WindowsAndMessaging::{FindWindowW, GetWindowRect, IsWindowVisible},
+            WindowsAndMessaging::FindWindowW,
         },
     },
     core::w,
 };
 
-use super::flyout::{self, FLYOUT_NONE, current_foreground_flyout};
-use crate::{
-    taskbar::{
-        pinned::dismiss_active_flyout,
-        tasks::{NativeButtonTarget, native_button_exact, native_button_matches},
-    },
-    win32::dwm::is_cloaked,
-};
+use crate::taskbar::tasks::{NativeButtonTarget, native_button_exact, native_button_matches};
 
 pub fn spawn_tray_probe_once() {
     if std::env::var_os("SHAN_GUI_NO_SHELL_TAKEOVER").is_some() {
@@ -45,168 +38,6 @@ pub fn spawn_tray_probe_once() {
         .ok();
 }
 
-fn find_ready_overflow_hwnd() -> Option<HWND> {
-    let h = unsafe { FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) }.ok()?;
-    if h.is_invalid() || !unsafe { IsWindowVisible(h).as_bool() } || is_cloaked(h) {
-        return None;
-    }
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(h, &mut rc) }.is_err() {
-        return None;
-    }
-    ((rc.right - rc.left) > 20 && (rc.bottom - rc.top) > 20).then_some(h)
-}
-
-/// Invokes the native "Show Hidden Icons" (`^`) button on `Shell_TrayWnd` via UIA, then
-/// aligns `TopLevelWindowForOverflowXamlIsland` above `bar_top` and centered on
-/// `anchor_center_x` (so in Dock mode it opens cleanly over the Dock's `^` chevron).
-pub fn invoke_tray_overflow(bar_top: Option<i32>, anchor_center_x: Option<i32>) {
-    std::thread::Builder::new()
-        .name("tray-overflow-invoke".into())
-        .spawn(move || {
-            // If Quick Settings / Start / Search is currently open, close it first so the
-            // tray overflow popup does not open underneath Quick Settings.
-            if flyout::quick_settings_shown()
-                || flyout::start_menu_shown()
-                || current_foreground_flyout() != FLYOUT_NONE
-            {
-                dismiss_active_flyout();
-                for _ in 0..15 {
-                    std::thread::sleep(Duration::from_millis(12));
-                    if !flyout::quick_settings_shown()
-                        && !flyout::start_menu_shown()
-                        && current_foreground_flyout() == FLYOUT_NONE
-                    {
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-
-            let _guard = crate::win32::com::ComGuard::mta();
-
-            let Ok(uia) =
-                (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-            else {
-                return;
-            };
-            let Ok(tray_hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
-                return;
-            };
-            if tray_hwnd.is_invalid() {
-                return;
-            }
-            let Ok(root) = (unsafe { uia.ElementFromHandle(tray_hwnd) }) else {
-                return;
-            };
-            let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
-                return;
-            };
-            let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
-                return;
-            };
-
-            let was_visible = find_ready_overflow_hwnd().is_some();
-
-            // Pre-align the cached overflow XAML island before invoking if it already exists,
-            // minimizing any corner flash when opening in centered Dock mode.
-            if let Ok(existing) =
-                unsafe { FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) }
-            {
-                if !existing.is_invalid() {
-                    flyout::cache_tray_overflow_hwnd(existing);
-                    if !was_visible {
-                        if let Some(max_bottom) = bar_top {
-                            flyout::align_hwnd_above_anchor(
-                                existing,
-                                "TopLevelWindowForOverflowXamlIsland",
-                                anchor_center_x,
-                                max_bottom,
-                                false,
-                            );
-                        }
-                    }
-                }
-            }
-
-            let count = unsafe { arr.Length().unwrap_or(0) };
-            let mut invoked = false;
-            for i in 0..count {
-                let Ok(el) = (unsafe { arr.GetElement(i) }) else {
-                    continue;
-                };
-                let auto_id = unsafe { el.CurrentAutomationId() }
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let class_name = unsafe { el.CurrentClassName() }
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let name = unsafe { el.CurrentName() }
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                if auto_id == "SystemTrayIcon"
-                    && class_name == "SystemTray.NormalButton"
-                    && (name.contains("隐藏") || name.contains("Hidden") || count > 0)
-                {
-                    if let Ok(pat) = unsafe {
-                        el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    } {
-                        let res = unsafe { pat.Invoke() };
-                        log::info!("[tray-overflow] Invoke(\"{name}\") -> {:?}", res);
-                        invoked = true;
-                        break;
-                    }
-                }
-            }
-            if !invoked {
-                log::warn!("[tray-overflow] Could not find/invoke SystemTray.NormalButton chevron");
-                return;
-            }
-
-            if was_visible {
-                return;
-            }
-
-            // Wait up to ~1200ms for OverflowXamlIsland to become visible with real measured
-            // dimensions (cold first-open creation + icon load can exceed 300ms). Poll at 2ms
-            // for the first 160ms so we catch ShowWindow before the next DWM VBlank renders
-            // Explorer's native position, then lock for ~500ms across any XAML layout pass.
-            for step in 0..184 {
-                let delay_ms = if step < 80 { 2 } else { 10 };
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                let Some(overflow_hwnd) = find_ready_overflow_hwnd() else {
-                    continue;
-                };
-                flyout::cache_tray_overflow_hwnd(overflow_hwnd);
-                if let Some(max_bottom) = bar_top {
-                    flyout::align_hwnd_above_anchor(
-                        overflow_hwnd,
-                        "TopLevelWindowForOverflowXamlIsland",
-                        anchor_center_x,
-                        max_bottom,
-                        false,
-                    );
-                    for settle in 0..50 {
-                        let settle_ms = if settle < 25 { 4 } else { 16 };
-                        std::thread::sleep(Duration::from_millis(settle_ms));
-                        if !unsafe { IsWindowVisible(overflow_hwnd).as_bool() } {
-                            break;
-                        }
-                        flyout::align_hwnd_above_anchor(
-                            overflow_hwnd,
-                            "TopLevelWindowForOverflowXamlIsland",
-                            anchor_center_x,
-                            max_bottom,
-                            false,
-                        );
-                    }
-                }
-                break;
-            }
-        })
-        .ok();
-}
-
 /// Delegates a click to the matching native `Taskbar.TaskListButton` on `Shell_TrayWnd` via UIA
 /// `InvokePattern`. Used when UIPI blocks direct activation of elevated / SYSTEM (UAC) windows:
 /// Explorer then performs the activation itself, including raising the dimmed UAC prompt.
@@ -218,12 +49,9 @@ pub fn invoke_native_taskbar_window(target: NativeButtonTarget) {
     else {
         return;
     };
-    let Ok(tray_hwnd) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
+    let Some(tray_hwnd) = super::tray_host::find_native_shell_tray_hwnd() else {
         return;
     };
-    if tray_hwnd.is_invalid() {
-        return;
-    }
     let Ok(root) = (unsafe { uia.ElementFromHandle(tray_hwnd) }) else {
         return;
     };
@@ -317,10 +145,8 @@ fn probe_native_tray_uia() {
             }
         };
 
-    if let Ok(tray_hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
-        if !tray_hwnd.is_invalid() {
-            probe_handle(&uia, "Shell_TrayWnd", tray_hwnd);
-        }
+    if let Some(tray_hwnd) = super::tray_host::find_native_shell_tray_hwnd() {
+        probe_handle(&uia, "Shell_TrayWnd", tray_hwnd);
     }
     if let Ok(overflow_hwnd) = unsafe { FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) } {
         if !overflow_hwnd.is_invalid() {

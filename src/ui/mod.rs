@@ -97,6 +97,8 @@ pub struct IslandUiView {
     last_window_sample_gen: u64,
     plugins: PluginRegistry,
     sys_status: SystemStatus,
+    promoted_tray_icons: Vec<crate::taskbar::shell::tray_host::TrayIconEntry>,
+    last_tray_host_gen: u64,
     search_open: bool,
     light_theme: bool,
     last_glass_theme: crate::theme::GlassThemeKind,
@@ -188,6 +190,8 @@ impl IslandUiView {
             last_window_sample_gen: 0,
             plugins: PluginRegistry::new(),
             sys_status: current_system_status(),
+            promoted_tray_icons: Vec::new(),
+            last_tray_host_gen: 0,
             search_open: false,
             light_theme,
             last_glass_theme: initial_glass_theme,
@@ -266,6 +270,29 @@ impl IslandUiView {
             resting_left + resting_w_phys.round() as i32
         } else {
             self.bar_left_phys + self.bar_width_phys
+        }
+    }
+
+    pub(super) fn tray_overflow_menu_anchor(&self) -> crate::taskbar::menu::MenuAnchor {
+        let (ui_x, ui_y) = self.live_ui_origin_phys();
+        let glass_top = ui_y + self.overflow_top_phys;
+        let scale = self.scale_factor.max(1.0);
+        let bar_h = (self.bar_height * scale).round().max(1.0) as i32;
+        let half_w = (16.0 * scale).round() as i32;
+        let cx = self
+            .tray_overflow_anchor_x_phys()
+            .unwrap_or(ui_x + self.bar_width_phys - (200.0 * scale).round() as i32);
+        crate::taskbar::menu::MenuAnchor {
+            button: crate::layout::PhysRect {
+                left: cx - half_w,
+                top: glass_top,
+                right: cx + half_w,
+                bottom: glass_top + bar_h,
+            },
+            bar_left: ui_x,
+            bar_right: ui_x + self.bar_width_phys,
+            bar_top: glass_top,
+            scale,
         }
     }
 
@@ -652,6 +679,13 @@ impl Render for IslandUiView {
 
         let chevron_dist_slot = self.tray_chevron_from_pill_right_log.clone();
         let bar_inset_for_chevron = self.bar_inset();
+        let (ui_x_for_tray, ui_y_for_tray) = self.live_ui_origin_phys();
+        let scale_for_tray = self.scale_factor.max(1.0);
+        let promoted_keys_for_rects: Vec<crate::taskbar::shell::tray_host::TrayIconKey> = self
+            .promoted_tray_icons
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
         let right_capsule = div()
             .h(px(self.card_height()))
             .px(px(4.0))
@@ -678,6 +712,26 @@ impl Render for IslandUiView {
                             }
                         }
                     }
+
+                    let to_phys = |b: &gpui::Bounds<gpui::Pixels>| crate::layout::PhysRect {
+                        left: ui_x_for_tray + (f32::from(b.origin.x) * scale_for_tray).round() as i32,
+                        top: ui_y_for_tray + (f32::from(b.origin.y) * scale_for_tray).round() as i32,
+                        right: ui_x_for_tray
+                            + ((f32::from(b.origin.x) + f32::from(b.size.width)) * scale_for_tray)
+                                .round() as i32,
+                        bottom: ui_y_for_tray
+                            + ((f32::from(b.origin.y) + f32::from(b.size.height)) * scale_for_tray)
+                                .round() as i32,
+                    };
+                    crate::taskbar::shell::tray_host::set_chevron_rect(to_phys(chevron_b));
+
+                    let mut icon_rects = Vec::with_capacity(promoted_keys_for_rects.len());
+                    for (i, key) in promoted_keys_for_rects.iter().enumerate() {
+                        if let Some(b) = bounds.get(1 + i) {
+                            icon_rects.push((key.clone(), to_phys(b)));
+                        }
+                    }
+                    crate::taskbar::shell::tray_host::set_bar_icon_rects(icon_rects);
                 }
             })
             .on_mouse_up(
@@ -690,24 +744,29 @@ impl Render for IslandUiView {
                 "btn-tray-overflow",
                 self.fluent_glyph(crate::taskbar::status_glyphs::TRAY_CHEVRON, 14.0),
                 |_| "显示隐藏的图标".to_string(),
-                |view, _, _| {
-                    let anchor_x = view.tray_overflow_anchor_x_phys();
-                    crate::taskbar::shell::tray_probe::invoke_tray_overflow(
-                        view.target_workarea.map(|w| w.bottom),
-                        anchor_x,
-                    );
-                },
-                |view, _, _, _| {
+                |view, _, cx| {
                     hover_tip::hide_now();
                     crate::taskbar::preview::hide_now();
-                    let anchor_x = view.tray_overflow_anchor_x_phys();
-                    crate::taskbar::shell::tray_probe::invoke_tray_overflow(
-                        view.target_workarea.map(|w| w.bottom),
-                        anchor_x,
+                    view.clear_wave_menu_pin(cx);
+                    let anchor = view.tray_overflow_menu_anchor();
+                    crate::taskbar::shell::tray_overflow::toggle_tray_overflow(
+                        anchor,
+                        view.menu_look(),
+                    );
+                },
+                |view, _, _, cx| {
+                    hover_tip::hide_now();
+                    crate::taskbar::preview::hide_now();
+                    view.clear_wave_menu_pin(cx);
+                    let anchor = view.tray_overflow_menu_anchor();
+                    crate::taskbar::shell::tray_overflow::toggle_tray_overflow(
+                        anchor,
+                        view.menu_look(),
                     );
                 },
                 cx,
             ))
+            .children(self.render_promoted_tray_buttons(cx))
             .child(self.render_utility_button(
                 "btn-ime",
                 self.crisp_inline_label(
@@ -736,7 +795,7 @@ impl Render for IslandUiView {
             .flex_row()
             .items_center()
             .flex_shrink_0()
-            .on_children_prepainted(move |bounds, _, _| {
+            .on_children_prepainted(move |bounds, window, _| {
                 if let Some(b) = bounds.first() {
                     let w = f32::from(b.size.width).ceil();
                     if w > 40.0 {
@@ -745,6 +804,7 @@ impl Render for IslandUiView {
                             // micro-oscillates left and right.
                             if (w - *slot).abs() >= 1.5 {
                                 *slot = w;
+                                window.request_animation_frame();
                             }
                         }
                     }
@@ -1365,19 +1425,12 @@ impl Render for IslandUiView {
             window.request_animation_frame();
         }
 
-        // Publish the resting Dock pill's right edge and `^` chevron center X (independent of
-        // 120Hz hover wave) so native Quick Settings and Tray Overflow stay pre-aligned even
-        // before the first click, and cleanly restore in Standard mode.
+        // Publish the resting Dock pill's right edge (independent of 120Hz hover wave) so
+        // native Quick Settings stays pre-aligned even before the first click, and cleanly
+        // restores in Standard mode.
         let resting_pill_right = self.resting_pill_right_phys(is_dock, base_bar_w);
         let dock_flyout_right_phys = is_dock.then_some(resting_pill_right);
         crate::taskbar::shell::flyout::set_dock_right_edge_phys(dock_flyout_right_phys);
-        let tray_anchor_x_phys = self
-            .tray_chevron_from_pill_right_log
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .map(|dist_log| resting_pill_right - (dist_log * self.scale_factor).round() as i32);
-        crate::taskbar::shell::flyout::set_tray_overflow_anchor_x_phys(tray_anchor_x_phys);
 
         let is_compact_pill = is_dock || (self.bar_logical_w - live_bar_w) > 0.5;
         let pill_publish = if is_compact_pill {

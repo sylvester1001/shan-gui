@@ -393,7 +393,7 @@ pub fn restore_if_stale_owner_exited() -> bool {
     );
 
     unsafe {
-        let current_tray = FindWindowW(w!("Shell_TrayWnd"), None).ok().filter(|h| !h.is_invalid());
+        let current_tray = super::tray_host::find_native_shell_tray_hwnd();
         if let Some(tray) = current_tray {
             if tray.0 as isize == state.tray_hwnd {
                 restore_tray_style(tray, state.added_ex_style, false);
@@ -429,7 +429,7 @@ pub fn run_cli_restore_taskbar() {
     // Fallback when no stale state file exists: remove click-through transparency on the
     // current tray window and derive a clean work area from the primary monitor & tray rect.
     unsafe {
-        let current_tray = FindWindowW(w!("Shell_TrayWnd"), None).ok().filter(|h| !h.is_invalid());
+        let current_tray = super::tray_host::find_native_shell_tray_hwnd();
         if let Some(tray) = current_tray {
             restore_tray_style(tray, TAKEOVER_TRAY_EXSTYLE_MASK, false);
         }

@@ -9,7 +9,7 @@ static ACTIVE_MENU_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Immediately claims ownership for a new glass menu request without blocking
 /// the GPUI UI thread or allowing a stale token to starve later clicks.
-pub(super) fn claim_menu_token() -> u64 {
+pub(crate) fn claim_menu_token() -> u64 {
     let token = NEXT_MENU_TOKEN.fetch_add(1, Ordering::AcqRel).max(1);
     let prev = ACTIVE_MENU_TOKEN.swap(token, Ordering::AcqRel);
     if prev != 0 {
@@ -20,11 +20,11 @@ pub(super) fn claim_menu_token() -> u64 {
     token
 }
 
-pub(super) fn is_current_token(token: u64) -> bool {
+pub(crate) fn is_current_token(token: u64) -> bool {
     token != 0 && ACTIVE_MENU_TOKEN.load(Ordering::Acquire) == token
 }
 
-pub(super) fn release_menu_token(token: u64) {
+pub(crate) fn release_menu_token(token: u64) {
     if token != 0 {
         let _ = ACTIVE_MENU_TOKEN.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
     }

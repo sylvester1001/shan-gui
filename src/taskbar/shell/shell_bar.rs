@@ -118,8 +118,8 @@ unsafe fn emergency_restore_on_crash() {
     let added_bits = ADDED_TRAY_EXSTYLE.swap(0, Ordering::AcqRel);
 
     unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() && (tracked_tray == 0 || tray.0 as isize == tracked_tray) {
+        if let Some(tray) = super::tray_host::find_native_shell_tray_hwnd() {
+            if tracked_tray == 0 || tray.0 as isize == tracked_tray {
                 restore_tray_style(tray, added_bits, true);
             }
         }
@@ -289,6 +289,9 @@ pub fn handle_explorer_recreated() -> bool {
     if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
         return false;
     }
+    if super::tray_host::is_recent_self_taskbar_broadcast() {
+        return false;
+    }
 
     let target = saved_target_workarea();
     log::info!("Explorer recreated the taskbar (TaskbarCreated); reapplying takeover");
@@ -401,6 +404,8 @@ pub fn restore_native_taskbar() {
         return;
     }
 
+    super::tray_overflow::close_now();
+    super::tray_host::shutdown_tray_host();
     super::flyout::restore_start_menu_position();
 
     let _guard = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,9 +413,7 @@ pub fn restore_native_taskbar() {
     let added_bits = ADDED_TRAY_EXSTYLE.swap(0, Ordering::AcqRel);
 
     unsafe {
-        let current_tray = FindWindowW(w!("Shell_TrayWnd"), None)
-            .ok()
-            .filter(|h| !h.is_invalid());
+        let current_tray = super::tray_host::find_native_shell_tray_hwnd();
         if let Some(tray) = current_tray {
             if tracked_tray == 0 || tray.0 as isize == tracked_tray {
                 restore_tray_style(tray, added_bits, false);
@@ -461,36 +464,34 @@ unsafe fn hide_native_taskbar_windows() -> bool {
     let mut tray_changed = false;
 
     unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() {
-                let raw = tray.0 as isize;
-                let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-                let mask = TAKEOVER_TRAY_EXSTYLE_MASK as isize;
-                let prev = LAST_TRAY_HWND.load(Ordering::Acquire);
-                if prev != raw {
-                    let added = compute_added_ex_style(cur_ex);
-                    ADDED_TRAY_EXSTYLE.store(added, Ordering::Release);
-                    LAST_TRAY_HWND.store(raw, Ordering::Release);
-                    tray_changed = true;
-                }
+        if let Some(tray) = super::tray_host::find_native_shell_tray_hwnd() {
+            let raw = tray.0 as isize;
+            let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+            let mask = TAKEOVER_TRAY_EXSTYLE_MASK as isize;
+            let prev = LAST_TRAY_HWND.load(Ordering::Acquire);
+            if prev != raw {
+                let added = compute_added_ex_style(cur_ex);
+                ADDED_TRAY_EXSTYLE.store(added, Ordering::Release);
+                LAST_TRAY_HWND.store(raw, Ordering::Release);
+                tray_changed = true;
+            }
 
-                let mut alpha: u8 = 255;
-                let got_alpha =
-                    GetLayeredWindowAttributes(tray, None, Some(&mut alpha), None).is_ok();
-                if (cur_ex & mask) != mask || !got_alpha || alpha != 0 {
-                    SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | mask);
-                    let lwa = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
-                    log::info!(
-                        "Applied transparent Option A to Shell_TrayWnd (hwnd={:#x}, ex=0x{:X} -> 0x{:X}, lwa={:?})",
-                        raw,
-                        cur_ex,
-                        cur_ex | mask,
-                        lwa
-                    );
-                }
-                if !IsWindowVisible(tray).as_bool() {
-                    let _ = ShowWindow(tray, SW_SHOWNA);
-                }
+            let mut alpha: u8 = 255;
+            let got_alpha =
+                GetLayeredWindowAttributes(tray, None, Some(&mut alpha), None).is_ok();
+            if (cur_ex & mask) != mask || !got_alpha || alpha != 0 {
+                SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | mask);
+                let lwa = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
+                log::info!(
+                    "Applied transparent Option A to Shell_TrayWnd (hwnd={:#x}, ex=0x{:X} -> 0x{:X}, lwa={:?})",
+                    raw,
+                    cur_ex,
+                    cur_ex | mask,
+                    lwa
+                );
+            }
+            if !IsWindowVisible(tray).as_bool() {
+                let _ = ShowWindow(tray, SW_SHOWNA);
             }
         }
         if let Ok(sys_tray) = FindWindowW(w!("System_TrayWnd"), None) {
@@ -512,10 +513,8 @@ struct NotifyStats {
 fn notify_workarea_changed_except_tray(reason: &str) {
     unsafe {
         let mut explorer_pid: u32 = 0;
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() {
-                GetWindowThreadProcessId(tray, Some(&mut explorer_pid));
-            }
+        if let Some(tray) = super::tray_host::find_native_shell_tray_hwnd() {
+            GetWindowThreadProcessId(tray, Some(&mut explorer_pid));
         }
         let mut stats = NotifyStats {
             total: 0,
