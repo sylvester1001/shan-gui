@@ -45,17 +45,20 @@ use windows::{
             RegisterWindowMessageW, RemovePropW, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
             SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow, SetPropW, SetTimer,
-            SetWindowLongW, SetWindowPos, TranslateMessage, WINDOWPOS, WM_ACTIVATEAPP, WM_CLOSE,
-            WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSW,
-            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            SetWindowLongW, SetWindowPos, TranslateMessage, WINDOWPOS, WM_ACTIVATEAPP, WM_APP,
+            WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
+            WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         },
     },
     core::{PCWSTR, PWSTR, w},
 };
 
 pub use self::protocol::TrayClickKind;
-use self::promoted::{PromotedRule, is_icon_promoted, load_promoted_rules};
+use self::promoted::{
+    TrayMatchCandidate, import_native_promoted_tray_icons, match_promoted_indices,
+    normalize_tray_exe_path,
+};
 use self::protocol::{
     COPYDATA_APPBAR, COPYDATA_GET_ICON_RECT, COPYDATA_SERVICE_OBJECT, COPYDATA_TRAY_NOTIFY,
     NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
@@ -63,6 +66,7 @@ use self::protocol::{
     build_click_messages, build_hover_messages, pack_xy_lresult, parse_icon_rect_request,
     parse_shell_tray_data,
 };
+use crate::config::{BarConfigWatcher, PinnedTrayIconConfig};
 use crate::layout::PhysRect;
 use crate::taskbar::popup::IconBitmap;
 use crate::taskbar::tasks::extract_file_icon;
@@ -70,6 +74,7 @@ use crate::win32::icon::hicon_to_bgra;
 
 const TIMER_MAINTENANCE_ID: usize = 1;
 const TIMER_MAINTENANCE_MS: u32 = 1_500;
+const WM_APP_RELOAD_RULES: u32 = WM_APP + 17;
 
 /// Explorer shell message forwarded asynchronously via `PostMessageW` (ManagedShell convention)
 /// to avoid cross-process SendMessage deadlocks.
@@ -79,7 +84,7 @@ const WM_VIRTUAL_DESKTOP_SWIPE: u32 = WM_USER + 449;
 
 /// Explorer system tray icons already rendered natively by ShanGui's Quick Settings pill
 /// (Volume, Network, Power). Bluetooth and Safely Remove Hardware are intentionally kept.
-const SUPPRESSED_SYSTEM_GUIDS: &[&str] = &[
+pub(super) const SUPPRESSED_SYSTEM_GUIDS: &[&str] = &[
     "{7820AE73-23E3-4229-82C1-E41CB67D5B9C}", // Volume
     "{7820AE74-23E3-4229-82C1-E41CB67D5B9C}", // Network
     "{7820AE75-23E3-4229-82C1-E41CB67D5B9C}", // Power / Battery
@@ -130,6 +135,7 @@ pub struct TrayIconEntry {
     pub key: TrayIconKey,
     pub tooltip: String,
     pub exe_name: String,
+    pub exe_path: Option<String>,
     pub icon: Option<Arc<RenderImage>>,
     pub icon_bitmap: Option<IconBitmap>,
     pub callback_message: u32,
@@ -146,10 +152,40 @@ impl TrayIconEntry {
             self.exe_name.clone()
         }
     }
+
+    /// Builds a persistent `PinnedTrayIconConfig` rule for this icon (GUID-first, then exe + uID).
+    #[allow(dead_code)]
+    pub fn to_pinned_config(&self) -> PinnedTrayIconConfig {
+        let guid = self.key.guid.map(WireGuid::to_braced_upper);
+        let exe_path = self
+            .exe_path
+            .as_deref()
+            .map(normalize_tray_exe_path)
+            .filter(|s| !s.is_empty());
+        let uid = if guid.is_some() {
+            None
+        } else {
+            Some(self.key.uid)
+        };
+        let label = self
+            .display_tooltip()
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        PinnedTrayIconConfig {
+            guid,
+            exe_path,
+            uid,
+            label,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct CapturedTrayIcon {
+    first_seen_seq: u64,
     hwnd_raw: isize,
     pid: u32,
     uid: u32,
@@ -229,10 +265,54 @@ fn rect_registry() -> &'static Mutex<TrayRectRegistry> {
     REG.get_or_init(|| Mutex::new(TrayRectRegistry::default()))
 }
 
+fn shared_pinned_rules() -> &'static Mutex<Vec<PinnedTrayIconConfig>> {
+    static RULES: OnceLock<Mutex<Vec<PinnedTrayIconConfig>>> = OnceLock::new();
+    RULES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Imports Windows 11 `NotifyIconSettings` promoted tray icons into `config.toml` once
+/// (when `pinned_tray_icons_initialized == false`), then publishes the ordered list to
+/// `tray_host`. Subsequent launches strictly use `config.toml` so order stays stable.
+pub fn import_native_tray_pins_if_needed(watcher: &mut BarConfigWatcher) {
+    if !watcher.config().pinned_tray_icons_initialized {
+        let imported = import_native_promoted_tray_icons();
+        log::info!(
+            "[tray-host] imported {} promoted tray icon(s) from Windows NotifyIconSettings into config.toml",
+            imported.len()
+        );
+        let mut next = watcher.config().clone();
+        next.pinned_tray_icons = imported;
+        next.pinned_tray_icons_initialized = true;
+        watcher.update_and_save(next);
+    }
+    set_pinned_tray_icons(watcher.config().pinned_tray_icons.clone());
+}
+
+/// Replaces the active ordered list of promoted bar tray icons and immediately wakes
+/// `tray-proxy-host` to re-sort and republish the bar & overflow snapshots.
+pub fn set_pinned_tray_icons(rules: Vec<PinnedTrayIconConfig>) {
+    if let Ok(mut guard) = shared_pinned_rules().lock() {
+        if *guard == rules {
+            return;
+        }
+        *guard = rules;
+    }
+    let raw = PROXY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut _);
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = PostMessageW(Some(hwnd), WM_APP_RELOAD_RULES, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 struct ProxyState {
     self_pid: u32,
+    next_seq: u64,
     icons: Vec<CapturedTrayIcon>,
-    promoted_rules: Vec<PromotedRule>,
+    pinned_rules: Vec<PinnedTrayIconConfig>,
     last_promoted_sig: Vec<(isize, u32, String, u64)>,
     last_overflow_sig: Vec<(isize, u32, String, u64)>,
 }
@@ -556,7 +636,10 @@ fn run_proxy_thread() {
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Release);
         let self_pid = GetCurrentProcessId();
-        let promoted_rules = load_promoted_rules();
+        let pinned_rules = shared_pinned_rules()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
 
         PROXY_HWND.store(proxy_hwnd.0 as isize, Ordering::Release);
         if let Some(nh) = notify_hwnd {
@@ -565,8 +648,9 @@ fn run_proxy_thread() {
         PROXY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(ProxyState {
                 self_pid,
+                next_seq: 1,
                 icons: Vec::new(),
-                promoted_rules,
+                pinned_rules,
                 last_promoted_sig: Vec::new(),
                 last_overflow_sig: Vec::new(),
             });
@@ -648,6 +732,19 @@ unsafe extern "system" fn proxy_wnd_proc(
                 }
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_APP_RELOAD_RULES => {
+            let latest_rules = shared_pinned_rules()
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            PROXY_STATE.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    st.pinned_rules = latest_rules;
+                    publish_if_changed(st);
+                }
+            });
+            return LRESULT(0);
         }
         WM_TIMER if wparam.0 == TIMER_MAINTENANCE_ID => {
             run_maintenance_tick(hwnd);
@@ -998,11 +1095,10 @@ fn apply_tray_packet(st: &mut ProxyState, pkt: &ParsedTrayPacket, icon_update: I
     };
 
     let version = pkt.inferred_version();
-    let is_self = pid == st.self_pid;
-    let promoted = !is_self
-        && is_icon_promoted(pkt.guid, exe_path.as_deref(), pkt.uid, &st.promoted_rules);
+    let seq = st.next_seq;
+    st.next_seq = st.next_seq.saturating_add(1);
     log::info!(
-        "[tray-host] captured icon hwnd={:#x} uid={} ver={version} guid={:?} exe={:?} tip={:?} promoted={promoted}",
+        "[tray-host] captured icon hwnd={:#x} uid={} ver={version} guid={:?} exe={:?} tip={:?}",
         pkt.hwnd_raw,
         pkt.uid,
         pkt.guid.map(WireGuid::to_braced_upper),
@@ -1011,6 +1107,7 @@ fn apply_tray_packet(st: &mut ProxyState, pkt: &ParsedTrayPacket, icon_update: I
     );
 
     st.icons.push(CapturedTrayIcon {
+        first_seen_seq: seq,
         hwnd_raw: pkt.hwnd_raw,
         pid,
         uid: pkt.uid,
@@ -1048,7 +1145,6 @@ fn run_maintenance_tick(proxy_hwnd: HWND) {
             !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
         });
 
-        st.promoted_rules = load_promoted_rules();
         publish_if_changed(st);
     });
 }
@@ -1071,23 +1167,49 @@ fn ensure_proxy_above_explorer(proxy_hwnd: HWND) {
 }
 
 fn publish_if_changed(st: &mut ProxyState) {
-    let mut promoted = Vec::new();
-    let mut overflow = Vec::new();
-    let mut promoted_sig = Vec::new();
-    let mut overflow_sig = Vec::new();
+    let mut visible_indices = Vec::new();
+    let mut candidates = Vec::new();
 
-    for icon in &st.icons {
+    for (idx, icon) in st.icons.iter().enumerate() {
         if icon.hidden || icon.is_suppressed_system_icon() {
             continue;
         }
         if icon.icon.is_none() && !icon.has_ever_had_icon {
             continue;
         }
+        visible_indices.push(idx);
+        // ShanGui's own tray icon always stays in overflow (never claims a promoted slot).
+        if icon.pid == st.self_pid {
+            candidates.push(TrayMatchCandidate {
+                guid_upper: None,
+                exe_norm: None,
+                uid: 0,
+            });
+        } else {
+            candidates.push(TrayMatchCandidate::new(
+                icon.guid,
+                icon.exe_path.as_deref(),
+                icon.uid,
+            ));
+        }
+    }
+
+    let matched_rules = match_promoted_indices(&candidates, &st.pinned_rules);
+
+    let mut promoted_items: Vec<(usize, u64, TrayIconEntry, (isize, u32, String, u64))> =
+        Vec::new();
+    let mut overflow_items: Vec<(bool, String, u32, u64, TrayIconEntry, (isize, u32, String, u64))> =
+        Vec::new();
+
+    for (pos, &icon_idx) in visible_indices.iter().enumerate() {
+        let icon = &st.icons[icon_idx];
         let is_self = icon.pid == st.self_pid;
+        let exe_name = icon.exe_name();
         let entry = TrayIconEntry {
             key: icon.key(),
             tooltip: icon.tooltip.clone(),
-            exe_name: icon.exe_name(),
+            exe_name: exe_name.clone(),
+            exe_path: icon.exe_path.clone(),
             icon: icon.icon.clone(),
             icon_bitmap: icon.icon_bitmap.clone(),
             callback_message: icon.callback_message,
@@ -1096,20 +1218,42 @@ fn publish_if_changed(st: &mut ProxyState) {
         };
         let sig_row = (icon.hwnd_raw, icon.uid, icon.tooltip.clone(), icon.icon_hash);
 
-        if !is_self
-            && is_icon_promoted(
-                icon.guid,
-                icon.exe_path.as_deref(),
-                icon.uid,
-                &st.promoted_rules,
-            )
-        {
-            promoted_sig.push(sig_row);
-            promoted.push(entry);
+        if let Some(rule_idx) = matched_rules[pos] {
+            promoted_items.push((rule_idx, icon.first_seen_seq, entry, sig_row));
         } else {
-            overflow_sig.push(sig_row);
-            overflow.push(entry);
+            overflow_items.push((
+                is_self,
+                exe_name.to_ascii_lowercase(),
+                icon.uid,
+                icon.first_seen_seq,
+                entry,
+                sig_row,
+            ));
         }
+    }
+
+    // Promoted icons strictly follow `config.toml`'s `pinned_tray_icons` array order.
+    promoted_items.sort_by_key(|(rule_idx, seq, _, _)| (*rule_idx, *seq));
+    // Overflow icons stay in deterministic order (third-party sorted by exe/uid, ShanGui last).
+    overflow_items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let mut promoted = Vec::with_capacity(promoted_items.len());
+    let mut promoted_sig = Vec::with_capacity(promoted_items.len());
+    for (_, _, entry, sig_row) in promoted_items {
+        promoted.push(entry);
+        promoted_sig.push(sig_row);
+    }
+
+    let mut overflow = Vec::with_capacity(overflow_items.len());
+    let mut overflow_sig = Vec::with_capacity(overflow_items.len());
+    for (_, _, _, _, entry, sig_row) in overflow_items {
+        overflow.push(entry);
+        overflow_sig.push(sig_row);
     }
 
     if promoted_sig == st.last_promoted_sig && overflow_sig == st.last_overflow_sig {

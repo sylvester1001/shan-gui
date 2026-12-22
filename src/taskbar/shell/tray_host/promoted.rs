@@ -1,6 +1,12 @@
-//! Reads Windows 11 promoted notification-area icon preferences from
-//! `HKCU\Control Panel\NotifyIconSettings` so ShanGui respects which tray icons the user
-//! chose to display directly on the taskbar next to `^`.
+//! Tray icon identity matching and first-run import from Windows 11
+//! `HKCU\Control Panel\NotifyIconSettings`.
+//!
+//! Matching priority for promoted bar icons (preserving `config.toml` array order):
+//! 1. Exact `NIF_GUID` match (most stable across restarts and exe updates).
+//! 2. Exact `(normalized_exe_path, uID)` match for non-GUID icons.
+//! 3. Single-icon `normalized_exe_path` fallback when a non-GUID app randomizes its `uID`
+//!    on restart (only triggers when both the live process and unclaimed config rules have
+//!    strictly one icon for that executable, avoiding false matches on multi-icon apps).
 
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
@@ -10,17 +16,46 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{GUID, PCWSTR, PWSTR, w};
 
+use super::SUPPRESSED_SYSTEM_GUIDS;
 use super::protocol::WireGuid;
+use crate::config::PinnedTrayIconConfig;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PromotedRule {
-    pub icon_guid: Option<String>,
-    pub exe_path_lower: Option<String>,
-    pub uid: Option<u32>,
+/// Lightweight descriptor of a live visible tray icon used for 3-tier matching.
+#[derive(Clone, Debug)]
+pub struct TrayMatchCandidate {
+    pub guid_upper: Option<String>,
+    pub exe_norm: Option<String>,
+    pub uid: u32,
 }
 
-/// Reads all `IsPromoted == 1` entries from `HKCU\Control Panel\NotifyIconSettings`.
-pub fn load_promoted_rules() -> Vec<PromotedRule> {
+impl TrayMatchCandidate {
+    pub fn new(guid: Option<WireGuid>, exe_path: Option<&str>, uid: u32) -> Self {
+        Self {
+            guid_upper: guid.map(WireGuid::to_braced_upper),
+            exe_norm: exe_path
+                .map(normalize_tray_exe_path)
+                .filter(|s| !s.is_empty()),
+            uid,
+        }
+    }
+}
+
+/// Normalizes a Win32 executable path for stable case-insensitive comparison.
+pub fn normalize_tray_exe_path(path: &str) -> String {
+    let trimmed = path.trim().replace('/', "\\");
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(&trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+/// Normalizes a braced GUID string to uppercase `{XXXXXXXX-...}`.
+pub fn normalize_guid_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Imports all `IsPromoted == 1` entries from `HKCU\Control Panel\NotifyIconSettings`
+/// as an initial ordered `Vec<PinnedTrayIconConfig>` for first-run migration.
+pub fn import_native_promoted_tray_icons() -> Vec<PinnedTrayIconConfig> {
     let mut rules = Vec::new();
     unsafe {
         let mut root = HKEY::default();
@@ -71,67 +106,178 @@ pub fn load_promoted_rules() -> Vec<PromotedRule> {
             }
 
             if reg_read_u32(sub, w!("IsPromoted")) == Some(1) {
-                let icon_guid = reg_read_string(sub, w!("IconGuid"))
-                    .map(|s| s.trim().to_ascii_uppercase())
-                    .filter(|s| !s.is_empty());
-                let exe_path_lower = reg_read_string(sub, w!("ExecutablePath"))
+                let guid = reg_read_string(sub, w!("IconGuid"))
+                    .and_then(|s| normalize_guid_str(&s));
+                if guid
+                    .as_deref()
+                    .is_some_and(|g| SUPPRESSED_SYSTEM_GUIDS.contains(&g))
+                {
+                    let _ = RegCloseKey(sub);
+                    continue;
+                }
+                let exe_path = reg_read_string(sub, w!("ExecutablePath"))
                     .map(|raw| normalize_tray_exe_path(&resolve_known_folder_prefix(&raw)))
                     .filter(|s| !s.is_empty());
-                let uid = reg_read_u32(sub, w!("UID"));
-                if icon_guid.is_some() || exe_path_lower.is_some() {
-                    rules.push(PromotedRule {
-                        icon_guid,
-                        exe_path_lower,
-                        uid,
+                let uid = if guid.is_some() {
+                    None
+                } else {
+                    reg_read_u32(sub, w!("UID"))
+                };
+                let label = reg_read_string(sub, w!("InitialTooltip"))
+                    .map(|s| s.lines().next().unwrap_or("").trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        exe_path.as_deref().and_then(|p| {
+                            std::path::Path::new(p)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                        })
                     });
+
+                if guid.is_some() || exe_path.is_some() {
+                    let dup = rules.iter().any(|existing: &PinnedTrayIconConfig| {
+                        if let (Some(a), Some(b)) = (&existing.guid, &guid) {
+                            return a == b;
+                        }
+                        existing.guid.is_none()
+                            && guid.is_none()
+                            && existing.exe_path == exe_path
+                            && existing.uid == uid
+                    });
+                    if !dup {
+                        rules.push(PinnedTrayIconConfig {
+                            guid,
+                            exe_path,
+                            uid,
+                            label,
+                        });
+                    }
                 }
             }
             let _ = RegCloseKey(sub);
         }
         let _ = RegCloseKey(root);
     }
+
+    // Sort deterministically on first import so the initial config order is predictable.
+    rules.sort_by(|a, b| {
+        let la = a
+            .label
+            .as_deref()
+            .or(a.exe_path.as_deref())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let lb = b
+            .label
+            .as_deref()
+            .or(b.exe_path.as_deref())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        la.cmp(&lb).then_with(|| a.uid.cmp(&b.uid))
+    });
     rules
 }
 
-/// Checks whether a captured tray icon matches any promoted `NotifyIconSettings` rule.
-pub fn is_icon_promoted(
-    guid: Option<WireGuid>,
-    exe_path: Option<&str>,
-    uid: u32,
-    rules: &[PromotedRule],
-) -> bool {
-    if let Some(g) = guid {
-        let braced = g.to_braced_upper();
-        if rules
+/// Matches each live visible tray icon against ordered `rules`, returning `Some(rule_index)`
+/// for promoted icons and `None` for overflow icons.
+///
+/// Uses 3-tier priority:
+/// 1. Exact `guid` match.
+/// 2. Exact `(exe_path, uid)` match (only for non-GUID rules).
+/// 3. Single-icon `exe_path` fallback for non-GUID icons whose `uID` changed across restarts.
+pub fn match_promoted_indices(
+    candidates: &[TrayMatchCandidate],
+    rules: &[PinnedTrayIconConfig],
+) -> Vec<Option<usize>> {
+    struct NormRule {
+        guid: Option<String>,
+        exe: Option<String>,
+        uid: Option<u32>,
+    }
+
+    let norm_rules: Vec<NormRule> = rules
+        .iter()
+        .map(|r| NormRule {
+            guid: r.guid.as_deref().and_then(normalize_guid_str),
+            exe: r
+                .exe_path
+                .as_deref()
+                .map(normalize_tray_exe_path)
+                .filter(|s| !s.is_empty()),
+            uid: r.uid,
+        })
+        .collect();
+
+    let mut matched: Vec<Option<usize>> = vec![None; candidates.len()];
+    let mut rule_claimed = vec![false; norm_rules.len()];
+
+    // Pass 1: Tier 1 (GUID exact) and Tier 2 (non-GUID exe + uID exact).
+    for (ci, cand) in candidates.iter().enumerate() {
+        if let Some(ref g) = cand.guid_upper {
+            if let Some(ri) = norm_rules
+                .iter()
+                .enumerate()
+                .find(|(ri, r)| !rule_claimed[*ri] && r.guid.as_deref() == Some(g.as_str()))
+                .map(|(ri, _)| ri)
+            {
+                matched[ci] = Some(ri);
+                rule_claimed[ri] = true;
+            }
+            continue;
+        }
+
+        let Some(ref exe) = cand.exe_norm else {
+            continue;
+        };
+        if let Some(ri) = norm_rules
             .iter()
-            .any(|r| r.icon_guid.as_deref() == Some(braced.as_str()))
+            .enumerate()
+            .find(|(ri, r)| {
+                !rule_claimed[*ri]
+                    && r.guid.is_none()
+                    && r.exe.as_deref() == Some(exe.as_str())
+                    && match r.uid {
+                        Some(want_uid) => want_uid == cand.uid,
+                        None => true,
+                    }
+            })
+            .map(|(ri, _)| ri)
         {
-            return true;
+            matched[ci] = Some(ri);
+            rule_claimed[ri] = true;
         }
     }
 
-    let Some(exe_norm) = exe_path
-        .map(normalize_tray_exe_path)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-
-    rules.iter().any(|r| {
-        if r.exe_path_lower.as_deref() != Some(exe_norm.as_str()) {
-            return false;
+    // Pass 2: Tier 3 single-icon exe fallback for non-GUID apps whose `uID` changed on restart.
+    for (ci, cand) in candidates.iter().enumerate() {
+        if matched[ci].is_some() || cand.guid_upper.is_some() {
+            continue;
         }
-        match r.uid {
-            Some(want_uid) => want_uid == uid,
-            None => r.icon_guid.is_none(),
-        }
-    })
-}
+        let Some(ref exe) = cand.exe_norm else {
+            continue;
+        };
 
-fn normalize_tray_exe_path(path: &str) -> String {
-    let trimmed = path.trim().replace('/', "\\");
-    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(&trimmed);
-    stripped.to_ascii_lowercase()
+        let live_same_exe = candidates
+            .iter()
+            .filter(|c| c.guid_upper.is_none() && c.exe_norm.as_deref() == Some(exe.as_str()))
+            .count();
+        if live_same_exe != 1 {
+            continue;
+        }
+
+        let mut matching_rules = norm_rules.iter().enumerate().filter(|(ri, r)| {
+            !rule_claimed[*ri] && r.guid.is_none() && r.exe.as_deref() == Some(exe.as_str())
+        });
+        if let Some((ri, _)) = matching_rules.next() {
+            if matching_rules.next().is_none() {
+                matched[ci] = Some(ri);
+                rule_claimed[ri] = true;
+            }
+        }
+    }
+
+    matched
 }
 
 /// Resolves Windows `NotifyIconSettings` KnownFolder prefixes like
@@ -246,57 +392,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_promoted_icons_by_guid_or_exe_and_uid() {
-        let guid = WireGuid {
-            data1: 0x1DBD_CF9B,
-            data2: 0x3DE2,
-            data3: 0x6248,
-            data4: [0x57, 0xA3, 0x4E, 0xDF, 0xC7, 0xFD, 0xE2, 0x9D],
+    fn three_tier_matching_prefers_guid_then_exe_uid_then_single_exe_fallback() {
+        let muse_guid = WireGuid {
+            data1: 0xD503_A734,
+            data2: 0x5245,
+            data3: 0xC6B1,
+            data4: [0x00, 0xF6, 0x84, 0x9B, 0x08, 0xA6, 0xCC, 0x23],
         };
         let rules = vec![
-            PromotedRule {
-                icon_guid: Some("{1DBDCF9B-3DE2-6248-57A3-4EDFC7FDE29D}".into()),
-                exe_path_lower: Some(r"c:\program files\onedrive\onedrive.exe".into()),
+            // Rule 0: GUID-based (Muse)
+            PinnedTrayIconConfig {
+                guid: Some("{D503A734-5245-C6B1-00F6-849B08A6CC23}".into()),
+                exe_path: Some(r"c:\windowsapps\muse_old\muse.root.exe".into()),
                 uid: None,
+                label: Some("Muse".into()),
             },
-            PromotedRule {
-                icon_guid: None,
-                exe_path_lower: Some(r"c:\program files\tencent\wechat\wechat.exe".into()),
+            // Rule 1: Non-GUID with exact exe+uid (WeChat)
+            PinnedTrayIconConfig {
+                guid: None,
+                exe_path: Some(r"c:\program files\tencent\wechat\wechat.exe".into()),
                 uid: Some(3),
+                label: Some("WeChat".into()),
             },
-            PromotedRule {
-                icon_guid: None,
-                exe_path_lower: Some(r"c:\tools\toolbox.exe".into()),
-                uid: None,
+            // Rule 2: Non-GUID app whose uID changes across restarts (Clash)
+            PinnedTrayIconConfig {
+                guid: None,
+                exe_path: Some(r"e:\clash\clash-verge.exe".into()),
+                uid: Some(2),
+                label: Some("Clash".into()),
+            },
+            // Rule 3: Multi-icon exe (Taskmgr uid=0 only)
+            PinnedTrayIconConfig {
+                guid: None,
+                exe_path: Some(r"c:\windows\system32\taskmgr.exe".into()),
+                uid: Some(0),
+                label: Some("Taskmgr".into()),
             },
         ];
 
-        assert!(is_icon_promoted(Some(guid), None, 0, &rules));
-        assert!(is_icon_promoted(
-            None,
-            Some(r"C:\Program Files\Tencent\WeChat\WeChat.exe"),
-            3,
-            &rules
-        ));
-        assert!(!is_icon_promoted(
-            None,
-            Some(r"C:\Program Files\Tencent\WeChat\WeChat.exe"),
-            99,
-            &rules
-        ));
-        assert!(is_icon_promoted(
-            None,
-            Some(r"\\?\C:\Tools\Toolbox.exe"),
-            1,
-            &rules
-        ));
-        // GUID-scoped rule should not falsely promote a non-GUID icon from the same exe.
-        assert!(!is_icon_promoted(
-            None,
-            Some(r"C:\Program Files\OneDrive\OneDrive.exe"),
-            1,
-            &rules
-        ));
+        let candidates = vec![
+            // 0: Muse updated to a new package folder path -> still matched by GUID (Rule 0)
+            TrayMatchCandidate::new(
+                Some(muse_guid),
+                Some(r"C:\WindowsApps\muse_new\Muse.Root.exe"),
+                99,
+            ),
+            // 1: Clash restarted with a brand-new uID=77 -> matched by single-icon exe fallback (Rule 2)
+            TrayMatchCandidate::new(None, Some(r"\\?\E:\Clash\clash-verge.exe"), 77),
+            // 2: WeChat exact exe+uid=3 -> matched by Tier 2 (Rule 1)
+            TrayMatchCandidate::new(None, Some(r"C:\Program Files\Tencent\WeChat\WeChat.exe"), 3),
+            // 3 & 4: Two icons from Taskmgr -> uid=0 matches Rule 3; uid=999 must NOT match Rule 3
+            TrayMatchCandidate::new(None, Some(r"C:\Windows\System32\Taskmgr.exe"), 0),
+            TrayMatchCandidate::new(None, Some(r"C:\Windows\System32\Taskmgr.exe"), 999),
+            // 5: Non-GUID icon from Muse's old exe must NOT falsely match GUID-scoped Rule 0
+            TrayMatchCandidate::new(None, Some(r"c:\windowsapps\muse_old\muse.root.exe"), 1),
+        ];
+
+        let res = match_promoted_indices(&candidates, &rules);
+        assert_eq!(res, vec![Some(0), Some(2), Some(1), Some(3), None, None]);
+    }
+
+    #[test]
+    fn multi_icon_exe_never_falls_back_when_uid_differs() {
+        let rules = vec![PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"c:\tools\multi.exe".into()),
+            uid: Some(1),
+            label: None,
+        }];
+        let candidates = vec![
+            TrayMatchCandidate::new(None, Some(r"C:\Tools\multi.exe"), 10),
+            TrayMatchCandidate::new(None, Some(r"C:\Tools\multi.exe"), 11),
+        ];
+        assert_eq!(match_promoted_indices(&candidates, &rules), vec![None, None]);
     }
 
     #[test]

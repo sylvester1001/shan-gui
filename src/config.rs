@@ -141,6 +141,24 @@ pub struct PinnedAppConfig {
     pub args: Option<String>,
 }
 
+/// A tray icon promoted onto ShanGui's bar next to `^`.
+///
+/// Identity matching priority:
+/// 1. `guid` (braced uppercase GUID registered via `NIF_GUID` — stable across restarts)
+/// 2. `exe_path` + `uid` (normalized lowercase exe path + `uID`)
+/// 3. Single-icon `exe_path` fallback for non-GUID apps whose `uID` changes on restart
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedTrayIconConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
@@ -174,6 +192,12 @@ pub struct BarConfig {
     /// Set after the first import of the Windows taskbar pins. Stays false until that import runs.
     pub pinned_apps_initialized: bool,
     pub pinned_apps: Vec<PinnedAppConfig>,
+    /// Set after the first import of Windows 11 promoted tray icons (`NotifyIconSettings`).
+    #[serde(default)]
+    pub pinned_tray_icons_initialized: bool,
+    /// Ordered list of tray icons shown directly on the bar to the right of `^`.
+    #[serde(default)]
+    pub pinned_tray_icons: Vec<PinnedTrayIconConfig>,
 }
 
 impl Default for BarConfig {
@@ -198,6 +222,8 @@ impl Default for BarConfig {
             dock_magnify_size: IconMagnifySize::Medium,
             pinned_apps_initialized: false,
             pinned_apps: Vec::new(),
+            pinned_tray_icons_initialized: false,
+            pinned_tray_icons: Vec::new(),
         }
     }
 }
@@ -543,6 +569,8 @@ flush_bottom_left = false
         assert!(cfg.show_task_view_button);
         assert!(!cfg.pinned_apps_initialized);
         assert!(cfg.pinned_apps.is_empty());
+        assert!(!cfg.pinned_tray_icons_initialized);
+        assert!(cfg.pinned_tray_icons.is_empty());
         assert_eq!(cfg.combine_mode, CombineMode::WhenFull);
         assert_eq!(cfg.font_preset, UiFontPreset::GoogleSans);
     }
@@ -568,6 +596,27 @@ flush_bottom_left = false
             args: Some("-private-window".into()),
         });
         let text = toml::to_string(&cfg).unwrap();
+        let back: BarConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn pinned_tray_icons_round_trip_through_toml() {
+        let mut cfg = BarConfig::default();
+        cfg.pinned_tray_icons_initialized = true;
+        cfg.pinned_tray_icons.push(PinnedTrayIconConfig {
+            guid: Some("{D503A734-5245-C6B1-00F6-849B08A6CC23}".into()),
+            exe_path: Some(r"c:\program files\windowsapps\muse\muse.root.exe".into()),
+            uid: None,
+            label: Some("Muse".into()),
+        });
+        cfg.pinned_tray_icons.push(PinnedTrayIconConfig {
+            guid: None,
+            exe_path: Some(r"e:\clashverge\clash verge\clash-verge.exe".into()),
+            uid: Some(2),
+            label: Some("Clash Verge".into()),
+        });
+        let text = toml::to_string_pretty(&cfg).unwrap();
         let back: BarConfig = toml::from_str(&text).unwrap();
         assert_eq!(back, cfg);
     }

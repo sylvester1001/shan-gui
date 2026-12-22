@@ -86,6 +86,9 @@ impl IslandUiView {
                         let cfg_changed = view.config_watcher.reload_from_disk();
                         let theme_changed = view.sync_theme_state();
                         if cfg_changed {
+                            crate::taskbar::shell::tray_host::set_pinned_tray_icons(
+                                view.config_watcher.config().pinned_tray_icons.clone(),
+                            );
                             let cfg = view.config_watcher.config();
                             crate::glass::bridge::publish_menu_font(
                                 cfg.font_preset,
@@ -198,6 +201,9 @@ impl IslandUiView {
                             }
                         }
                         if cfg_changed {
+                            crate::taskbar::shell::tray_host::set_pinned_tray_icons(
+                                view.config_watcher.config().pinned_tray_icons.clone(),
+                            );
                             let cfg = view.config_watcher.config();
                             crate::glass::bridge::publish_menu_font(
                                 cfg.font_preset,

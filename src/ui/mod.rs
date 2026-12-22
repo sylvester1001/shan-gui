@@ -156,6 +156,7 @@ impl IslandUiView {
 
         let mut config_watcher = BarConfigWatcher::new(crate::paths::config_file_path());
         crate::taskbar::pins::import_native_pins_if_needed(&mut config_watcher);
+        crate::taskbar::shell::tray_host::import_native_tray_pins_if_needed(&mut config_watcher);
         let pinned = items_for_config(config_watcher.config());
         let light_theme = crate::taskbar::tasks::system_uses_light_theme();
         let initial_glass_theme =
