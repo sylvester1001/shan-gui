@@ -19,6 +19,8 @@ const LOCAL_DATA_DIR_ENV: &str = "SHAN_GUI_LOCAL_DATA_DIR";
 const CONFIG_FILE_NAME: &str = "config.toml";
 const GLASS_PARAMS_FILE_NAME: &str = "glass_params.toml";
 const TAKEOVER_STATE_FILE_NAME: &str = "takeover_state.toml";
+const LOG_DIR_NAME: &str = "logs";
+const LOG_FILE_NAME: &str = "shan-gui.log";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -88,6 +90,16 @@ pub fn glass_params_path() -> PathBuf {
 /// Path to the persisted native-taskbar takeover record (`%LOCALAPPDATA%\ShanGui\takeover_state.toml`).
 pub fn takeover_state_path() -> PathBuf {
     local_data_dir().join(TAKEOVER_STATE_FILE_NAME)
+}
+
+/// Directory storing rotating runtime log files (`%LOCALAPPDATA%\ShanGui\logs`).
+pub fn log_dir_path() -> PathBuf {
+    local_data_dir().join(LOG_DIR_NAME)
+}
+
+/// Path to the active runtime log file (`%LOCALAPPDATA%\ShanGui\logs\shan-gui.log`).
+pub fn log_file_path() -> PathBuf {
+    log_dir_path().join(LOG_FILE_NAME)
 }
 
 #[cfg(windows)]
@@ -227,5 +239,12 @@ mod tests {
             resolve_app_dir(None, Some(local.clone()), None),
             local.join(APP_DIR_NAME)
         );
+    }
+
+    #[test]
+    fn log_paths_nest_under_local_data_dir() {
+        let local = local_data_dir();
+        assert_eq!(log_dir_path(), local.join(LOG_DIR_NAME));
+        assert_eq!(log_file_path(), local.join(LOG_DIR_NAME).join(LOG_FILE_NAME));
     }
 }

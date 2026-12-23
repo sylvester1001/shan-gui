@@ -82,3 +82,12 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep unwind semantics (never panic = "abort") so the global panic hook and
+# ShellTakeoverGuard::drop reliably restore the native Windows taskbar on panic.
+panic = "unwind"

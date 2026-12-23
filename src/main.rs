@@ -13,6 +13,7 @@ mod fs_watch;
 mod glass;
 mod glass_ui;
 mod layout;
+mod logging;
 mod paths;
 mod taskbar;
 mod theme;
@@ -40,7 +41,7 @@ fn main() {
     }
 
     attach_parent_console_if_logging();
-    env_logger::init();
+    logging::init();
 
     if std::env::args().any(|arg| arg == "--restore-taskbar") {
         taskbar::shell::restore::run_cli_restore_taskbar();
@@ -54,6 +55,9 @@ fn main() {
         }
         return;
     }
+
+    logging::install_panic_hook();
+    log::info!("ShanGui {} starting", env!("SHANGUI_VERSION"));
 
     enable_per_monitor_dpi_v2();
 
@@ -103,6 +107,8 @@ fn main() {
 
     taskbar::shell::tray_icon::shutdown_tray_icon();
     restore_native_taskbar();
+    log::info!("ShanGui exiting cleanly");
+    log::logger().flush();
 }
 
 /// Physical-pixel monitor layout for mixed DPI. 150% primary and a secondary
