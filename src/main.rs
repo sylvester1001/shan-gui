@@ -79,6 +79,8 @@ fn main() {
     Application::new()
         .with_assets(assets::ShellIcons)
         .run(move |cx: &mut App| {
+            #[cfg(windows)]
+            let _bounds_guard = ui::ScopedGpuiInitialBoundsGuard::install(geom.ui_phys);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(geom.ui_logical)),

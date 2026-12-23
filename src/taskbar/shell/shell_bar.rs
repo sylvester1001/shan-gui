@@ -1,8 +1,8 @@
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::{
     Win32::{
@@ -238,6 +238,34 @@ fn spawn_workarea_notify(reason: &'static str) {
         .ok();
 }
 
+const GUARD_ACTIVE_POLL: Duration = Duration::from_millis(12);
+const GUARD_IDLE_POLL: Duration = Duration::from_millis(250);
+const GUARD_PAUSED_POLL: Duration = Duration::from_millis(500);
+const GUARD_PERIODIC_CHECK: Duration = Duration::from_millis(1_000);
+const GUARD_BURST_MS: u64 = 1_500;
+
+static GUARD_BURST_UNTIL_TICK: AtomicU64 = AtomicU64::new(0);
+
+fn guard_wake_signal() -> &'static (Mutex<u64>, Condvar) {
+    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Wakes `shell-takeover-guard` into its 12ms burst window for 1.5s so Start Menu /
+/// Quick Settings openings (via click, `Win`, `Win+A`, or Dock resize) align on frame 0
+/// while keeping idle CPU near zero between interactions.
+pub fn notify_flyout_activity() {
+    let until = unsafe { GetTickCount64() }.saturating_add(GUARD_BURST_MS);
+    GUARD_BURST_UNTIL_TICK.store(until, Ordering::Release);
+    if !GUARD_THREAD_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let (lock, cv) = guard_wake_signal();
+    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    cv.notify_one();
+}
+
 fn spawn_takeover_guard_thread() {
     if GUARD_THREAD_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -249,12 +277,46 @@ fn spawn_takeover_guard_thread() {
     std::thread::Builder::new()
         .name("shell-takeover-guard".into())
         .spawn(|| {
-            let mut ticks: u32 = 0;
+            let (lock, cv) = guard_wake_signal();
+            let mut seen_seq = *lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last_periodic = Instant::now() - GUARD_PERIODIC_CHECK;
+
             while TAKEOVER_ACTIVE.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(12));
+                let paused = crate::glass::control::is_desktop_paused()
+                    || crate::taskbar::fullscreen::is_fullscreen_hidden();
+                let wait_dur = if paused {
+                    GUARD_PAUSED_POLL
+                } else {
+                    let now_tick = unsafe { GetTickCount64() };
+                    let in_burst = now_tick < GUARD_BURST_UNTIL_TICK.load(Ordering::Acquire);
+                    if in_burst || super::flyout::any_cached_flyout_shown() {
+                        GUARD_ACTIVE_POLL
+                    } else {
+                        GUARD_IDLE_POLL
+                    }
+                };
+
+                {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard == seen_seq {
+                        let (after, _) = cv
+                            .wait_timeout(guard, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        seen_seq = *after;
+                    } else {
+                        seen_seq = *guard;
+                    }
+                }
+
                 if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
                     break;
                 }
+                if crate::glass::control::is_desktop_paused()
+                    || crate::taskbar::fullscreen::is_fullscreen_hidden()
+                {
+                    continue;
+                }
+
                 let target = PhysRect {
                     left: TARGET_WA_L.load(Ordering::Relaxed),
                     top: TARGET_WA_T.load(Ordering::Relaxed),
@@ -262,11 +324,11 @@ fn spawn_takeover_guard_thread() {
                     bottom: TARGET_WA_B.load(Ordering::Relaxed),
                 };
                 super::flyout::fast_lift_cached_flyouts(target.bottom);
-                if ticks % 80 == 0 {
+                if last_periodic.elapsed() >= GUARD_PERIODIC_CHECK {
+                    last_periodic = Instant::now();
                     super::flyout::lift_start_menu_if_needed(target.bottom);
                     ensure_takeover_active_quiet(target);
                 }
-                ticks = ticks.wrapping_add(1);
             }
             GUARD_THREAD_RUNNING.store(false, Ordering::Release);
         })

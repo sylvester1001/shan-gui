@@ -144,13 +144,21 @@ impl IslandUiView {
         // Fallback poll for fullscreen yield + active polling for window list and system status.
         cx.spawn(async move |this, cx| {
             let mut last_heavy_poll = Instant::now();
+            let mut last_fs_poll = Instant::now() - Duration::from_secs(1);
+            let mut last_slow_poll = Instant::now() - Duration::from_secs(2);
             loop {
-                let sleep_ms = if crate::taskbar::shell::tray_drag::is_dragging() {
+                let desktop_paused = crate::glass::control::is_desktop_paused();
+                let sleep_ms = if desktop_paused {
+                    500
+                } else if crate::taskbar::shell::tray_drag::is_dragging() {
                     8
                 } else {
                     150
                 };
                 Timer::after(Duration::from_millis(sleep_ms)).await;
+                if crate::glass::control::is_desktop_paused() {
+                    continue;
+                }
                 let mut open_settings_req = false;
                 let mut settings_light_sync: Option<bool> = None;
                 let ok = this
@@ -173,11 +181,19 @@ impl IslandUiView {
                             }
                             return;
                         }
-                        last_heavy_poll = Instant::now();
+                        let now = Instant::now();
+                        last_heavy_poll = now;
                         diag::ui_heartbeat(diag::UI_PHASE_POLL);
-                        let now_hidden = crate::taskbar::fullscreen::sync_with_detector(
-                            &view.fullscreen_detector,
-                        );
+                        let now_hidden = if now.duration_since(last_fs_poll)
+                            >= Duration::from_millis(500)
+                        {
+                            last_fs_poll = now;
+                            crate::taskbar::fullscreen::sync_with_detector(
+                                &view.fullscreen_detector,
+                            )
+                        } else {
+                            crate::taskbar::fullscreen::is_fullscreen_hidden()
+                        };
                         let fs_resumed = view.fullscreen_hidden && !now_hidden;
                         view.fullscreen_hidden = now_hidden;
                         if fs_resumed {
@@ -189,7 +205,19 @@ impl IslandUiView {
                             diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                             return;
                         }
-                        let mut cfg_changed = view.config_watcher.poll();
+                        // Internal Settings/menu changes wake `<1ms` via `spawn_config_wake_loop`;
+                        // poll external config edits & Windows theme registry at 1Hz to avoid
+                        // 6.7Hz filesystem + registry syscalls while idle.
+                        let run_slow_poll =
+                            fs_resumed || now.duration_since(last_slow_poll) >= Duration::from_secs(1);
+                        if run_slow_poll {
+                            last_slow_poll = now;
+                        }
+                        let mut cfg_changed = if run_slow_poll {
+                            view.config_watcher.poll()
+                        } else {
+                            false
+                        };
                         if take_bar_config_dirty() {
                             cfg_changed |= view.config_watcher.reload_from_disk();
                         }
@@ -230,7 +258,11 @@ impl IslandUiView {
                         if search_changed {
                             view.search_open = search_open;
                         }
-                        let theme_changed = view.sync_theme_state();
+                        let theme_changed = if run_slow_poll || cfg_changed {
+                            view.sync_theme_state()
+                        } else {
+                            false
+                        };
                         if (win_changed || theme_changed) && preview::is_open() {
                             preview::sync_live(&view.windows, view.menu_look());
                         }

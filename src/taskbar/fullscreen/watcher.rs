@@ -141,6 +141,9 @@ unsafe extern "system" fn win_event_proc(
     }
 
     let hwnd_raw = hwnd.0 as isize;
+    if event == EVENT_SYSTEM_FOREGROUND {
+        crate::taskbar::shell::shell_bar::notify_flyout_activity();
+    }
     if matches!(
         event,
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND

@@ -1,24 +1,27 @@
 //! Win32 subclassing and HWND framing for the GPUI bar window (`ui_hwnd`).
 
+use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, SetWindowRgn},
+        System::Threading::GetCurrentThreadId,
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-                HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
+                CBT_CREATEWNDW, CallNextHookEx, GWL_EXSTYLE, GetClientRect, GetForegroundWindow,
+                GetWindowLongPtrW, GetWindowRect, HCBT_CREATEWND, HHOOK, HWND_BOTTOM,
+                HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
                 RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW,
-                SetWindowPos, WINDOW_EX_STYLE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-                WM_MOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST,
+                SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOW_EX_STYLE,
+                WM_ENDSESSION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCRBUTTONUP,
+                WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
             },
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 use crate::{
@@ -354,9 +357,122 @@ fn apply_ui_fullscreen_zorder(hwnd: HWND, phase: crate::taskbar::fullscreen::Yie
     }
 }
 
+const GPUI_WINDOW_CLASS_UTF16: &[u16] = &[
+    b'Z' as u16,
+    b'e' as u16,
+    b'd' as u16,
+    b':' as u16,
+    b':' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'o' as u16,
+    b'w' as u16,
+];
+
+thread_local! {
+    static PENDING_GPUI_INITIAL_BOUNDS: Cell<Option<PhysRect>> = const { Cell::new(None) };
+}
+
+fn pcwstr_matches_gpui_class(class: PCWSTR) -> bool {
+    let ptr = class.0;
+    // Win32 `lpszClass` may be an integer ATOM (`<= 0xFFFF`) rather than a string pointer.
+    if ptr.is_null() || (ptr as usize) <= 0xFFFF {
+        return false;
+    }
+    let expected = GPUI_WINDOW_CLASS_UTF16;
+    unsafe {
+        for (idx, &ch) in expected.iter().enumerate() {
+            if *ptr.add(idx) != ch {
+                return false;
+            }
+        }
+        *ptr.add(expected.len()) == 0
+    }
+}
+
+unsafe extern "system" fn cbt_gpui_create_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HCBT_CREATEWND as i32 && lparam.0 != 0 {
+        let cbt = unsafe { &*(lparam.0 as *const CBT_CREATEWNDW) };
+        if !cbt.lpcs.is_null() {
+            let cs = unsafe { &mut *cbt.lpcs };
+            if pcwstr_matches_gpui_class(cs.lpszClass) {
+                if let Some(rect) = PENDING_GPUI_INITIAL_BOUNDS.with(|cell| cell.take()) {
+                    cs.x = rect.left;
+                    cs.y = rect.top;
+                    cs.cx = rect.width().max(1);
+                    cs.cy = rect.height().max(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Thread-local RAII guard around `gpui::App::open_window()` that replaces `CW_USEDEFAULT`
+/// with the taskbar's real physical bounds before `WM_CREATE`/`WM_SIZE` run.
+///
+/// `gpui-0.2.2` creates its `"Zed::Window"` with `CW_USEDEFAULT` (~75% of the 4K screen) and
+/// only shrinks it afterwards via `SetWindowPlacement`. On AMD WDDM drivers, the throwaway
+/// 4x MSAA `DirectXRenderer` target (~69 MB) and staging slab (~32 MB) allocated during that
+/// 1ms `CW_USEDEFAULT` `WM_SIZE` stay pinned in `PAGE_WRITECOMBINE` VRAM for the entire
+/// process lifetime even after `Release()`/`Trim()`. Overriding `CREATESTRUCTW` via a
+/// thread-local `WH_CBT` hook avoids the phantom allocation cleanly with zero GPUI fork.
+pub struct ScopedGpuiInitialBoundsGuard {
+    hook: Option<HHOOK>,
+}
+
+impl ScopedGpuiInitialBoundsGuard {
+    pub fn install(rect: PhysRect) -> Self {
+        PENDING_GPUI_INITIAL_BOUNDS.with(|cell| cell.set(Some(rect)));
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_CBT,
+                Some(cbt_gpui_create_proc),
+                None,
+                GetCurrentThreadId(),
+            )
+            .ok()
+        };
+        if hook.is_none() {
+            PENDING_GPUI_INITIAL_BOUNDS.with(|cell| cell.set(None));
+        }
+        Self { hook }
+    }
+}
+
+impl Drop for ScopedGpuiInitialBoundsGuard {
+    fn drop(&mut self) {
+        PENDING_GPUI_INITIAL_BOUNDS.with(|cell| cell.set(None));
+        if let Some(hook) = self.hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_window_class_matcher_identifies_only_zed_window() {
+        let exact_nul: Vec<u16> = "Zed::Window\0".encode_utf16().collect();
+        let extra_nul: Vec<u16> = "Zed::Window2\0".encode_utf16().collect();
+        let ime_nul: Vec<u16> = "MSCTFIME UI\0".encode_utf16().collect();
+
+        assert!(pcwstr_matches_gpui_class(PCWSTR(exact_nul.as_ptr())));
+        assert!(!pcwstr_matches_gpui_class(PCWSTR(extra_nul.as_ptr())));
+        assert!(!pcwstr_matches_gpui_class(PCWSTR(ime_nul.as_ptr())));
+        assert!(!pcwstr_matches_gpui_class(PCWSTR(std::ptr::null())));
+        assert!(!pcwstr_matches_gpui_class(PCWSTR(0xC012 as *const u16)));
+    }
 
     #[test]
     fn resting_region_excludes_top_overflow_headroom_and_dock_wings() {

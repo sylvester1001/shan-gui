@@ -30,6 +30,8 @@ pub fn notify_session_unlock() {
     DESKTOP_SWITCH_PENDING.store(false, Ordering::Release);
     SESSION_UNLOCK_PENDING.store(true, Ordering::Release);
     wake_glass_loop();
+    crate::taskbar::tasks::request_window_sample();
+    crate::taskbar::shell::shell_bar::notify_flyout_activity();
 }
 
 /// Signals that Windows switched away from the user desktop into the secure `Winlogon`
@@ -47,6 +49,8 @@ pub fn notify_secure_desktop_exit() {
     if !SESSION_LOCKED.load(Ordering::Acquire) {
         DESKTOP_SWITCH_PENDING.store(true, Ordering::Release);
         wake_glass_loop();
+        crate::taskbar::tasks::request_window_sample();
+        crate::taskbar::shell::shell_bar::notify_flyout_activity();
     }
 }
 

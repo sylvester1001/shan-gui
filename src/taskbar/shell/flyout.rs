@@ -31,24 +31,57 @@ pub const FLYOUT_SHELL_PANEL: u8 = 3;
 
 static DISMISSED_FLYOUT_KIND: AtomicU8 = AtomicU8::new(FLYOUT_NONE);
 static DISMISSED_FLYOUT_TICK: AtomicU64 = AtomicU64::new(0);
+static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_FG_KIND: AtomicU8 = AtomicU8::new(FLYOUT_NONE);
 
 pub fn foreground_shell_flyout_hwnd() -> Option<(u8, HWND)> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
+            LAST_FG_HWND.store(0, Ordering::Relaxed);
+            LAST_FG_KIND.store(FLYOUT_NONE, Ordering::Relaxed);
             return None;
+        }
+        let fg_raw = fg.0 as isize;
+        if LAST_FG_HWND.load(Ordering::Acquire) == fg_raw {
+            let cached = LAST_FG_KIND.load(Ordering::Acquire);
+            return (cached != FLYOUT_NONE).then_some((cached, fg));
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(fg, Some(&mut pid));
-        let exe = process_exe_name(pid)?;
-        let kind = match exe.as_str() {
-            "startmenuexperiencehost.exe" => FLYOUT_START_MENU,
-            "searchhost.exe" | "searchapp.exe" => FLYOUT_SEARCH,
-            "shellexperiencehost.exe" | "controlcenter.exe" | "shellhost.exe" => FLYOUT_SHELL_PANEL,
-            _ => return None,
-        };
-        Some((kind, fg))
+        let kind = process_exe_name(pid)
+            .map(|exe| match exe.as_str() {
+                "startmenuexperiencehost.exe" => FLYOUT_START_MENU,
+                "searchhost.exe" | "searchapp.exe" => FLYOUT_SEARCH,
+                "shellexperiencehost.exe" | "controlcenter.exe" | "shellhost.exe" => {
+                    FLYOUT_SHELL_PANEL
+                }
+                _ => FLYOUT_NONE,
+            })
+            .unwrap_or(FLYOUT_NONE);
+        LAST_FG_KIND.store(kind, Ordering::Release);
+        LAST_FG_HWND.store(fg_raw, Ordering::Release);
+        (kind != FLYOUT_NONE).then_some((kind, fg))
     }
+}
+
+/// Fast O(1) check returning `true` while a cached Start Menu or Quick Settings flyout is
+/// currently visible and uncloaked (used to keep 12ms alignment active only when needed).
+pub fn any_cached_flyout_shown() -> bool {
+    for cache in [&CACHED_START_HWND, &CACHED_QUICK_SETTINGS_HWND] {
+        let raw = cache.load(Ordering::Acquire);
+        if raw == 0 {
+            continue;
+        }
+        let hwnd = HWND(raw as *mut _);
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn current_foreground_flyout() -> u8 {
@@ -93,7 +126,10 @@ static DOCK_RIGHT_EDGE_PHYS: AtomicI32 = AtomicI32::new(i32::MIN);
 /// Updates the resting physical right edge of the bar pill for Quick Settings alignment.
 /// Pass `Some(right_phys)` in Dock mode and `None` in full-width Standard mode.
 pub fn set_dock_right_edge_phys(right_edge: Option<i32>) {
-    DOCK_RIGHT_EDGE_PHYS.store(right_edge.unwrap_or(i32::MIN), Ordering::Release);
+    let next = right_edge.unwrap_or(i32::MIN);
+    if DOCK_RIGHT_EDGE_PHYS.swap(next, Ordering::AcqRel) != next {
+        super::shell_bar::notify_flyout_activity();
+    }
 }
 
 fn dock_right_edge_phys() -> Option<i32> {

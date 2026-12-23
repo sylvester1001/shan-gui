@@ -87,27 +87,34 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
         .name("sys-status-sampler".into())
         .spawn(move || {
             let _com = crate::win32::com::ComGuard::mta();
+            let mut audio_poller = audio::AudioPoller::default();
             let mut ticks: u32 = 0;
+            let mut seen_seq: u64 = 0;
             let mut cached_net = NetworkState::Ethernet;
             let mut cached_networks: Vec<ConnectedNetwork> = Vec::new();
             let mut cached_audio_name: Option<String> = None;
             loop {
-                audio::apply_pending_audio_actions();
-                if crate::taskbar::fullscreen::is_fullscreen_hidden() {
-                    std::thread::sleep(Duration::from_millis(250));
+                audio_poller.apply_pending_audio_actions();
+                if crate::glass::control::is_desktop_paused()
+                    || crate::taskbar::fullscreen::is_fullscreen_hidden()
+                {
+                    audio::wait_for_tick_or_action(&mut seen_seq, Duration::from_millis(500));
                     continue;
                 }
 
-                let (vol_pct, muted) =
-                    audio::read_audio_status().unwrap_or_else(audio::cached_audio_status);
-                audio::store_audio_status(vol_pct, muted);
-
                 if ticks % 4 == 0 {
+                    audio_poller.refresh_default_endpoint();
+                    cached_audio_name = audio_poller.cached_device_name();
                     let (net_state, nets) = network::read_network_snapshot();
                     cached_net = net_state;
                     cached_networks = nets;
-                    cached_audio_name = audio::read_default_device_name();
                 }
+
+                let (vol_pct, muted) = audio_poller
+                    .read_audio_status()
+                    .unwrap_or_else(audio::cached_audio_status);
+                audio::store_audio_status(vol_pct, muted);
+
                 let (battery_pct, charging) = read_battery_status();
                 let ime_label = ime::read_ime_label(ui_hwnd_raw);
                 let (time_text, date_text) = current_local_clock_and_date();
@@ -128,7 +135,7 @@ pub fn start_status_sampler(ui_hwnd_raw: isize) {
                 }
 
                 ticks = ticks.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(250));
+                audio::wait_for_tick_or_action(&mut seen_seq, Duration::from_millis(250));
             }
         })
         .ok();
@@ -163,6 +170,7 @@ fn toggle_shell_panel(tag: &'static str, chord: &[VIRTUAL_KEY]) {
         return;
     }
     let _ = now != FLYOUT_NONE;
+    crate::taskbar::shell::shell_bar::notify_flyout_activity();
     send_key_chord(chord);
     if now != FLYOUT_SHELL_PANEL {
         if let Some(bottom) = target_workarea_bottom() {

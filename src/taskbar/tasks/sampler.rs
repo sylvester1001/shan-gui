@@ -18,7 +18,9 @@ use super::enumerate::enumerate_taskbar_windows;
 use super::icons::IconCache;
 use super::model::TaskWindowItem;
 
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
+/// Fallback poll interval for rare background title/close changes that do not fire
+/// `EVENT_SYSTEM_FOREGROUND` / `MINIMIZESTART` / `MINIMIZEEND` (those wake immediately in <1ms).
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
 static SAMPLER_STARTED: AtomicBool = AtomicBool::new(false);
 static SAMPLE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -124,7 +126,9 @@ pub fn start_window_sampler(ui_hwnd_raw: isize) {
                     }
                 }
 
-                if crate::taskbar::fullscreen::is_fullscreen_hidden() {
+                if crate::glass::control::is_desktop_paused()
+                    || crate::taskbar::fullscreen::is_fullscreen_hidden()
+                {
                     continue;
                 }
 

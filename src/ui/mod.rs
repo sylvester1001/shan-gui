@@ -40,6 +40,9 @@ pub(crate) mod typography;
 #[cfg(windows)]
 mod win32_host;
 
+#[cfg(windows)]
+pub use win32_host::ScopedGpuiInitialBoundsGuard;
+
 use anchor::SlotLayout;
 use dock_wave::{
     DockWaveState, WaveAnchor, WaveLayoutInput, solve_settled_peak_item, solve_wave_layout,

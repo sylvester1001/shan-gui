@@ -338,6 +338,8 @@ impl DesktopCapture {
     /// fullscreen video players face zero DWM/DXGI duplication contention.
     pub fn pause(&mut self) {
         self.strip_cache_stale = true;
+        self.strip_cache_tex = None;
+        self.strip_cache_size = (0, 0);
         if self.use_wgc {
             if let Some(wgc) = self.wgc.as_mut() {
                 wgc.pause();
@@ -377,11 +379,9 @@ impl DesktopCapture {
         }
     }
 
-    /// Pauses the WGC session and frees its 4K DWM frame pool while keeping the last
-    /// captured `backdrop_sharp` and `strip_cache_tex` intact so the bar continues
-    /// rendering real Liquid Glass refraction with zero capture overhead.
-    /// Runs `flush_and_trim` before clearing `WGC_CURRENTLY_ACTIVE` so callers waiting on
-    /// `request_launch_yield_and_wait` proceed only after D3D11/WDDM releases the buffers.
+    /// Pauses the WGC session and frees its 4K DWM frame pool and invalidated menu strip cache
+    /// while keeping the last captured `backdrop_sharp` intact so the bar continues rendering
+    /// real Liquid Glass refraction across lock/unlock with zero capture overhead.
     pub fn pause_keep_backdrop(&mut self, flush_and_trim: impl FnOnce()) {
         if !self.use_wgc {
             return;
@@ -389,6 +389,9 @@ impl DesktopCapture {
         if let Some(wgc) = self.wgc.as_mut() {
             wgc.pause();
         }
+        self.strip_cache_stale = true;
+        self.strip_cache_tex = None;
+        self.strip_cache_size = (0, 0);
         self.self_present_echo = 0;
         self.ui_present_echo = 0;
         self.plate_present_echo = 0;
