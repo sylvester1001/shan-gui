@@ -579,6 +579,16 @@ pub fn set_opacity_for(slot: PlateSlot, generation: u64, opacity: f32) {
     bridge.opacity = opacity.clamp(0.0, 1.0);
 }
 
+/// Releases the CPU-side overlay pixel buffer once the plate has concealed, only if no
+/// newer generation has been published in the meantime.
+pub fn clear_overlay_for(slot: PlateSlot, generation: u64) {
+    let mut bridge = lock_slot(slot);
+    if generation != 0 && bridge.generation != generation {
+        return;
+    }
+    bridge.overlay = None;
+}
+
 pub struct PlateSnapshot {
     pub generation: u64,
     pub show: Option<PlateRequest>,
@@ -777,5 +787,21 @@ mod tests {
         let g_prev_b = publish_open_with_overlay(prev_a, 1, 1, vec![3]);
         assert!((opacity() - 1.0).abs() < 1e-6);
         publish_close_if_gen(g_prev_b);
+    }
+
+    #[test]
+    fn clear_overlay_for_drops_only_matching_generation() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let g1 = publish_open_with_overlay_for(PlateSlot::Primary, dummy_request(), 2, 2, vec![7; 4]);
+        let g2 = publish_open_with_overlay_for(PlateSlot::Primary, dummy_request(), 2, 2, vec![9; 4]);
+
+        // Clearing stale generation must not touch the newer menu's overlay buffer.
+        clear_overlay_for(PlateSlot::Primary, g1);
+        assert!(take_overlay_upload_for(PlateSlot::Primary, true, (0, 0)).is_some());
+
+        // Clearing the active generation drops the CPU buffer cleanly.
+        clear_overlay_for(PlateSlot::Primary, g2);
+        assert!(take_overlay_upload_for(PlateSlot::Primary, true, (0, 0)).is_none());
+        publish_close_if_gen(g2);
     }
 }

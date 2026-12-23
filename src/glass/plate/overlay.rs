@@ -95,6 +95,12 @@ impl OverlayPipeline {
 
 
 impl GlassPlate {
+    pub(super) fn clear_overlay(&mut self) {
+        self.overlay_tex = None;
+        self.overlay_srv = None;
+        self.overlay_size = (0, 0);
+    }
+
     pub(super) fn clear_prev_overlay(&mut self) {
         self.prev_overlay_tex = None;
         self.prev_overlay_srv = None;

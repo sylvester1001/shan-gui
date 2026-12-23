@@ -365,6 +365,18 @@ impl D3DGlassRenderer {
         }
     }
 
+    /// Unbinds transient RTV/SRV slots before flushing so dropped popup/settings
+    /// textures and swap chains are not kept alive by dangling D3D11 pipeline state
+    /// until the next bar redraw (zero cursor stall, no `IDXGIDevice3::Trim()`).
+    pub fn flush_unbound(&self) {
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            self.context
+                .PSSetShaderResources(0, Some(&[None, None, None, None]));
+            self.context.Flush();
+        }
+    }
+
     pub fn render_frame(
         &self,
         params: &GlassParamsCb,

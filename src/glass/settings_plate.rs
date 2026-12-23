@@ -458,6 +458,7 @@ impl SettingsGlass {
         self.hidden_for_minimize = false;
         self.last_step = None;
         self.last_present_at = None;
+        renderer.flush_unbound();
     }
 
     fn rebuild_surfaces(

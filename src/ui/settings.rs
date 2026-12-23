@@ -28,8 +28,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
-                DispatchMessageW, GetMessageW, GetWindowRect, HICON, HTCAPTION, HTCLIENT,
-                HTTRANSPARENT, HWND_MESSAGE, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindow,
+                DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HICON, HTCAPTION,
+                HTCLIENT, HTTRANSPARENT, HWND_MESSAGE, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindow,
                 LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MSG, PostMessageW,
                 RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
                 TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
@@ -1034,25 +1034,20 @@ unsafe extern "system" fn host_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn hide_settings_window(hwnd: HWND) {
-    if let Ok(mut guard) = SETTINGS_MODEL.lock() {
-        if let Some(m) = guard.as_mut() {
-            m.tracking_leave = false;
-            m.cursor_local_log = [-1000.0, -1000.0];
-            for b in &mut m.buttons {
-                let _ = b.clear_hover();
-            }
-            m.animating = false;
-            m.dirty = false;
-        }
-    }
-    // Keep the persistent Settings HWND & DComp swap chain alive across hide/show
-    // (matching `GlassPlate` / `MAIN_HIT_HWND`) so closing Settings never triggers a
-    // synchronous DWM composition-tree teardown stall, and re-opening is instant.
+fn close_settings_window(hwnd: HWND) {
+    // Hide immediately for zero visual lag, drop `SETTINGS_MODEL` so `SettingsGlass::begin_frame`
+    // tears down the 3-buffer swap chain, offscreen RT, and text overlays (keeping precompiled
+    // `ControlsPipeline` shaders resident), then destroy the Win32 HWND cleanly.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    if let Ok(mut guard) = SETTINGS_MODEL.lock() {
+        *guard = None;
+    }
     bridge::signal_menu();
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
 }
 
 fn spawn_autostart_write(enabled: bool) {
@@ -1474,14 +1469,14 @@ unsafe extern "system" fn window_wndproc(
                 open_github_repo();
             }
             if should_close {
-                hide_settings_window(hwnd);
+                close_settings_window(hwnd);
             } else if woke {
                 bridge::signal_menu();
             }
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
-            hide_settings_window(hwnd);
+            close_settings_window(hwnd);
             LRESULT(0)
         }
         WM_MOVE | WM_WINDOWPOSCHANGED => {
@@ -1503,7 +1498,7 @@ unsafe extern "system" fn window_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            hide_settings_window(hwnd);
+            close_settings_window(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

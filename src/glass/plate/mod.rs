@@ -11,6 +11,8 @@ mod motion;
 mod overlay;
 mod surface;
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use windows::Win32::{
     Foundation::{DXGI_STATUS_OCCLUDED, HWND},
@@ -46,6 +48,23 @@ use surface::{PlateSwapChain, apply_menu_material, create_plate_window};
 #[cfg(test)]
 use surface::{grow_backing_size, should_ping_pong_swap_chain};
 
+/// Delay after a menu/preview plate completely conceals before reclaiming its standby
+/// swap chain and shrinking its active swap chain and blur targets back to `16x16`.
+/// Rapid back-to-back menu switches stay zero-allocation while idle memory returns to baseline.
+const PLATE_IDLE_RECLAIM_DELAY: Duration = Duration::from_secs(10);
+const PLATE_IDLE_BACKING_PX: u32 = 16;
+
+fn should_reclaim_idle_buffers(
+    visible: bool,
+    pending_clear: bool,
+    idle_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    !visible
+        && !pending_clear
+        && idle_since.is_some_and(|since| now.saturating_duration_since(since) >= PLATE_IDLE_RECLAIM_DELAY)
+}
+
 pub struct GlassPlate {
     slot: bridge::PlateSlot,
     logic: PlateLogic,
@@ -79,6 +98,7 @@ pub struct GlassPlate {
     blur: Option<DualKawaseBlur>,
     blur_dirty: bool,
     last_blur_radius: f32,
+    idle_since: Option<Instant>,
 }
 
 impl GlassPlate {
@@ -121,6 +141,7 @@ impl GlassPlate {
             blur: None,
             blur_dirty: true,
             last_blur_radius: -1.0,
+            idle_since: None,
         }
     }
 
@@ -236,6 +257,7 @@ impl GlassPlate {
                     self.telemetry.start(MotionMode::LiquidClose);
                 }
             } else if let Some(request) = snap.show {
+                self.idle_since = None;
                 let was_new = self.hwnd.is_none();
                 let plan = self.logic.start_open(request);
                 self.telemetry.start(self.logic.motion.mode);
@@ -330,6 +352,69 @@ impl GlassPlate {
             let busy = self.clear_nonblocking(renderer, renderer.frame_wait_timeout_ms())
                 == PresentOutcome::Busy;
             self.logic.finish_pending_clear(busy);
+            if !busy {
+                self.idle_since = Some(Instant::now());
+                renderer.flush_unbound();
+            }
+        } else if should_reclaim_idle_buffers(
+            self.visible(),
+            self.logic.phase.is_pending_clear(),
+            self.idle_since,
+            Instant::now(),
+        ) {
+            self.reclaim_idle_buffers(renderer);
+        }
+    }
+
+    /// Reclaims idle GPU memory after a popup has been concealed for `PLATE_IDLE_RECLAIM_DELAY`:
+    /// drops the standby ping-pong swap chain and shrinks the bound swap chain and blur chain
+    /// back to `16x16` while keeping the pre-created HWND, DComp target/visual, WGC exclusion,
+    /// and compiled shaders intact.
+    fn reclaim_idle_buffers(&mut self, renderer: &D3DGlassRenderer) {
+        self.idle_since = None;
+        let standby = self.active_swap_chain ^ 1;
+        let mut reclaimed = self.swap_chains[standby].take().is_some();
+
+        let active_oversized = self.active_chain().is_some_and(|chain| {
+            chain.backing_size.0 > PLATE_IDLE_BACKING_PX
+                || chain.backing_size.1 > PLATE_IDLE_BACKING_PX
+        });
+        if active_oversized {
+            if let Some(hwnd) = self.hwnd {
+                self.pending_visual_bind = false;
+                if let Err(err) = self.rebuild_active_swapchain(
+                    renderer,
+                    hwnd,
+                    PLATE_IDLE_BACKING_PX,
+                    PLATE_IDLE_BACKING_PX,
+                    true,
+                ) {
+                    log::warn!("idle shrink menu plate swap chain failed: {err:#}");
+                } else {
+                    self.size = (PLATE_IDLE_BACKING_PX, PLATE_IDLE_BACKING_PX);
+                    reclaimed = true;
+                }
+            }
+        }
+
+        if let Some(blur) = self.blur.as_mut() {
+            if !blur.matches(PLATE_IDLE_BACKING_PX, PLATE_IDLE_BACKING_PX) {
+                if let Err(err) = blur.resize(
+                    PLATE_IDLE_BACKING_PX,
+                    PLATE_IDLE_BACKING_PX,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ) {
+                    log::warn!("idle shrink menu plate blur failed: {err:#}");
+                } else {
+                    self.blur_dirty = true;
+                    reclaimed = true;
+                }
+            }
+        }
+
+        if reclaimed {
+            renderer.flush_unbound();
+            diag::trace("plate", || format!("reclaimed idle buffers slot={:?}", self.slot));
         }
     }
 
@@ -347,6 +432,8 @@ impl GlassPlate {
         self.hover_glow.reset();
         self.telemetry.finish();
         self.clear_prev_overlay();
+        self.clear_overlay();
+        bridge::clear_overlay_for(self.slot, self.logic.seen_generation);
         if self.pending_visual_bind {
             // A geometry switch was queued before frame 0 presented; `_comp_visual` is
             // still displaying the previous slot, so clear that bound slot instead.
@@ -363,6 +450,8 @@ impl GlassPlate {
             self.clear_nonblocking(renderer, 0) == PresentOutcome::Busy
         };
         self.logic.finish_conceal(busy);
+        self.idle_since = if busy { None } else { Some(Instant::now()) };
+        renderer.flush_unbound();
         diag::trace("plate", || {
             format!(
                 "concealed gen={} presents={} pending_clear={busy}",
@@ -937,5 +1026,18 @@ mod tests {
         logic.start_close();
         assert_eq!(logic.motion.mode, MotionMode::FadeOnly);
         assert!(!logic.should_conceal());
+    }
+
+    #[test]
+    fn idle_reclaim_waits_for_delay_and_skips_active_plates() {
+        let t0 = Instant::now();
+        let before = t0 + PLATE_IDLE_RECLAIM_DELAY - Duration::from_millis(1);
+        let at_delay = t0 + PLATE_IDLE_RECLAIM_DELAY;
+
+        assert!(!should_reclaim_idle_buffers(false, false, None, at_delay));
+        assert!(!should_reclaim_idle_buffers(false, false, Some(t0), before));
+        assert!(should_reclaim_idle_buffers(false, false, Some(t0), at_delay));
+        assert!(!should_reclaim_idle_buffers(true, false, Some(t0), at_delay));
+        assert!(!should_reclaim_idle_buffers(false, true, Some(t0), at_delay));
     }
 }
