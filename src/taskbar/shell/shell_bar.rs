@@ -25,17 +25,77 @@ use windows::{
 };
 
 use super::restore::{
-    self, TAKEOVER_TRAY_EXSTYLE_MASK, TakeoverState, apply_workarea_quiet, clear_state,
-    compute_added_ex_style, current_process_identity, primary_monitor_rect, resolve_safe_workarea,
-    restore_system_tray_window, restore_tray_style, restore_workarea_and_broadcast, save_state,
-    tray_window_rect,
+    self, SecondaryTrayState, TAKEOVER_TRAY_EXSTYLE_MASK, TakeoverState, apply_workarea_quiet,
+    broadcast_workarea_change, clear_state, clear_tray_transparency_style, compute_added_ex_style,
+    compute_secondary_expanded_workarea, current_process_identity, enumerate_secondary_tray_hwnds,
+    is_secondary_tray_hwnd, primary_monitor_rect, resolve_safe_workarea,
+    resolve_secondary_restore_workarea, restore_secondary_trays, restore_system_tray_window,
+    restore_tray_style, restore_workarea_and_broadcast, save_state,
+    secondary_monitor_rects_for_hwnd, tray_window_rect,
 };
 use crate::layout::PhysRect;
 
-static TRAY_STATE_LOCK: Mutex<()> = Mutex::new(());
+static TRAY_STATE_LOCK: Mutex<Vec<SecondaryTrayState>> = Mutex::new(Vec::new());
 static LAST_RENOTIFY_TICK: AtomicU64 = AtomicU64::new(0);
 static LAST_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static ADDED_TRAY_EXSTYLE: AtomicU32 = AtomicU32::new(0);
+
+const MAX_CRASH_SECONDARY_SLOTS: usize = 8;
+
+struct CrashSecondarySlot {
+    hwnd_raw: AtomicIsize,
+    added_exstyle: AtomicU32,
+    wa_valid: AtomicBool,
+    wa_l: AtomicI32,
+    wa_t: AtomicI32,
+    wa_r: AtomicI32,
+    wa_b: AtomicI32,
+}
+
+impl CrashSecondarySlot {
+    const fn new() -> Self {
+        Self {
+            hwnd_raw: AtomicIsize::new(0),
+            added_exstyle: AtomicU32::new(0),
+            wa_valid: AtomicBool::new(false),
+            wa_l: AtomicI32::new(0),
+            wa_t: AtomicI32::new(0),
+            wa_r: AtomicI32::new(0),
+            wa_b: AtomicI32::new(0),
+        }
+    }
+}
+
+static CRASH_SECONDARY_SLOTS: [CrashSecondarySlot; MAX_CRASH_SECONDARY_SLOTS] = [
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+    CrashSecondarySlot::new(),
+];
+
+fn sync_crash_secondary_slots(entries: &[SecondaryTrayState]) {
+    for (idx, slot) in CRASH_SECONDARY_SLOTS.iter().enumerate() {
+        if let Some(entry) = entries.get(idx) {
+            slot.wa_valid.store(false, Ordering::Release);
+            slot.wa_l.store(entry.orig_workarea.left, Ordering::Relaxed);
+            slot.wa_t.store(entry.orig_workarea.top, Ordering::Relaxed);
+            slot.wa_r.store(entry.orig_workarea.right, Ordering::Relaxed);
+            slot.wa_b.store(entry.orig_workarea.bottom, Ordering::Relaxed);
+            slot.added_exstyle
+                .store(entry.added_exstyle, Ordering::Relaxed);
+            slot.hwnd_raw.store(entry.hwnd_raw, Ordering::Release);
+            slot.wa_valid.store(true, Ordering::Release);
+        } else {
+            slot.hwnd_raw.store(0, Ordering::Release);
+            slot.added_exstyle.store(0, Ordering::Relaxed);
+            slot.wa_valid.store(false, Ordering::Release);
+        }
+    }
+}
 
 static TAKEOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GUARD_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -125,6 +185,29 @@ unsafe fn emergency_restore_on_crash() {
         }
         restore_system_tray_window(true);
 
+        let mut restored_secondary = false;
+        for slot in &CRASH_SECONDARY_SLOTS {
+            let raw = slot.hwnd_raw.swap(0, Ordering::AcqRel);
+            let added = slot.added_exstyle.swap(0, Ordering::AcqRel);
+            let wa_ok = slot.wa_valid.swap(false, Ordering::AcqRel);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut _);
+                if is_secondary_tray_hwnd(hwnd) {
+                    restore_tray_style(hwnd, added, true);
+                }
+            }
+            if wa_ok {
+                let orig_sec = PhysRect {
+                    left: slot.wa_l.load(Ordering::Relaxed),
+                    top: slot.wa_t.load(Ordering::Relaxed),
+                    right: slot.wa_r.load(Ordering::Relaxed),
+                    bottom: slot.wa_b.load(Ordering::Relaxed),
+                };
+                apply_workarea_quiet(orig_sec);
+                restored_secondary = true;
+            }
+        }
+
         if ORIG_WA_VALID.load(Ordering::Acquire) {
             let orig = PhysRect {
                 left: ORIG_WA_L.load(Ordering::Relaxed),
@@ -133,6 +216,8 @@ unsafe fn emergency_restore_on_crash() {
                 bottom: ORIG_WA_B.load(Ordering::Relaxed),
             };
             restore_workarea_and_broadcast(orig);
+        } else if restored_secondary {
+            broadcast_workarea_change();
         }
     }
 }
@@ -174,6 +259,7 @@ pub fn takeover_bottom_taskbar(target_workarea: PhysRect) {
 
         let _ = hide_native_taskbar_windows();
         apply_workarea_quiet(target_workarea);
+        let _ = apply_secondary_workareas_quiet();
         TAKEOVER_ACTIVE.store(true, Ordering::Release);
     }
 
@@ -199,6 +285,10 @@ fn persist_current_takeover_state() {
     let Some(orig_wa) = saved_orig_workarea() else {
         return;
     };
+    let secondary_trays = TRAY_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let (owner_pid, owner_start_time_100ns) = current_process_identity();
     let state = TakeoverState {
         owner_pid,
@@ -206,6 +296,7 @@ fn persist_current_takeover_state() {
         tray_hwnd: LAST_TRAY_HWND.load(Ordering::Acquire),
         added_ex_style: ADDED_TRAY_EXSTYLE.load(Ordering::Acquire),
         orig_workarea: orig_wa.into(),
+        secondary_trays,
     };
     save_state(&state);
 }
@@ -371,9 +462,31 @@ fn reapply_after_explorer_restart(target: PhysRect, reason: &'static str) {
     if !crate::taskbar::fullscreen::is_fullscreen_hidden() {
         unsafe {
             apply_workarea_quiet(target);
+            let _ = apply_secondary_workareas_quiet();
         }
         spawn_workarea_notify(reason);
         super::flyout::lift_start_menu_if_needed(target.bottom);
+    }
+}
+
+/// Re-scans secondary monitor `Shell_SecondaryTrayWnd` windows and expands their work areas
+/// without disturbing the primary bar. Intended for secondary-only display hot-plug events.
+pub fn sync_secondary_trays() {
+    if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let trays_changed = {
+        let mut tracked = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { hide_secondary_tray_windows_locked(&mut tracked) }
+    };
+    if trays_changed {
+        persist_current_takeover_state();
+    }
+    if !crate::taskbar::fullscreen::is_fullscreen_hidden() {
+        let wa_expanded = unsafe { apply_secondary_workareas_quiet() };
+        if trays_changed || wa_expanded {
+            spawn_workarea_notify("secondary-display-change");
+        }
     }
 }
 
@@ -402,8 +515,8 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
         return;
     }
 
-    let tray_changed = unsafe { hide_native_taskbar_windows() };
-    if tray_changed {
+    let (primary_changed, secondary_changed) = unsafe { hide_native_taskbar_windows() };
+    if primary_changed {
         log::info!(
             "Detected recreated Shell_TrayWnd via guard check; reapplying takeover and Z-order"
         );
@@ -411,16 +524,25 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
         persist_current_takeover_state();
         unsafe {
             apply_workarea_quiet(target_workarea);
+            let _ = apply_secondary_workareas_quiet();
         }
         spawn_workarea_notify("explorer-restart-fallback");
         super::flyout::lift_start_menu_if_needed(target_workarea.bottom);
         request_bar_zorder_sync();
         return;
     }
+    if secondary_changed {
+        persist_current_takeover_state();
+        unsafe {
+            let _ = apply_secondary_workareas_quiet();
+        }
+        spawn_workarea_notify("secondary-guard");
+    }
 
     unsafe {
+        let secondary_wa_drifted = apply_secondary_workareas_quiet();
         let mut cur = RECT::default();
-        if SystemParametersInfoW(
+        let primary_wa_drifted = SystemParametersInfoW(
             SPI_GETWORKAREA,
             0,
             Some(&mut cur as *mut _ as *mut _),
@@ -430,8 +552,9 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
             && (cur.bottom != target_workarea.bottom
                 || cur.top != target_workarea.top
                 || cur.left != target_workarea.left
-                || cur.right != target_workarea.right)
-        {
+                || cur.right != target_workarea.right);
+
+        if primary_wa_drifted {
             log::warn!(
                 "Work area drifted to ({},{},{},{}); re-applying ({},{},{},{})",
                 cur.left,
@@ -444,7 +567,9 @@ fn ensure_takeover_active_quiet(target_workarea: PhysRect) {
                 target_workarea.bottom
             );
             apply_workarea_quiet(target_workarea);
+        }
 
+        if primary_wa_drifted || secondary_wa_drifted {
             // Re-sync Explorer's cached work area, but rate-limit so that if something in
             // Explorer keeps resetting it we never fall back into a notify/reset ping-pong.
             let now = GetTickCount64();
@@ -470,7 +595,9 @@ pub fn restore_native_taskbar() {
     super::tray_host::shutdown_tray_host();
     super::flyout::restore_start_menu_position();
 
-    let _guard = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tracked_secondary_guard = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tracked_secondary = std::mem::take(&mut *tracked_secondary_guard);
+    sync_crash_secondary_slots(&[]);
     let tracked_tray = LAST_TRAY_HWND.swap(0, Ordering::AcqRel);
     let added_bits = ADDED_TRAY_EXSTYLE.swap(0, Ordering::AcqRel);
 
@@ -488,6 +615,7 @@ pub fn restore_native_taskbar() {
             }
         }
         restore_system_tray_window(false);
+        let restored_secondary = restore_secondary_trays(&tracked_secondary);
 
         if let Some(orig) = saved_orig_workarea() {
             let safe_wa = match primary_monitor_rect() {
@@ -497,61 +625,189 @@ pub fn restore_native_taskbar() {
                 None => orig,
             };
             restore_workarea_and_broadcast(safe_wa);
+        } else if restored_secondary {
+            broadcast_workarea_change();
         }
     }
+    drop(tracked_secondary_guard);
 
     clear_state();
 }
 
-/// Immediately re-asserts `Shell_TrayWnd` transparency when returning from fullscreen so
-/// Explorer cannot flash the native taskbar underneath our transparent bar.
+/// Immediately re-asserts `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` transparency when
+/// returning from fullscreen so Explorer cannot flash native taskbars underneath our bar.
 pub fn ensure_tray_hidden_on_resume() {
     if !TAKEOVER_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let tray_changed = unsafe { hide_native_taskbar_windows() };
-    if tray_changed {
+    let (primary_changed, secondary_changed) = unsafe { hide_native_taskbar_windows() };
+    if primary_changed || secondary_changed {
         persist_current_takeover_state();
     }
 }
 
-/// Option A tray-probe experiment: keep `Shell_TrayWnd` logically visible (`SW_SHOWNA`) with
-/// `WS_EX_LAYERED` (alpha=0) + `WS_EX_TRANSPARENT` so clicks pass through while UIA keeps
-/// the Windows 11 XAML system tray tree alive.
+unsafe fn apply_option_a_transparency(hwnd: HWND, label: &str) {
+    unsafe {
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let mask = TAKEOVER_TRAY_EXSTYLE_MASK as isize;
+        let mut alpha: u8 = 255;
+        let got_alpha =
+            GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).is_ok();
+        if (cur_ex & mask) != mask || !got_alpha || alpha != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur_ex | mask);
+            let lwa = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            log::info!(
+                "Applied transparent Option A to {label} (hwnd={:#x}, ex=0x{:X} -> 0x{:X}, lwa={:?})",
+                hwnd.0 as isize,
+                cur_ex,
+                cur_ex | mask,
+                lwa
+            );
+        }
+    }
+}
+
+/// Hides all currently visible `Shell_SecondaryTrayWnd` windows using Option A transparency
+/// and reconciles `tracked` against live secondary trays. Returns `true` when the tracked
+/// secondary tray set or any secondary monitor rect changed.
+unsafe fn hide_secondary_tray_windows_locked(tracked: &mut Vec<SecondaryTrayState>) -> bool {
+    let live_trays = unsafe { enumerate_secondary_tray_hwnds() };
+    let prev = std::mem::take(tracked);
+    let mut next: Vec<SecondaryTrayState> = Vec::with_capacity(live_trays.len());
+    let mut changed = false;
+
+    for tray in live_trays {
+        let raw = tray.0 as isize;
+        let existing = prev.iter().find(|e| e.hwnd_raw == raw);
+
+        if let Some(prev_entry) = existing {
+            if !unsafe { IsWindowVisible(tray) }.as_bool() {
+                // User turned off secondary taskbars in Windows Settings; clear our style bits
+                // without re-showing the hidden window, then stop tracking it.
+                unsafe {
+                    clear_tray_transparency_style(tray, prev_entry.added_exstyle, false);
+                }
+                changed = true;
+                continue;
+            }
+            let mut updated = prev_entry.clone();
+            if let Some((cur_mon, _)) = unsafe { secondary_monitor_rects_for_hwnd(tray) } {
+                let prev_mon: PhysRect = updated.monitor_rect.into();
+                if cur_mon != prev_mon {
+                    let adjusted_orig = resolve_secondary_restore_workarea(
+                        prev_mon,
+                        updated.orig_workarea.into(),
+                        cur_mon,
+                        tray_window_rect(tray),
+                    );
+                    updated.monitor_rect = cur_mon.into();
+                    updated.orig_workarea = adjusted_orig.into();
+                    changed = true;
+                }
+            }
+            unsafe {
+                apply_option_a_transparency(tray, "Shell_SecondaryTrayWnd");
+            }
+            next.push(updated);
+        } else {
+            if !unsafe { IsWindowVisible(tray) }.as_bool() {
+                continue;
+            }
+            let Some((mon_rect, cur_workarea)) =
+                (unsafe { secondary_monitor_rects_for_hwnd(tray) })
+            else {
+                continue;
+            };
+            let orig_exstyle = unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) };
+            let added_exstyle = compute_added_ex_style(orig_exstyle);
+            // If Explorer restarted while we already had this secondary monitor expanded to
+            // full bounds, preserve the original pre-expansion work area for the same rect.
+            let orig_workarea = if cur_workarea == mon_rect {
+                prev.iter()
+                    .find(|p| {
+                        PhysRect::from(p.monitor_rect) == mon_rect
+                            && PhysRect::from(p.orig_workarea) != mon_rect
+                    })
+                    .map(|p| PhysRect::from(p.orig_workarea))
+                    .unwrap_or(cur_workarea)
+            } else {
+                cur_workarea
+            };
+            unsafe {
+                apply_option_a_transparency(tray, "Shell_SecondaryTrayWnd");
+            }
+            next.push(SecondaryTrayState {
+                hwnd_raw: raw,
+                orig_exstyle,
+                added_exstyle,
+                monitor_rect: mon_rect.into(),
+                orig_workarea: orig_workarea.into(),
+            });
+            changed = true;
+        }
+    }
+
+    // Any previously tracked secondary tray that disappeared (monitor unplugged / destroyed).
+    if prev.len() != next.len()
+        || prev
+            .iter()
+            .any(|p| !next.iter().any(|n| n.hwnd_raw == p.hwnd_raw))
+    {
+        changed = true;
+    }
+
+    sync_crash_secondary_slots(&next);
+    *tracked = next;
+    changed
+}
+
+/// Expands each tracked secondary monitor's work area to its full `monitor_rect` so
+/// maximized apps on secondary displays have no empty 48px taskbar gap.
+unsafe fn apply_secondary_workareas_quiet() -> bool {
+    let entries = TRAY_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut updated_any = false;
+    for entry in entries {
+        let hwnd = HWND(entry.hwnd_raw as *mut _);
+        let Some((mon_rect, cur_wa)) = (unsafe { secondary_monitor_rects_for_hwnd(hwnd) }) else {
+            continue;
+        };
+        if let Some(expanded) = compute_secondary_expanded_workarea(mon_rect, cur_wa) {
+            unsafe {
+                apply_workarea_quiet(expanded);
+            }
+            updated_any = true;
+        }
+    }
+    updated_any
+}
+
+/// Option A tray-probe experiment: keep `Shell_TrayWnd` (and any visible
+/// `Shell_SecondaryTrayWnd`) logically visible (`SW_SHOWNA`) with `WS_EX_LAYERED` (alpha=0)
+/// + `WS_EX_TRANSPARENT` so clicks pass through while UIA keeps the Windows 11 XAML system
+/// tray tree alive.
 ///
-/// Returns `true` when `Shell_TrayWnd` is a newly observed HWND (initial takeover or
-/// Explorer restart), after recording its exact `ADDED_TRAY_EXSTYLE` bits before mutation.
-unsafe fn hide_native_taskbar_windows() -> bool {
-    let _guard = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut tray_changed = false;
+/// Returns `(primary_changed, secondary_changed)` when `Shell_TrayWnd` or tracked
+/// `Shell_SecondaryTrayWnd` handles changed.
+unsafe fn hide_native_taskbar_windows() -> (bool, bool) {
+    let mut tracked_secondary = TRAY_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut primary_changed = false;
 
     unsafe {
         if let Some(tray) = super::tray_host::find_native_shell_tray_hwnd() {
             let raw = tray.0 as isize;
             let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-            let mask = TAKEOVER_TRAY_EXSTYLE_MASK as isize;
             let prev = LAST_TRAY_HWND.load(Ordering::Acquire);
             if prev != raw {
                 let added = compute_added_ex_style(cur_ex);
                 ADDED_TRAY_EXSTYLE.store(added, Ordering::Release);
                 LAST_TRAY_HWND.store(raw, Ordering::Release);
-                tray_changed = true;
+                primary_changed = true;
             }
 
-            let mut alpha: u8 = 255;
-            let got_alpha =
-                GetLayeredWindowAttributes(tray, None, Some(&mut alpha), None).is_ok();
-            if (cur_ex & mask) != mask || !got_alpha || alpha != 0 {
-                SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | mask);
-                let lwa = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
-                log::info!(
-                    "Applied transparent Option A to Shell_TrayWnd (hwnd={:#x}, ex=0x{:X} -> 0x{:X}, lwa={:?})",
-                    raw,
-                    cur_ex,
-                    cur_ex | mask,
-                    lwa
-                );
-            }
+            apply_option_a_transparency(tray, "Shell_TrayWnd");
             if !IsWindowVisible(tray).as_bool() {
                 let _ = ShowWindow(tray, SW_SHOWNA);
             }
@@ -563,7 +819,8 @@ unsafe fn hide_native_taskbar_windows() -> bool {
         }
     }
 
-    tray_changed
+    let secondary_changed = unsafe { hide_secondary_tray_windows_locked(&mut tracked_secondary) };
+    (primary_changed, secondary_changed)
 }
 
 struct NotifyStats {

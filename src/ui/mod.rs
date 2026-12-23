@@ -135,6 +135,9 @@ pub struct IslandUiView {
     right_zone_width_log: Arc<Mutex<f32>>,
     /// Distance in logical dp from the bar pill's right edge to the exact center of `^`.
     tray_chevron_from_pill_right_log: Arc<Mutex<Option<f32>>>,
+    started_at: Instant,
+    topology_sig: crate::layout::DisplayTopologySignature,
+    relaunch_initiated: bool,
 }
 
 impl IslandUiView {
@@ -235,6 +238,9 @@ impl IslandUiView {
             last_compact_icons: false,
             right_zone_width_log: Arc::new(Mutex::new(266.0)),
             tray_chevron_from_pill_right_log: Arc::new(Mutex::new(None)),
+            started_at: Instant::now(),
+            topology_sig: crate::layout::DisplayTopologySignature::capture_current(),
+            relaunch_initiated: false,
         }
     }
 

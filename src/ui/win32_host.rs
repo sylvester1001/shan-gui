@@ -16,8 +16,9 @@ use windows::{
                 HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, PostMessageW,
                 RegisterWindowMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW,
                 SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOW_EX_STYLE,
-                WM_ENDSESSION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCRBUTTONUP,
-                WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST,
             },
         },
     },
@@ -235,6 +236,9 @@ unsafe extern "system" fn ui_subclass_proc(
             if wparam.0 != 0 {
                 crate::taskbar::shell::shell_bar::restore_native_taskbar();
             }
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            crate::layout::notify_display_topology_changed();
         }
         m if m == WM_APP_REGION_SYNC => {
             if let (Some(&frame), Some(mode)) = (

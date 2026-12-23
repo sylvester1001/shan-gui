@@ -10,7 +10,10 @@ use super::{
     settings,
 };
 use crate::{
-    layout::{BarLayout, ResolvedGeometry},
+    layout::{
+        BarLayout, DisplayTopologyChange, DisplayTopologySignature, ResolvedGeometry,
+        take_debounced_display_topology_change,
+    },
     taskbar::{
         hover_tip,
         menu::{take_bar_config_dirty, take_bar_menu_actions, wait_bar_config_dirty},
@@ -23,6 +26,9 @@ use crate::{
         },
     },
 };
+
+const DISPLAY_CHANGE_DEBOUNCE_MS: u64 = 350;
+const RELAUNCH_MIN_UPTIME: Duration = Duration::from_secs(3);
 
 impl IslandUiView {
     #[cfg(target_os = "windows")]
@@ -205,6 +211,9 @@ impl IslandUiView {
                             diag::ui_heartbeat(diag::UI_PHASE_IDLE);
                             return;
                         }
+                        if view.handle_pending_display_topology_change(cx) {
+                            return;
+                        }
                         // Internal Settings/menu changes wake `<1ms` via `spawn_config_wake_loop`;
                         // poll external config edits & Windows theme registry at 1Hz to avoid
                         // 6.7Hz filesystem + registry syscalls while idle.
@@ -302,6 +311,69 @@ impl IslandUiView {
             }
         })
         .detach();
+    }
+
+    fn handle_pending_display_topology_change(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.relaunch_initiated {
+            return true;
+        }
+        if !take_debounced_display_topology_change(DISPLAY_CHANGE_DEBOUNCE_MS) {
+            return false;
+        }
+
+        let next_sig = DisplayTopologySignature::capture_current();
+        match self.topology_sig.classify_change(&next_sig) {
+            DisplayTopologyChange::Unchanged => false,
+            DisplayTopologyChange::SecondaryOnly => {
+                log::info!(
+                    "[display] secondary monitor topology changed ({} -> {} secondary); syncing secondary trays",
+                    self.topology_sig.secondary_bounds.len(),
+                    next_sig.secondary_bounds.len()
+                );
+                self.topology_sig = next_sig;
+                crate::taskbar::shell::shell_bar::sync_secondary_trays();
+                false
+            }
+            DisplayTopologyChange::PrimaryChanged => {
+                if self.started_at.elapsed() < RELAUNCH_MIN_UPTIME {
+                    log::warn!(
+                        "[display] primary topology changed within {}s startup grace window; skipping self-relaunch to avoid relaunch loop",
+                        RELAUNCH_MIN_UPTIME.as_secs()
+                    );
+                    return false;
+                }
+                let exe = match std::env::current_exe() {
+                    Ok(exe) => exe,
+                    Err(err) => {
+                        log::error!(
+                            "[display] cannot resolve current_exe for display-change relaunch: {err}"
+                        );
+                        return false;
+                    }
+                };
+                log::info!(
+                    "[display] primary monitor changed ({:?} @ {}‰ -> {:?} @ {}‰); performing clean self-relaunch",
+                    self.topology_sig.primary_bounds,
+                    self.topology_sig.primary_scale_milli,
+                    next_sig.primary_bounds,
+                    next_sig.primary_scale_milli
+                );
+                self.relaunch_initiated = true;
+                hover_tip::hide_now();
+                preview::hide_now();
+                crate::taskbar::shell::tray_overflow::close_now();
+                crate::taskbar::shell::tray_host::shutdown_tray_host();
+                crate::taskbar::shell::tray_icon::shutdown_tray_icon();
+                crate::taskbar::shell::shell_bar::restore_native_taskbar();
+                if let Err(err) =
+                    crate::taskbar::shell::autostart::spawn_self_relaunch_with_exe(&exe)
+                {
+                    log::error!("[display] failed to spawn relaunch instance: {err:#}");
+                }
+                cx.quit();
+                true
+            }
+        }
     }
 
     pub(super) fn refresh_system_status(&mut self) -> bool {

@@ -13,17 +13,21 @@ use windows::{
         Foundation::{
             COLORREF, CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT, STILL_ACTIVE, WPARAM,
         },
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+            MonitorFromPoint, MonitorFromWindow,
+        },
         System::Threading::{
             GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
             PROCESS_QUERY_LIMITED_INFORMATION,
         },
         UI::WindowsAndMessaging::{
-            FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, SPI_SETWORKAREA,
-            SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW,
-            SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            ShowWindowAsync, SystemParametersInfoW, WM_SETTINGCHANGE, WS_EX_LAYERED,
+            FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
+            GetWindowRect, IsWindow, IsWindowVisible, LWA_ALPHA, MONITORINFOF_PRIMARY,
+            SPI_SETWORKAREA, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SendNotifyMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_SETTINGCHANGE, WS_EX_LAYERED,
             WS_EX_TRANSPARENT,
         },
     },
@@ -64,6 +68,18 @@ impl From<SavedRect> for PhysRect {
     }
 }
 
+/// Per-secondary-monitor native taskbar (`Shell_SecondaryTrayWnd`) state recorded during
+/// takeover so normal exit, crash recovery, and `--restore-taskbar` restore both the
+/// window style and the secondary monitor's original work area symmetrically.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondaryTrayState {
+    pub hwnd_raw: isize,
+    pub orig_exstyle: isize,
+    pub added_exstyle: u32,
+    pub monitor_rect: SavedRect,
+    pub orig_workarea: SavedRect,
+}
+
 /// Minimal state persisted while ShanGui owns the native taskbar so a hard termination
 /// can be healed cleanly on the next launch or via `--restore-taskbar`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +89,8 @@ pub struct TakeoverState {
     pub tray_hwnd: isize,
     pub added_ex_style: u32,
     pub orig_workarea: SavedRect,
+    #[serde(default)]
+    pub secondary_trays: Vec<SecondaryTrayState>,
 }
 
 /// Computes the exact subset of `WS_EX_LAYERED | WS_EX_TRANSPARENT` bits that ShanGui
@@ -214,6 +232,223 @@ fn derive_workarea_from_monitor_and_tray(
     }
 }
 
+/// Computes the target expanded work area for a secondary monitor whose native
+/// `Shell_SecondaryTrayWnd` is hidden. Returns `Some(monitor_rect)` only when expansion is
+/// actually needed so already-full monitors avoid redundant `SPI_SETWORKAREA` calls.
+pub(crate) fn compute_secondary_expanded_workarea(
+    monitor_rect: PhysRect,
+    current_workarea: PhysRect,
+) -> Option<PhysRect> {
+    if monitor_rect.right <= monitor_rect.left || monitor_rect.bottom <= monitor_rect.top {
+        return None;
+    }
+    (current_workarea != monitor_rect).then_some(monitor_rect)
+}
+
+/// Resolves the safe work area to restore on a secondary monitor. Keeps `orig_workarea`
+/// verbatim when the monitor bounds match `saved_monitor`; if the secondary monitor was
+/// resized or repositioned while hidden, derives a fresh work area from `current_monitor`
+/// minus `tray_rect`.
+pub(crate) fn resolve_secondary_restore_workarea(
+    saved_monitor: PhysRect,
+    orig_workarea: PhysRect,
+    current_monitor: PhysRect,
+    tray_rect: Option<PhysRect>,
+) -> PhysRect {
+    if saved_monitor == current_monitor {
+        resolve_safe_workarea(orig_workarea, current_monitor, tray_rect)
+    } else {
+        derive_workarea_from_monitor_and_tray(current_monitor, tray_rect)
+    }
+}
+
+const SECONDARY_TRAY_CLASS_UTF16: &[u16] = &[
+    b'S' as u16,
+    b'h' as u16,
+    b'e' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    b'_' as u16,
+    b'S' as u16,
+    b'e' as u16,
+    b'c' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b'y' as u16,
+    b'T' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'y' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+];
+
+/// Verifies that `hwnd` is a live `Shell_SecondaryTrayWnd` window without heap allocation
+/// so it is safe to call from both normal restore paths and the crash exception filter.
+pub(crate) unsafe fn is_secondary_tray_hwnd(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, &mut buf) as usize;
+        len == SECONDARY_TRAY_CLASS_UTF16.len() && buf[..len] == *SECONDARY_TRAY_CLASS_UTF16
+    }
+}
+
+/// Enumerates all top-level `Shell_SecondaryTrayWnd` windows currently owned by Explorer.
+pub(crate) unsafe fn enumerate_secondary_tray_hwnds() -> Vec<HWND> {
+    let mut trays = Vec::new();
+    let mut prev = HWND::default();
+    for _ in 0..64 {
+        let next = unsafe { FindWindowExW(None, Some(prev), w!("Shell_SecondaryTrayWnd"), None) };
+        match next {
+            Ok(hwnd) if !hwnd.is_invalid() && hwnd != prev => {
+                trays.push(hwnd);
+                prev = hwnd;
+            }
+            _ => break,
+        }
+    }
+    trays
+}
+
+/// Returns `(monitor_rect, work_area)` for the **non-primary** monitor hosting `hwnd`.
+/// Returns `None` if the monitor cannot be queried or resolves to the primary monitor.
+pub(crate) unsafe fn secondary_monitor_rects_for_hwnd(hwnd: HWND) -> Option<(PhysRect, PhysRect)> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        if (info.dwFlags & MONITORINFOF_PRIMARY) != 0 {
+            return None;
+        }
+        let mon = PhysRect {
+            left: info.rcMonitor.left,
+            top: info.rcMonitor.top,
+            right: info.rcMonitor.right,
+            bottom: info.rcMonitor.bottom,
+        };
+        let work = PhysRect {
+            left: info.rcWork.left,
+            top: info.rcWork.top,
+            right: info.rcWork.right,
+            bottom: info.rcWork.bottom,
+        };
+        Some((mon, work))
+    }
+}
+
+/// Restores all recorded secondary taskbar windows and their monitors' original work areas.
+/// Returns `true` if at least one secondary tray or secondary monitor work area was restored.
+pub(crate) unsafe fn restore_secondary_trays(entries: &[SecondaryTrayState]) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let live_trays = unsafe { enumerate_secondary_tray_hwnds() };
+    let live_monitors = crate::layout::enumerate_monitors();
+    let mut restored_any = false;
+
+    for entry in entries {
+        let saved_mon: PhysRect = entry.monitor_rect.into();
+        let orig_wa: PhysRect = entry.orig_workarea.into();
+
+        let matched_tray = live_trays
+            .iter()
+            .copied()
+            .find(|h| h.0 as isize == entry.hwnd_raw);
+        if let Some(tray) = matched_tray {
+            unsafe {
+                restore_tray_style(tray, entry.added_exstyle, false);
+            }
+            restored_any = true;
+        }
+
+        let current_mon = matched_tray
+            .and_then(|tray| unsafe { secondary_monitor_rects_for_hwnd(tray) }.map(|(m, _)| m))
+            .or_else(|| {
+                live_monitors
+                    .iter()
+                    .find(|m| !m.is_primary && m.bounds_phys == saved_mon)
+                    .map(|m| m.bounds_phys)
+            });
+
+        if let Some(cur_mon) = current_mon {
+            let tray_rect = matched_tray.and_then(tray_window_rect).or_else(|| {
+                live_trays.iter().copied().find_map(|h| {
+                    let (m, _) = unsafe { secondary_monitor_rects_for_hwnd(h) }?;
+                    (m == cur_mon).then(|| tray_window_rect(h)).flatten()
+                })
+            });
+            let safe_wa = resolve_secondary_restore_workarea(saved_mon, orig_wa, cur_mon, tray_rect);
+            unsafe {
+                apply_workarea_quiet(safe_wa);
+            }
+            restored_any = true;
+        }
+    }
+
+    restored_any
+}
+
+/// Fallback secondary-tray restoration for `--restore-taskbar` when no saved takeover state
+/// exists on disk. Only touches visible or click-through secondary trays so users who
+/// disabled secondary taskbars in Windows Settings are unaffected.
+pub(crate) unsafe fn restore_all_secondary_trays_fallback() -> bool {
+    let live_trays = unsafe { enumerate_secondary_tray_hwnds() };
+    let mut restored_any = false;
+    for tray in live_trays {
+        let should_restore = unsafe {
+            let ex = GetWindowLongPtrW(tray, GWL_EXSTYLE) as u32;
+            IsWindowVisible(tray).as_bool() || (ex & WS_EX_TRANSPARENT.0) != 0
+        };
+        if !should_restore {
+            continue;
+        }
+        unsafe {
+            restore_tray_style(tray, TAKEOVER_TRAY_EXSTYLE_MASK, false);
+            if let Some((mon_rect, _)) = secondary_monitor_rects_for_hwnd(tray) {
+                let safe_wa =
+                    derive_workarea_from_monitor_and_tray(mon_rect, tray_window_rect(tray));
+                apply_workarea_quiet(safe_wa);
+            }
+        }
+        restored_any = true;
+    }
+    restored_any
+}
+
+/// Broadcasts a single asynchronous `WM_SETTINGCHANGE(SPI_SETWORKAREA)` so maximized windows
+/// across all monitors re-layout after work-area changes. Lock-free and allocation-free.
+pub(crate) unsafe fn broadcast_workarea_change() {
+    unsafe {
+        let _ = SendNotifyMessageW(
+            HWND(-1isize as *mut _), // HWND_BROADCAST
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETWORKAREA.0 as usize),
+            LPARAM(0),
+        );
+    }
+}
+
 pub(crate) fn primary_monitor_rect() -> Option<PhysRect> {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -283,15 +518,13 @@ pub(crate) fn clear_state() {
     }
 }
 
-/// Restores `Shell_TrayWnd` opacity and removes only the extended style bits ShanGui added.
-///
-/// Order matters: `SetLayeredWindowAttributes(alpha = 255)` MUST run before stripping
-/// `WS_EX_LAYERED` so the window is guaranteed opaque even when Explorer originally owned
-/// `WS_EX_LAYERED`.
-///
-/// When `async_ops` is `true` (used from the unhandled-exception filter), all cross-process
-/// window operations are strictly asynchronous, lock-free, and allocation-free.
-pub(crate) unsafe fn restore_tray_style(tray: HWND, added_ex_style: u32, async_ops: bool) {
+/// Restores opacity and removes only the extended style bits ShanGui added without altering
+/// the window's visibility state (`SW_SHOW`/`SW_HIDE`).
+pub(crate) unsafe fn clear_tray_transparency_style(
+    tray: HWND,
+    added_ex_style: u32,
+    async_ops: bool,
+) {
     if tray.is_invalid() {
         return;
     }
@@ -313,6 +546,23 @@ pub(crate) unsafe fn restore_tray_style(tray: HWND, added_ex_style: u32, async_o
             flags |= SWP_ASYNCWINDOWPOS;
         }
         let _ = SetWindowPos(tray, None, 0, 0, 0, 0, flags);
+    }
+}
+
+/// Restores `Shell_TrayWnd` opacity and removes only the extended style bits ShanGui added.
+///
+/// Order matters: `SetLayeredWindowAttributes(alpha = 255)` MUST run before stripping
+/// `WS_EX_LAYERED` so the window is guaranteed opaque even when Explorer originally owned
+/// `WS_EX_LAYERED`.
+///
+/// When `async_ops` is `true` (used from the unhandled-exception filter), all cross-process
+/// window operations are strictly asynchronous, lock-free, and allocation-free.
+pub(crate) unsafe fn restore_tray_style(tray: HWND, added_ex_style: u32, async_ops: bool) {
+    if tray.is_invalid() {
+        return;
+    }
+    unsafe {
+        clear_tray_transparency_style(tray, added_ex_style, async_ops);
         if async_ops {
             let _ = ShowWindowAsync(tray, SW_SHOWNA);
         } else {
@@ -360,12 +610,7 @@ pub(crate) unsafe fn apply_workarea_quiet(area: PhysRect) {
 pub(crate) unsafe fn restore_workarea_and_broadcast(area: PhysRect) {
     unsafe {
         apply_workarea_quiet(area);
-        let _ = SendNotifyMessageW(
-            HWND(-1isize as *mut _), // HWND_BROADCAST
-            WM_SETTINGCHANGE,
-            WPARAM(SPI_SETWORKAREA.0 as usize),
-            LPARAM(0),
-        );
+        broadcast_workarea_change();
     }
 }
 
@@ -406,6 +651,7 @@ pub fn restore_if_stale_owner_exited() -> bool {
             }
         }
         restore_system_tray_window(false);
+        let _ = restore_secondary_trays(&state.secondary_trays);
 
         let orig: PhysRect = state.orig_workarea.into();
         let safe_wa = match primary_monitor_rect() {
@@ -427,18 +673,21 @@ pub fn run_cli_restore_taskbar() {
     }
 
     // Fallback when no stale state file exists: remove click-through transparency on the
-    // current tray window and derive a clean work area from the primary monitor & tray rect.
+    // current tray windows and derive clean work areas from each monitor & tray rect.
     unsafe {
         let current_tray = super::tray_host::find_native_shell_tray_hwnd();
         if let Some(tray) = current_tray {
             restore_tray_style(tray, TAKEOVER_TRAY_EXSTYLE_MASK, false);
         }
         restore_system_tray_window(false);
+        let restored_secondary = restore_all_secondary_trays_fallback();
 
         if let Some(mon) = primary_monitor_rect() {
             let safe_wa =
                 derive_workarea_from_monitor_and_tray(mon, current_tray.and_then(tray_window_rect));
             restore_workarea_and_broadcast(safe_wa);
+        } else if restored_secondary {
+            broadcast_workarea_change();
         }
     }
     clear_state();
@@ -563,11 +812,149 @@ mod tests {
                 right: 3840,
                 bottom: 1368,
             },
+            secondary_trays: vec![SecondaryTrayState {
+                hwnd_raw: 0x20080,
+                orig_exstyle: WS_EX_LAYERED.0 as isize,
+                added_exstyle: WS_EX_TRANSPARENT.0,
+                monitor_rect: SavedRect {
+                    left: 3840,
+                    top: 0,
+                    right: 5760,
+                    bottom: 1080,
+                },
+                orig_workarea: SavedRect {
+                    left: 3840,
+                    top: 0,
+                    right: 5760,
+                    bottom: 1032,
+                },
+            }],
         };
         save_state_to(&path, &state).unwrap();
         assert_eq!(load_state_from(&path), Some(state));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn takeover_state_deserializes_legacy_toml_without_secondary_trays() {
+        let legacy_toml = r#"
+owner_pid = 9001
+owner_start_time_100ns = 133456789000000000
+tray_hwnd = 65600
+added_ex_style = 32
+
+[orig_workarea]
+left = 0
+top = 0
+right = 1920
+bottom = 1032
+"#;
+        let parsed: TakeoverState = toml::from_str(legacy_toml).expect("legacy TOML must parse");
+        assert_eq!(parsed.owner_pid, 9001);
+        assert_eq!(parsed.tray_hwnd, 65600);
+        assert!(parsed.secondary_trays.is_empty());
+        assert_eq!(
+            parsed.orig_workarea,
+            SavedRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            }
+        );
+    }
+
+    #[test]
+    fn secondary_workarea_expansion_and_restoration_logic() {
+        let sec_mon = PhysRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let sec_wa = PhysRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+        };
+        let sec_tray = PhysRect {
+            left: 1920,
+            top: 1032,
+            right: 3840,
+            bottom: 1080,
+        };
+
+        // Needs expansion when secondary taskbar reserved 48px at bottom
+        assert_eq!(
+            compute_secondary_expanded_workarea(sec_mon, sec_wa),
+            Some(sec_mon)
+        );
+        // No-op when already expanded to full monitor bounds
+        assert_eq!(compute_secondary_expanded_workarea(sec_mon, sec_mon), None);
+
+        // Unchanged secondary monitor restores exact original work area
+        assert_eq!(
+            resolve_secondary_restore_workarea(sec_mon, sec_wa, sec_mon, Some(sec_tray)),
+            sec_wa
+        );
+
+        // Negative-origin left secondary monitor restores cleanly
+        let left_mon = PhysRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let left_wa = PhysRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1032,
+        };
+        let left_tray = PhysRect {
+            left: -1920,
+            top: 1032,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(
+            compute_secondary_expanded_workarea(left_mon, left_wa),
+            Some(left_mon)
+        );
+        assert_eq!(
+            resolve_secondary_restore_workarea(left_mon, left_wa, left_mon, Some(left_tray)),
+            left_wa
+        );
+
+        // Secondary monitor resized from 1080p -> 1440p while hidden -> derives fresh work area
+        let sec_mon_1440 = PhysRect {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let sec_tray_1440 = PhysRect {
+            left: 1920,
+            top: 1380,
+            right: 4480,
+            bottom: 1440,
+        };
+        assert_eq!(
+            resolve_secondary_restore_workarea(
+                sec_mon,
+                sec_wa,
+                sec_mon_1440,
+                Some(sec_tray_1440)
+            ),
+            PhysRect {
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1380,
+            }
+        );
     }
 
     #[test]

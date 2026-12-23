@@ -12,7 +12,7 @@ use windows::{
                 REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
                 RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
             },
-            Threading::CreateMutexW,
+            Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         },
     },
     core::{PCWSTR, w},
@@ -21,6 +21,7 @@ use windows::{
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\ShanGui.SingleInstance");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("ShanGui");
+const RELAUNCH_WAIT_PID_TIMEOUT_MS: u32 = 4_000;
 
 /// Holds the process-wide single-instance mutex handle for the lifetime of `main()`.
 pub struct SingleInstanceGuard(HANDLE);
@@ -48,6 +49,60 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         }
         Some(SingleInstanceGuard(handle))
     }
+}
+
+pub(crate) fn parse_wait_pid_from_args<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
+        if arg == "--wait-pid" {
+            let pid_str = iter.next()?;
+            return pid_str.as_ref().parse::<u32>().ok().filter(|&pid| pid != 0);
+        }
+        if let Some(pid_str) = arg.strip_prefix("--wait-pid=") {
+            return pid_str.parse::<u32>().ok().filter(|&pid| pid != 0);
+        }
+    }
+    None
+}
+
+/// When launched with `--wait-pid <pid>` during a clean display-change self-relaunch,
+/// waits up to 4 seconds for the exiting parent process to terminate and release its
+/// single-instance mutex before this instance acquires `acquire_single_instance()`.
+pub fn wait_for_relaunch_parent_if_requested() {
+    let Some(pid) = parse_wait_pid_from_args(std::env::args()) else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+    log::info!(
+        "[relaunch] waiting up to {}ms for previous ShanGui pid={} to exit",
+        RELAUNCH_WAIT_PID_TIMEOUT_MS,
+        pid
+    );
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, RELAUNCH_WAIT_PID_TIMEOUT_MS);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Spawns a fresh instance of `exe` passing `--wait-pid <own_pid>` so the new process
+/// waits for this instance to finish exiting before taking over the single-instance mutex.
+pub fn spawn_self_relaunch_with_exe(exe: &Path) -> Result<()> {
+    let own_pid = std::process::id();
+    std::process::Command::new(exe)
+        .arg("--wait-pid")
+        .arg(own_pid.to_string())
+        .spawn()
+        .with_context(|| format!("spawn relaunch executable {:?}", exe))?;
+    Ok(())
 }
 
 pub(crate) fn format_autostart_command(exe_path: &Path) -> String {
@@ -213,5 +268,23 @@ mod tests {
         let encoded = encode_utf16_nul("ShanGui");
         assert_eq!(encoded.last(), Some(&0));
         assert_eq!(encoded.len(), 8);
+    }
+
+    #[test]
+    fn parse_wait_pid_supports_separate_and_equals_forms() {
+        assert_eq!(
+            parse_wait_pid_from_args(["ShanGui.exe", "--wait-pid", "12345"]),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_wait_pid_from_args(["ShanGui.exe", "--wait-pid=67890"]),
+            Some(67890)
+        );
+        assert_eq!(parse_wait_pid_from_args(["ShanGui.exe", "--wait-pid", "0"]), None);
+        assert_eq!(
+            parse_wait_pid_from_args(["ShanGui.exe", "--wait-pid", "not-a-pid"]),
+            None
+        );
+        assert_eq!(parse_wait_pid_from_args(["ShanGui.exe"]), None);
     }
 }

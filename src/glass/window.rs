@@ -38,6 +38,7 @@ unsafe extern "system" fn glass_wndproc(
             }
             WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
                 super::control::notify_session_unlock();
+                crate::layout::notify_display_topology_changed();
             }
             _ => {}
         },
@@ -48,11 +49,13 @@ unsafe extern "system" fn glass_wndproc(
             }
             PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                 super::control::notify_session_unlock();
+                crate::layout::notify_display_topology_changed();
             }
             _ => {}
         },
         WM_DISPLAYCHANGE => {
             super::control::notify_desktop_switch();
+            crate::layout::notify_display_topology_changed();
         }
         _ => {}
     }

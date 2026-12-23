@@ -57,6 +57,8 @@ fn main() {
 
     enable_per_monitor_dpi_v2();
 
+    taskbar::shell::autostart::wait_for_relaunch_parent_if_requested();
+
     // Prevent multiple ShanGui taskbar instances from fighting over takeover/workarea.
     let Some(_single_instance) = taskbar::shell::autostart::acquire_single_instance() else {
         log::info!("Another ShanGui instance is already running; exiting.");
