@@ -127,6 +127,7 @@ pub struct IslandUiView {
     was_dock_mode: bool,
     dock_wave: DockWaveState,
     wave_hit_x_span: (f32, f32),
+    wave_overflow_hit_logical: Option<(f32, f32, f32, f32)>,
     last_wave_input: Option<WaveLayoutInput>,
     menu_pinned_wave_x: Option<f32>,
     icon_press: Option<IconPressAnim>,
@@ -227,6 +228,7 @@ impl IslandUiView {
             was_dock_mode: initial_dock_mode,
             dock_wave: DockWaveState::new(),
             wave_hit_x_span: (0.0, 0.0),
+            wave_overflow_hit_logical: None,
             last_wave_input: None,
             menu_pinned_wave_x: None,
             icon_press: None,
@@ -497,21 +499,12 @@ impl IslandUiView {
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                 let scale = self.scale_factor.max(1.0);
-                let (x_min, x_max) = self.wave_hit_x_span;
-                let left_phys = self.bar_left_phys + (x_min * scale).floor() as i32;
-                let right_phys = self.bar_left_phys + (x_max * scale).ceil() as i32;
-                let bottom_phys =
-                    self.bar_top_phys + (self.bar_height * scale).ceil() as i32 + 2;
-                let in_glass_band = x_max > x_min
-                    && pt.x >= left_phys
-                    && pt.x <= right_phys
-                    && pt.y >= self.bar_top_phys
-                    && pt.y <= bottom_phys;
-                let in_overflow_head = crate::glass::bridge::bar_overflow_hit_rect_phys()
-                    .is_some_and(|r| {
-                        pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
-                    });
-                if !in_glass_band && !in_overflow_head {
+                let ui_top_phys = self.bar_top_phys - self.overflow_top_phys;
+                let logical_pos = point(
+                    px((pt.x - self.bar_left_phys) as f32 / scale),
+                    px((pt.y - ui_top_phys) as f32 / scale),
+                );
+                if !self.is_point_in_wave_band(logical_pos) {
                     return self.dock_wave.clear_hover();
                 }
             }
@@ -520,14 +513,14 @@ impl IslandUiView {
     }
 
     pub(super) fn is_point_in_wave_band(&self, pos: gpui::Point<gpui::Pixels>) -> bool {
-        let px_x = f32::from(pos.x);
-        let px_y = f32::from(pos.y);
-        let (x_min, x_max) = self.wave_hit_x_span;
-        x_max > x_min
-            && px_y >= 0.0
-            && px_y <= self.overflow_top_logical + self.bar_height + 2.0
-            && px_x >= x_min
-            && px_x <= x_max
+        point_in_wave_hit_area(
+            f32::from(pos.x),
+            f32::from(pos.y),
+            self.wave_hit_x_span,
+            self.overflow_top_logical,
+            self.bar_height,
+            self.wave_overflow_hit_logical,
+        )
     }
 
     pub(super) fn wave_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1017,7 +1010,6 @@ impl Render for IslandUiView {
 
         let mut wave_animating = false;
         let mut live_bar_w = resting_bar_w;
-        let mut overflow_hit_phys: Option<PhysRect> = None;
         let floating_overlay;
 
         if wave_mode {
@@ -1074,7 +1066,6 @@ impl Render for IslandUiView {
             let glass_slot_bottom = glass_slot_top + side;
             let indicator_bottom_y = glass_slot_bottom + 2.0;
             let scale = self.scale_factor.max(1.0);
-            let ui_top_phys = self.bar_top_phys - self.overflow_top_phys;
             let mut overflow_union: Option<(f32, f32, f32, f32)> = None;
 
             let build_wave_box = |idx: usize, base_icon_dp: f32, press_scale: f32| -> WaveSlotBox {
@@ -1194,14 +1185,7 @@ impl Render for IslandUiView {
                     .collect();
             }
 
-            if let Some((ul, ut, ur, ub)) = overflow_union {
-                overflow_hit_phys = Some(PhysRect {
-                    left: self.bar_left_phys + (ul * scale).floor() as i32,
-                    top: ui_top_phys + (ut * scale).floor() as i32,
-                    right: self.bar_left_phys + (ur * scale).ceil() as i32,
-                    bottom: ui_top_phys + (ub * scale).ceil() as i32,
-                });
-            }
+            self.wave_overflow_hit_logical = overflow_union;
 
             let wave_badges = track.wave_badges;
             let wave_icons_canvas = canvas(
@@ -1322,6 +1306,7 @@ impl Render for IslandUiView {
         } else {
             self.dock_wave.clear_hover();
             self.wave_hit_x_span = (0.0, 0.0);
+            self.wave_overflow_hit_logical = None;
             self.last_wave_input = None;
 
             let system_els: Vec<_> = system_items
@@ -1547,7 +1532,7 @@ impl Render for IslandUiView {
             || dock_width_animating
             || tray_part_animating
             || (wave_mode && self.dock_wave.gain() > 0.01)
-            || overflow_hit_phys.is_some()
+            || self.wave_overflow_hit_logical.is_some()
             || self.drag.is_some()
             || self.drag_motion.is_animating(anim_now, self.scale_factor);
         let ui_region_mode = if region_expanded {
@@ -1565,7 +1550,6 @@ impl Render for IslandUiView {
                 move |_, (), window, _| {
                     install_track_pointer(entity.clone(), window);
                     crate::glass::bridge::publish_bar_pill_geometry(pill_publish.0);
-                    crate::glass::bridge::publish_bar_overflow_hit_rect(overflow_hit_phys);
                     #[cfg(windows)]
                     win32_host::sync_ui_window_region(ui_region_mode);
                     if let Some(theme) = pending_theme {
@@ -1576,5 +1560,56 @@ impl Render for IslandUiView {
             .absolute()
             .size_full(),
         )
+    }
+}
+
+/// Unified hit predicate shared conceptually with `reconcile_wave_cursor_bounds`:
+/// accepts pointers inside the resting glass bar band OR inside the protruding head bounds of
+/// currently magnified icons, while rejecting empty headroom air above unmagnified icons so
+/// dismissing a menu at A by clicking empty space above Z collapses A cleanly in place without
+/// jumping to Z or fighting `reconcile_wave_cursor_bounds`.
+fn point_in_wave_hit_area(
+    px_x: f32,
+    px_y: f32,
+    wave_hit_x_span: (f32, f32),
+    glass_top: f32,
+    bar_height: f32,
+    overflow_hit: Option<(f32, f32, f32, f32)>,
+) -> bool {
+    let (x_min, x_max) = wave_hit_x_span;
+    let in_glass_band = x_max > x_min
+        && px_y >= glass_top
+        && px_y <= glass_top + bar_height + 2.0
+        && px_x >= x_min
+        && px_x <= x_max;
+    let in_overflow_head = overflow_hit
+        .is_some_and(|(l, t, r, b)| px_x >= l && px_x <= r && px_y >= t && px_y <= b);
+    in_glass_band || in_overflow_head
+}
+
+#[cfg(test)]
+mod tests {
+    use super::point_in_wave_hit_area;
+
+    #[test]
+    fn wave_hit_area_rejects_empty_headroom_above_unmagnified_icons() {
+        let span = (400.0, 1400.0);
+        let glass_top = 42.0;
+        let bar_h = 60.0;
+        // Icon A around x=520 is magnified and protrudes into headroom y=[10..43].
+        let overflow_a = Some((460.0, 10.0, 580.0, 43.0));
+
+        // Inside the glass bar at A or Z -> hit.
+        assert!(point_in_wave_hit_area(520.0, 72.0, span, glass_top, bar_h, overflow_a));
+        assert!(point_in_wave_hit_area(1250.0, 72.0, span, glass_top, bar_h, overflow_a));
+
+        // Inside the magnified icon A's protruding head -> hit.
+        assert!(point_in_wave_hit_area(520.0, 20.0, span, glass_top, bar_h, overflow_a));
+
+        // Empty headroom air above unmagnified icon Z (x=1250, y=20) -> NOT a hit!
+        assert!(!point_in_wave_hit_area(1250.0, 20.0, span, glass_top, bar_h, overflow_a));
+
+        // Empty headroom air above A when nothing is magnified -> NOT a hit!
+        assert!(!point_in_wave_hit_area(520.0, 20.0, span, glass_top, bar_h, None));
     }
 }

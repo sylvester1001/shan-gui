@@ -4,7 +4,7 @@
 //! `signal_menu` wakes the capture wait so a fade does not sit behind the
 //! idle timeout.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::{
@@ -22,12 +22,6 @@ static BAR_THEME: AtomicU8 = AtomicU8::new(GlassThemeKind::DarkSmoked as u8);
 static MENU_FONT_PACKED: AtomicU32 = AtomicU32::new(400u32 << 16);
 /// Active glass bar width in physical pixels (`0` bits = full `bar_rect.width()`).
 static BAR_WIDTH_PHYS: AtomicU32 = AtomicU32::new(0);
-/// Whether any magnified icon is currently protruding into `ui_hwnd`'s top overflow band.
-static BAR_OVERFLOW_HIT_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Packed physical screen X span `(left << 32) | right` of the live protruding icon head rect.
-static BAR_OVERFLOW_HIT_X: AtomicU64 = AtomicU64::new(0);
-/// Packed physical screen Y span `(top << 32) | bottom` of the live protruding icon head rect.
-static BAR_OVERFLOW_HIT_Y: AtomicU64 = AtomicU64::new(0);
 /// Pending WGC dirty-rect self-echo budget bumped whenever GPUI renders `ui_hwnd`.
 static UI_PRESENT_ECHO: AtomicU8 = AtomicU8::new(0);
 
@@ -106,41 +100,6 @@ pub fn current_bar_width_phys(full_width_phys: f32) -> f32 {
     } else {
         f32::from_bits(bits).clamp(120.0, full_width_phys)
     }
-}
-
-/// Publishes the tight physical screen bounding box of currently protruding magnified icon heads
-/// inside `ui_hwnd`'s top overflow band (used by wave cursor bounds reconciliation).
-pub fn publish_bar_overflow_hit_rect(rect: Option<PhysRect>) {
-    match rect {
-        Some(r) if r.right > r.left && r.bottom > r.top => {
-            let x = ((r.left as u32 as u64) << 32) | (r.right as u32 as u64);
-            let y = ((r.top as u32 as u64) << 32) | (r.bottom as u32 as u64);
-            BAR_OVERFLOW_HIT_X.store(x, Ordering::Release);
-            BAR_OVERFLOW_HIT_Y.store(y, Ordering::Release);
-            BAR_OVERFLOW_HIT_ACTIVE.store(true, Ordering::Release);
-        }
-        _ => {
-            BAR_OVERFLOW_HIT_ACTIVE.store(false, Ordering::Release);
-        }
-    }
-}
-
-pub fn bar_overflow_hit_rect_phys() -> Option<PhysRect> {
-    if !BAR_OVERFLOW_HIT_ACTIVE.load(Ordering::Acquire) {
-        return None;
-    }
-    let x = BAR_OVERFLOW_HIT_X.load(Ordering::Acquire);
-    let y = BAR_OVERFLOW_HIT_Y.load(Ordering::Acquire);
-    let left = (x >> 32) as u32 as i32;
-    let right = (x & 0xffff_ffff) as u32 as i32;
-    let top = (y >> 32) as u32 as i32;
-    let bottom = (y & 0xffff_ffff) as u32 as i32;
-    (right > left && bottom > top).then_some(PhysRect {
-        left,
-        top,
-        right,
-        bottom,
-    })
 }
 
 /// Records that GPUI is presenting a frame to `ui_hwnd` so WGC can recognize and drop
