@@ -1002,7 +1002,7 @@ impl Render for IslandUiView {
                             anchor.bar_top
                         )
                     });
-                    request_bar_settings_menu(view.sys_status.takeover_active, anchor, look);
+                    request_bar_settings_menu(anchor, look);
                 }),
             );
 

@@ -563,7 +563,11 @@ pub fn signal_menu() {
 }
 
 pub fn is_closing_for(generation: u64) -> bool {
-    let bridge = lock();
+    is_closing_for_slot(PlateSlot::Primary, generation)
+}
+
+pub fn is_closing_for_slot(slot: PlateSlot, generation: u64) -> bool {
+    let bridge = lock_slot(slot);
     bridge.generation != generation || bridge.closing
 }
 

@@ -1,4 +1,5 @@
-//! Empty-bar right-click menu (settings, native taskbar takeover, quit).
+//! Empty-bar right-click menu (Task Manager & Taskbar Settings, matching Windows 11)
+//! and ShanGui's tray icon menu (Settings, native taskbar toggle, Quit).
 
 use std::future::Future;
 use std::sync::{
@@ -9,6 +10,7 @@ use std::task::{Poll, Waker};
 
 use super::host;
 use super::model::GlassRow;
+use super::start_menu;
 use crate::taskbar::popup::MenuAnchor;
 use crate::theme::MenuLook;
 
@@ -21,6 +23,7 @@ static BAR_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 const CMD_OPEN_SETTINGS: usize = 1;
 const CMD_TOGGLE_TAKEOVER: usize = 2;
 const CMD_QUIT_BAR: usize = 3;
+const CMD_TASK_MANAGER: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BarMenuActions {
@@ -68,7 +71,16 @@ pub fn take_bar_menu_actions() -> BarMenuActions {
     }
 }
 
-fn bar_menu_rows(takeover_active: bool) -> Vec<GlassRow> {
+/// Empty-bar right-click menu matching native Windows 11 (Task Manager + Taskbar Settings).
+fn bar_menu_rows() -> Vec<GlassRow> {
+    vec![
+        GlassRow::item(CMD_TASK_MANAGER, "任务管理器", true, false),
+        GlassRow::item(CMD_OPEN_SETTINGS, "任务栏设置", true, false),
+    ]
+}
+
+/// ShanGui tray icon right-click menu (Settings, native taskbar toggle, Quit).
+fn tray_menu_rows(takeover_active: bool) -> Vec<GlassRow> {
     let takeover_label = if takeover_active {
         "切换显示原生任务栏"
     } else {
@@ -78,12 +90,13 @@ fn bar_menu_rows(takeover_active: bool) -> Vec<GlassRow> {
         GlassRow::item(CMD_OPEN_SETTINGS, "任务栏设置", true, false),
         GlassRow::separator(),
         GlassRow::item(CMD_TOGGLE_TAKEOVER, takeover_label, true, false),
-        GlassRow::item(CMD_QUIT_BAR, "退出任务栏", true, false),
+        GlassRow::item(CMD_QUIT_BAR, "退出山鬼", true, false),
     ]
 }
 
 fn dispatch_bar_menu_command(cmd: usize) {
     match cmd {
+        CMD_TASK_MANAGER => start_menu::open_task_manager(),
         CMD_OPEN_SETTINGS => BAR_OPEN_SETTINGS_REQUESTED.store(true, Ordering::Release),
         CMD_TOGGLE_TAKEOVER => BAR_TOGGLE_TAKEOVER_REQUESTED.store(true, Ordering::Release),
         CMD_QUIT_BAR => BAR_QUIT_REQUESTED.store(true, Ordering::Release),
@@ -92,9 +105,31 @@ fn dispatch_bar_menu_command(cmd: usize) {
 }
 
 /// Shows the Liquid Glass context menu when right-clicking an empty area of the bar.
-pub fn request_bar_settings_menu(takeover_active: bool, anchor: MenuAnchor, look: MenuLook) {
-    let rows = bar_menu_rows(takeover_active);
+pub fn request_bar_settings_menu(anchor: MenuAnchor, look: MenuLook) {
+    let rows = bar_menu_rows();
     host::open_glass_menu(rows, anchor, look, dispatch_bar_menu_command);
+}
+
+/// Shows ShanGui's tray icon context menu on `PlateSlot::Primary` (when invoked from the
+/// main taskbar or Windows native tray).
+pub fn request_tray_icon_menu(takeover_active: bool, anchor: MenuAnchor, look: MenuLook) {
+    let rows = tray_menu_rows(takeover_active);
+    host::open_glass_menu(rows, anchor, look, dispatch_bar_menu_command);
+}
+
+/// Shows ShanGui's tray icon context menu on `PlateSlot::Secondary` while keeping the
+/// `^` tray overflow grid open on `PlateSlot::Primary`.
+pub fn request_tray_icon_menu_attached(
+    takeover_active: bool,
+    anchor: MenuAnchor,
+    look: MenuLook,
+    shared_token: u64,
+) {
+    let rows = tray_menu_rows(takeover_active);
+    host::open_glass_menu_attached(rows, anchor, look, shared_token, |cmd| {
+        crate::taskbar::shell::tray_overflow::close_now();
+        dispatch_bar_menu_command(cmd);
+    });
 }
 
 #[cfg(test)]
@@ -102,15 +137,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bar_menu_rows_switch_takeover_label() {
-        let active_rows = bar_menu_rows(true);
+    fn empty_bar_menu_matches_native_win11_items() {
+        let rows = bar_menu_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "任务管理器");
+        assert_eq!(rows[1].label, "任务栏设置");
+    }
+
+    #[test]
+    fn tray_menu_rows_switch_takeover_label() {
+        let active_rows = tray_menu_rows(true);
         assert_eq!(active_rows.len(), 4);
         assert_eq!(active_rows[0].label, "任务栏设置");
         assert!(active_rows[1].separator);
         assert_eq!(active_rows[2].label, "切换显示原生任务栏");
-        assert_eq!(active_rows[3].label, "退出任务栏");
+        assert_eq!(active_rows[3].label, "退出山鬼");
 
-        let inactive_rows = bar_menu_rows(false);
+        let inactive_rows = tray_menu_rows(false);
         assert_eq!(inactive_rows[2].label, "接管并隐藏原生任务栏");
     }
 

@@ -151,6 +151,10 @@ fn shell_execute(verb: PCWSTR, target: &str, args: Option<&str>) -> bool {
     (res.0 as isize) > 32
 }
 
+pub(super) fn open_task_manager() {
+    shell_open("taskmgr.exe", None);
+}
+
 fn shell_open(target: &str, args: Option<&str>) {
     if !shell_execute(w!("open"), target, args) {
         log::warn!("[start_menu] ShellExecuteW open failed for {target:?}");

@@ -43,7 +43,7 @@ use windows::{
 use crate::{
     glass::bridge,
     layout::PhysRect,
-    taskbar::{menu::request_bar_settings_menu, popup::MenuAnchor},
+    taskbar::{menu::request_tray_icon_menu, popup::MenuAnchor},
 };
 
 const TRAY_ICON_UID: u32 = 1;
@@ -312,7 +312,7 @@ fn open_tray_liquid_menu(tray_hwnd: HWND) {
         bar_top: pt.y,
         scale,
     };
-    request_bar_settings_menu(takeover_active, anchor, look);
+    request_tray_icon_menu(takeover_active, anchor, look);
 }
 
 fn monitor_scale_at(pt: POINT) -> f32 {

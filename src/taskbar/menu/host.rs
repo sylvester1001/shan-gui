@@ -59,6 +59,19 @@ const SUBMENU_GAP_LOGICAL: f32 = 6.0;
 
 static HOST_HWND: OnceLock<isize> = OnceLock::new();
 static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
+static SECONDARY_MENU_RECT: Mutex<Option<PhysRect>> = Mutex::new(None);
+
+fn set_secondary_rect(rect: Option<PhysRect>) {
+    if let Ok(mut guard) = SECONDARY_MENU_RECT.lock() {
+        *guard = rect;
+    }
+}
+
+/// Returns the screen rect of a menu currently displayed on `PlateSlot::Secondary`
+/// (e.g. ShanGui's tray context menu attached to an open `^` tray overflow panel).
+pub(crate) fn active_secondary_rect() -> Option<PhysRect> {
+    SECONDARY_MENU_RECT.lock().ok().and_then(|guard| *guard)
+}
 
 type LazyMenuBuilder =
     Box<dyn FnOnce() -> (Vec<GlassRow>, Box<dyn FnOnce(usize) + Send>) + Send + 'static>;
@@ -73,6 +86,8 @@ enum OpenPayload {
 
 struct OpenRequest {
     token: u64,
+    owns_token: bool,
+    plate_slot: bridge::PlateSlot,
     anchor: MenuAnchor,
     look: MenuLook,
     payload: OpenPayload,
@@ -94,6 +109,7 @@ impl Drop for ActiveSubmenu {
 
 struct ActiveMenu {
     hwnd: HWND,
+    owns_token: bool,
     state: MenuState,
     work_area: PhysRect,
     pending_sub_row: Option<usize>,
@@ -103,10 +119,15 @@ struct ActiveMenu {
 impl Drop for ActiveMenu {
     fn drop(&mut self) {
         self.sub = None;
-        if self.state.generation != 0 {
-            bridge::publish_close_if_gen(self.state.generation);
+        if self.state.plate_slot == bridge::PlateSlot::Secondary {
+            set_secondary_rect(None);
         }
-        release_menu_token(self.state.token);
+        if self.state.generation != 0 {
+            bridge::publish_close_if_gen_in(self.state.plate_slot, self.state.generation);
+        }
+        if self.owns_token {
+            release_menu_token(self.state.token);
+        }
     }
 }
 
@@ -304,6 +325,34 @@ pub(super) fn open_glass_menu<F>(
     );
 }
 
+/// Opens a Liquid Glass menu on `PlateSlot::Secondary` sharing an existing popup owner's
+/// menu token (e.g. `^` tray overflow on `Primary`) so the parent glass panel stays open.
+pub(super) fn open_glass_menu_attached<F>(
+    rows: Vec<GlassRow>,
+    anchor: MenuAnchor,
+    look: MenuLook,
+    shared_token: u64,
+    on_select: F,
+) where
+    F: FnOnce(usize) + Send + 'static,
+{
+    if !rows.iter().any(|row| !row.separator && !row.header) {
+        diag::trace("glass_menu", || "skip attached open: no enabled/item rows");
+        return;
+    }
+    enqueue_open_request_with_slot(
+        shared_token,
+        false,
+        bridge::PlateSlot::Secondary,
+        anchor,
+        look,
+        OpenPayload::Ready {
+            rows,
+            on_select: Box::new(on_select),
+        },
+    );
+}
+
 /// Opens a glass menu whose rows (such as Windows Jump List entries) are resolved
 /// asynchronously on `glass-menu-host` so the GPUI UI thread never blocks on COM/file I/O.
 pub(super) fn open_glass_menu_lazy<F>(anchor: MenuAnchor, look: MenuLook, build: F)
@@ -315,31 +364,48 @@ where
 
 fn enqueue_open_request(anchor: MenuAnchor, look: MenuLook, payload: OpenPayload) {
     let token = claim_menu_token();
+    enqueue_open_request_with_slot(token, true, bridge::PlateSlot::Primary, anchor, look, payload);
+}
+
+fn enqueue_open_request_with_slot(
+    token: u64,
+    owns_token: bool,
+    plate_slot: bridge::PlateSlot,
+    anchor: MenuAnchor,
+    look: MenuLook,
+    payload: OpenPayload,
+) {
     diag::trace("glass_menu", || {
         format!(
-            "request token={token} bar_top={} fs_hidden={}",
+            "request token={token} slot={plate_slot:?} bar_top={} fs_hidden={}",
             anchor.bar_top,
             crate::taskbar::fullscreen::is_fullscreen_hidden()
         )
     });
     let Some(host) = ensure_host_hwnd() else {
         diag::trace("glass_menu", || format!("token={token} host thread unavailable"));
-        release_menu_token(token);
+        if owns_token {
+            release_menu_token(token);
+        }
         return;
     };
     if let Ok(mut pending) = PENDING_OPEN.lock() {
         *pending = Some(OpenRequest {
             token,
+            owns_token,
+            plate_slot,
             anchor,
             look,
             payload,
         });
     } else {
-        release_menu_token(token);
+        if owns_token {
+            release_menu_token(token);
+        }
         return;
     }
     unsafe {
-        if PostMessageW(Some(host), WM_APP_OPEN_MENU, WPARAM(0), LPARAM(0)).is_err() {
+        if PostMessageW(Some(host), WM_APP_OPEN_MENU, WPARAM(0), LPARAM(0)).is_err() && owns_token {
             release_menu_token(token);
         }
     }
@@ -353,13 +419,13 @@ fn handle_open_request(req: OpenRequest) {
     match show_menu(req) {
         Ok(true) => {}
         Ok(false) => {
-            if let Some(menu_gen) = superseded_gen {
-                bridge::publish_close_if_gen(menu_gen);
+            if let Some((slot, menu_gen)) = superseded_gen {
+                bridge::publish_close_if_gen_in(slot, menu_gen);
             }
         }
         Err(err) => {
-            if let Some(menu_gen) = superseded_gen {
-                bridge::publish_close_if_gen(menu_gen);
+            if let Some((slot, menu_gen)) = superseded_gen {
+                bridge::publish_close_if_gen_in(slot, menu_gen);
             }
             diag::trace("glass_menu", || format!("show_menu error: {err:#}"));
             log::warn!("glass menu failed: {err:#}");
@@ -370,22 +436,31 @@ fn handle_open_request(req: OpenRequest) {
 fn show_menu(req: OpenRequest) -> Result<bool> {
     let OpenRequest {
         token,
+        owns_token,
+        plate_slot,
         anchor,
         look,
         payload,
     } = req;
+    let release_if_owned = || {
+        if owns_token {
+            release_menu_token(token);
+        }
+    };
     if !is_current_token(token) {
-        release_menu_token(token);
+        release_if_owned();
         return Ok(false);
     }
-    crate::taskbar::hover_tip::hide_now();
+    if plate_slot == bridge::PlateSlot::Primary {
+        crate::taskbar::hover_tip::hide_now();
+    }
 
     let (rows, on_select) = match payload {
         OpenPayload::Ready { rows, on_select } => (rows, on_select),
         OpenPayload::Lazy(build) => build(),
     };
     if !rows.iter().any(|row| !row.separator && !row.header) || !is_current_token(token) {
-        release_menu_token(token);
+        release_if_owned();
         return Ok(false);
     }
 
@@ -397,7 +472,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
     let measured = match measure(&rows, &look.fonts, scale, look.spacing) {
         Ok(m) => m,
         Err(err) => {
-            release_menu_token(token);
+            release_if_owned();
             return Err(err);
         }
     };
@@ -435,7 +510,7 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
             ),
         );
     let mut state = MenuState {
-        plate_slot: bridge::PlateSlot::Primary,
+        plate_slot,
         rows,
         tops: measured.tops,
         row_h: measured.row_h,
@@ -474,13 +549,13 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
 
     unsafe {
         if !is_current_token(token) {
-            release_menu_token(token);
+            release_if_owned();
             return Ok(false);
         }
         let hwnd = match ensure_persistent_hit_hwnd(&MAIN_HIT_HWND) {
             Ok(h) => h,
             Err(err) => {
-                release_menu_token(token);
+                release_if_owned();
                 return Err(err);
             }
         };
@@ -510,12 +585,16 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         CURRENT_MENU.with(|slot| {
             *slot.borrow_mut() = Some(ActiveMenu {
                 hwnd,
+                owns_token,
                 state,
                 work_area: work,
                 pending_sub_row: None,
                 sub: None,
             });
         });
+        if plate_slot == bridge::PlateSlot::Secondary {
+            set_secondary_rect(Some(content));
+        }
 
         // Show without activating first so `LiquidGlassMenu` is visible & topmost before
         // `GlassPlate` anchors beneath it.
@@ -530,10 +609,11 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
         );
         let _ = ShowWindow(hwnd, SW_SHOWNA);
 
-        // Publish the new menu onto the shared `GlassPlate` FIRST so any active hover
+        // Publish the new menu onto the target `GlassPlate` FIRST so any active hover
         // preview stays live (`prev_opacity == 1.0`) and triggers a continuous liquid
         // morph, then dissolve preview thumbnails without sending a stale close signal.
-        let generation = bridge::publish_open_with_overlay(
+        let generation = bridge::publish_open_with_overlay_for(
+            plate_slot,
             PlateRequest {
                 plate,
                 content,
@@ -549,7 +629,9 @@ fn show_menu(req: OpenRequest) -> Result<bool> {
             height,
             initial_pixels,
         );
-        crate::taskbar::preview::handoff_to_menu();
+        if plate_slot == bridge::PlateSlot::Primary {
+            crate::taskbar::preview::handoff_to_menu();
+        }
 
         // Publish `generation` and kick off deferred Jump List icon resolution BEFORE
         // `SetForegroundWindow` so icons load in parallel with activation and never block frame 0.
@@ -605,15 +687,19 @@ fn close_active_menu(reason: &str) {
     let _ = close_active_menu_inner(reason, true);
 }
 
-fn close_active_menu_for_handoff() -> Option<u64> {
+fn close_active_menu_for_handoff() -> Option<(bridge::PlateSlot, u64)> {
     close_active_menu_inner("superseded", false)
 }
 
-fn close_active_menu_inner(reason: &str, publish_close: bool) -> Option<u64> {
+fn close_active_menu_inner(
+    reason: &str,
+    publish_close: bool,
+) -> Option<(bridge::PlateSlot, u64)> {
     let active = CURRENT_MENU.with(|slot| slot.borrow_mut().take());
     let mut active = active?;
     let hwnd = active.hwnd;
     let sub_hwnd = active.sub.as_ref().map(|s| s.hwnd);
+    let menu_slot = active.state.plate_slot;
     let menu_gen = active.state.generation;
     diag::trace("glass_menu", || {
         format!(
@@ -644,7 +730,7 @@ fn close_active_menu_inner(reason: &str, publish_close: bool) -> Option<u64> {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
-    (menu_gen != 0).then_some(menu_gen)
+    (menu_gen != 0).then_some((menu_slot, menu_gen))
 }
 
 /// Positions a cascading submenu flush to the right of `main_rect` aligned with the
@@ -1231,7 +1317,9 @@ unsafe extern "system" fn menu_wndproc(
                 if crate::taskbar::fullscreen::is_fullscreen_hidden() {
                     return WndAction::Close("fullscreen".to_string());
                 }
-                if active.state.generation != 0 && bridge::is_closing_for(active.state.generation) {
+                if active.state.generation != 0
+                    && bridge::is_closing_for_slot(active.state.plate_slot, active.state.generation)
+                {
                     return WndAction::Close("bridge_closing".to_string());
                 }
                 let left = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };

@@ -562,6 +562,10 @@ fn show_tip_for_hovered(active: &mut ActiveOverflow) {
         close_tip_only(active);
         return;
     };
+    if crate::taskbar::menu::active_secondary_rect().is_some() {
+        // `PlateSlot::Secondary` is currently owned by ShanGui's attached tray context menu.
+        return;
+    }
     let fg = unsafe { GetForegroundWindow().0 as isize };
     if fg != 0 && active.hover_popup_fg == Some(fg) {
         // The hovered tray app opened its own foreground hover card; keep our text
@@ -931,11 +935,13 @@ unsafe extern "system" fn hit_wndproc(
                         if let Some(new_entry) = active.icons.get(new_idx) {
                             dispatch_tray_hover(new_entry, true, sx, sy);
                         }
-                        if active.tip_generation != 0 {
-                            show_tip_for_hovered(active);
-                        } else {
-                            unsafe {
-                                let _ = SetTimer(Some(hwnd), TIMER_TIP, TIP_DELAY_MS, None);
+                        if crate::taskbar::menu::active_secondary_rect().is_none() {
+                            if active.tip_generation != 0 {
+                                show_tip_for_hovered(active);
+                            } else {
+                                unsafe {
+                                    let _ = SetTimer(Some(hwnd), TIMER_TIP, TIP_DELAY_MS, None);
+                                }
                             }
                         }
                     } else {
@@ -1020,15 +1026,48 @@ unsafe extern "system" fn hit_wndproc(
                     WM_RBUTTONUP => TrayClickKind::Right,
                     _ => TrayClickKind::Middle,
                 };
-                Some((entry, kind))
+                if kind == TrayClickKind::Right && entry.is_self {
+                    // Hand off `PlateSlot::Secondary` directly from any visible hover tooltip
+                    // to ShanGui's attached tray menu (zero 1-frame close flicker) while
+                    // keeping `^` overflow open on `PlateSlot::Primary`.
+                    unsafe {
+                        let _ = KillTimer(Some(active.hwnd), TIMER_TIP);
+                    }
+                    active.tip_generation = 0;
+                    active.tip_idx = None;
+                    let menu_anchor = MenuAnchor {
+                        button: PhysRect {
+                            left: sx - 1,
+                            top: sy - 1,
+                            right: sx + 1,
+                            bottom: sy + 1,
+                        },
+                        bar_left: sx,
+                        bar_right: sx,
+                        bar_top: sy,
+                        scale: active.scale,
+                    };
+                    return Some((
+                        entry,
+                        kind,
+                        Some((active.token, active.look.clone(), menu_anchor)),
+                    ));
+                }
+                Some((entry, kind, None))
             });
 
-            if let Some((entry, kind)) = action {
+            if let Some((entry, kind, attached_self)) = action {
+                if let Some((token, look, menu_anchor)) = attached_self {
+                    let takeover_active = super::shell_bar::is_takeover_active();
+                    crate::taskbar::menu::request_tray_icon_menu_attached(
+                        takeover_active,
+                        menu_anchor,
+                        look,
+                        token,
+                    );
+                    return LRESULT(0);
+                }
                 match kind {
-                    TrayClickKind::Right if entry.is_self => {
-                        // Keep GlassPlate alive so ShanGui's own Settings menu morphs seamlessly.
-                        close_active(false);
-                    }
                     TrayClickKind::Left | TrayClickKind::DoubleLeft | TrayClickKind::Right => {
                         close_active(true);
                     }
@@ -1091,7 +1130,9 @@ unsafe extern "system" fn hit_wndproc(
                         && sx < active.content.right
                         && sy >= active.content.top
                         && sy < active.content.bottom;
-                    if !inside {
+                    let in_attached_menu = crate::taskbar::menu::active_secondary_rect()
+                        .is_some_and(|r| sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom);
+                    if !inside && !in_attached_menu {
                         return TickAction::CloseAndHidePlate;
                     }
                 }
