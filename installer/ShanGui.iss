@@ -78,24 +78,19 @@ chinesesimplified.TaskGroupIcons=附加图标:
 chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
 chinesesimplified.TaskGroupStartup=启动选项:
 chinesesimplified.TaskAutostart=登录 Windows 时自动启动 ShanGui
-chinesesimplified.TaskGroupBroker=提权辅助服务 (推荐):
-chinesesimplified.TaskRegisterBroker=注册提权 Broker 计划任务 (支持无 UAC 弹窗操作管理员窗口与托盘)
-chinesesimplified.StatusRegisterBroker=正在注册并启动 ShanGui 提权 Broker 计划任务...
+chinesesimplified.StatusRegisterBroker=正在配置管理员窗口兼容支持...
 chinesesimplified.LaunchApp=立即启动 %1
 
 english.TaskGroupIcons=Additional icons:
 english.TaskDesktopIcon=Create a desktop shortcut
 english.TaskGroupStartup=Startup options:
 english.TaskAutostart=Start ShanGui automatically when signing in to Windows
-english.TaskGroupBroker=Elevated helper service (recommended):
-english.TaskRegisterBroker=Register elevated Broker Scheduled Task (manages elevated windows & tray icons without UAC prompts)
-english.StatusRegisterBroker=Registering and starting ShanGui elevated Broker Scheduled Task...
+english.StatusRegisterBroker=Configuring elevated window compatibility support...
 english.LaunchApp=Launch %1 now
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:TaskGroupIcons}"; Flags: unchecked
 Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:TaskGroupStartup}"
-Name: "registerbroker"; Description: "{cm:TaskRegisterBroker}"; GroupDescription: "{cm:TaskGroupBroker}"
 
 [Files]
 Source: "..\target\release\ShanGui.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -110,8 +105,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ShanGui"; ValueData: """{app}\{#MyAppExeName}"""; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-; Register and immediately start the elevated Broker Scheduled Task (runs as admin during Setup).
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\register-broker-task.ps1"" -Action Install -ExePath ""{app}\{#MyAppExeName}"""; StatusMsg: "{cm:StatusRegisterBroker}"; Tasks: registerbroker; Flags: runhidden waituntilterminated
+; Always register and start the helper Scheduled Task so elevated windows & tray icons work
+; out of the box without exposing technical jargon in the wizard (removed automatically on uninstall).
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\register-broker-task.ps1"" -Action Install -ExePath ""{app}\{#MyAppExeName}"""; StatusMsg: "{cm:StatusRegisterBroker}"; Flags: runhidden waituntilterminated
 ; CRITICAL: Launch the taskbar UI as the non-elevated original user (Medium integrity),
 ; while only the Scheduled Task runs `ShanGui.exe --broker` elevated (High integrity).
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -196,31 +192,6 @@ begin
   // User configuration in %AppData%\ShanGui\config.toml is preserved untouched.
   StopShanGuiProcesses(True);
   RunRestoreTaskbarIfInstalled();
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ScriptPath: String;
-  Params: String;
-  ResultCode: Integer;
-begin
-  if CurStep = ssPostInstall then
-  begin
-    // If the user explicitly unchecked the Broker task during a reinstall/upgrade,
-    // remove any previously registered Broker Scheduled Task so state matches selection.
-    if not WizardIsTaskSelected('registerbroker') then
-    begin
-      ScriptPath := ExpandConstant('{app}\register-broker-task.ps1');
-      if FileExists(ScriptPath) then
-      begin
-        Params :=
-          '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden ' +
-          '-File "' + ScriptPath + '" -Action Uninstall';
-        if not Exec(GetPowerShellExe(), Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-          Log('Warning: Failed to unregister previous Broker Scheduled Task.');
-      end;
-    end;
-  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
