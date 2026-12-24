@@ -66,7 +66,10 @@ use crate::{
 const CONTENT_W_LOGICAL: f32 = 460.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
-const ABOUT_TEXT_BLOCK_H: f32 = 62.0;
+/// Vertical offset (dp) from the "关于" section label top to the About content block (icon / text / GitHub).
+const ABOUT_CONTENT_TOP: f32 = 26.0;
+/// Height (dp) of the About block measured from the section label top: content offset + 40dp icon/text block.
+const ABOUT_TEXT_BLOCK_H: f32 = ABOUT_CONTENT_TOP + ABOUT_ICON_SIZE;
 const TITLEBAR_DRAG_H: f32 = 64.0;
 const ROW_START_Y: f32 = 162.0;
 const ROW_STEP: f32 = 42.0;
@@ -513,7 +516,7 @@ impl SettingsModel {
                 *icon_w,
                 *icon_h,
                 MARGIN_X,
-                rows.y_about_section + 22.0,
+                rows.y_about_section + ABOUT_CONTENT_TOP,
                 ABOUT_ICON_SIZE,
                 ABOUT_ICON_SIZE,
                 self.scale,
@@ -601,7 +604,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "山鬼".into(),
-                rect: UiRect::new(about_text_x, rows.y_about_section + 22.0, 40.0, 20.0),
+                rect: UiRect::new(about_text_x, rows.y_about_section + ABOUT_CONTENT_TOP, 40.0, 20.0),
                 font_px: 15.0,
                 latin_weight: 600,
                 cjk_weight: 600,
@@ -610,7 +613,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: APP_VERSION.into(),
-                rect: UiRect::new(about_text_x + 37.0, rows.y_about_section + 24.0, 120.0, 18.0),
+                rect: UiRect::new(about_text_x + 37.0, rows.y_about_section + ABOUT_CONTENT_TOP + 2.0, 120.0, 18.0),
                 font_px: 11.5,
                 latin_weight: 500,
                 cjk_weight: 400,
@@ -619,7 +622,7 @@ impl SettingsModel {
             },
             UiLabelPaint {
                 text: "「表独立兮山之上，云容容兮而在下」".into(),
-                rect: UiRect::new(about_text_x - 5.0, rows.y_about_section + 44.0, 310.0, 18.0),
+                rect: UiRect::new(about_text_x - 5.0, rows.y_about_section + ABOUT_CONTENT_TOP + 22.0, 310.0, 18.0),
                 font_px: 12.5,
                 latin_weight: 400,
                 cjk_weight: 400,
@@ -854,7 +857,7 @@ fn build_buttons(config: &BarConfig, sys: SystemTaskbarSettings) -> Vec<GlassBut
         // Section 4: About — GitHub button right-aligned, vertically centered with the two-line block
         GlassButton::new(
             BTN_OPEN_GITHUB,
-            UiRect::new(right_edge - 82.0, rows.y_about_section + 26.0, 82.0, 32.0),
+            UiRect::new(right_edge - 82.0, rows.y_about_section + ABOUT_CONTENT_TOP + 4.0, 82.0, 32.0),
             "GitHub",
             GlassButtonTone::Neutral,
         ),
