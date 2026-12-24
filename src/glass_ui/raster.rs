@@ -45,6 +45,51 @@ pub fn paint_divider(
     }
 }
 
+/// Alpha-composites a straight-alpha RGBA bitmap (`src_w x src_h`, 4 bytes per pixel) into
+/// `pixels` (premultiplied BGRA), Lanczos-resampled to the physical size of the logical rect
+/// `(x_dp, y_dp, w_dp x h_dp)`. Pixels outside the buffer are clipped.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_rgba_image(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    x_dp: f32,
+    y_dp: f32,
+    w_dp: f32,
+    h_dp: f32,
+    scale: f32,
+) {
+    let dst_w = (w_dp * scale).round().max(1.0) as u32;
+    let dst_h = (h_dp * scale).round().max(1.0) as u32;
+    let Some(src) = image::RgbaImage::from_raw(src_w, src_h, rgba.to_vec()) else {
+        return;
+    };
+    let scaled = if (src_w, src_h) == (dst_w, dst_h) {
+        src
+    } else {
+        image::imageops::resize(&src, dst_w, dst_h, image::imageops::FilterType::Lanczos3)
+    };
+    let x0 = (x_dp * scale).round() as i32;
+    let y0 = (y_dp * scale).round() as i32;
+    for (sx, sy, px) in scaled.enumerate_pixels() {
+        let dx = x0 + sx as i32;
+        let dy = y0 + sy as i32;
+        if dx < 0 || dy < 0 || dx >= width || dy >= height {
+            continue;
+        }
+        let [r, g, b, a] = px.0.map(u32::from);
+        if a == 0 {
+            continue;
+        }
+        let src_px = (b * a / 255) | ((g * a / 255) << 8) | ((r * a / 255) << 16) | (a << 24);
+        let idx = (dy * width + dx) as usize;
+        pixels[idx] = over_rounded(src_px, pixels[idx]);
+    }
+}
+
 /// Paints DirectWrite `NATURAL_SYMMETRIC` crisp static labels (Google Sans + MiSans) into `pixels`.
 pub fn paint_labels(
     pixels: &mut [u32],
@@ -139,4 +184,36 @@ pub fn paint_labels(
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_rgba_image_composites_premultiplied_and_clips() {
+        // 2x2: opaque red, transparent, half-alpha green, opaque blue.
+        let rgba = [
+            255, 0, 0, 255, //
+            0, 0, 0, 0, //
+            0, 255, 0, 128, //
+            0, 0, 255, 255,
+        ];
+        let mut px = vec![0u32; 4 * 4];
+        paint_rgba_image(&mut px, 4, 4, &rgba, 2, 2, 1.0, 1.0, 2.0, 2.0, 1.0);
+        // Opaque red lands at (1,1) as premultiplied BGRA 0xFFFF0000.
+        assert_eq!(px[1 * 4 + 1], 0xFFFF_0000);
+        // Fully transparent source pixel leaves destination untouched.
+        assert_eq!(px[1 * 4 + 2], 0);
+        // Opaque blue at (2,2).
+        assert_eq!(px[2 * 4 + 2], 0xFF00_00FF);
+        // Pixels outside the rect stay untouched.
+        assert_eq!(px[0], 0);
+
+        // Clipping: rect hanging off the buffer edge must not panic or wrap.
+        let mut clip = vec![0u32; 4 * 4];
+        paint_rgba_image(&mut clip, 4, 4, &rgba, 2, 2, 3.0, 3.0, 2.0, 2.0, 1.0);
+        assert_eq!(clip[3 * 4 + 3], 0xFFFF_0000);
+        assert!(clip[..3 * 4].iter().all(|&p| p == 0));
+    }
 }
