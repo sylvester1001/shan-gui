@@ -124,6 +124,7 @@ pub struct IslandUiView {
     dock_width_initialized: bool,
     dock_width_animating: bool,
     dock_width_last_tick: Instant,
+    dock_mode_blend: f32,
     was_dock_mode: bool,
     dock_wave: DockWaveState,
     wave_hit_x_span: (f32, f32),
@@ -228,6 +229,7 @@ impl IslandUiView {
             dock_width_initialized: false,
             dock_width_animating: false,
             dock_width_last_tick: Instant::now(),
+            dock_mode_blend: if initial_dock_mode { 1.0 } else { 0.0 },
             was_dock_mode: initial_dock_mode,
             dock_wave: DockWaveState::new(),
             wave_hit_x_span: (0.0, 0.0),
@@ -965,7 +967,8 @@ impl Render for IslandUiView {
         };
         self.dock_width_last_tick = anim_now;
 
-        let dock_width_animating = if !self.dock_width_initialized {
+        let width_alpha = 1.0 - (-16.0 * dt).exp();
+        let dock_width_moving = if !self.dock_width_initialized {
             self.dock_width_initialized = true;
             self.dock_width_current = base_target_bar_w;
             false
@@ -974,13 +977,12 @@ impl Render for IslandUiView {
             false
         } else {
             let diff = base_target_bar_w - self.dock_width_current;
-            if diff.abs() < 0.4 {
+            if diff.abs() < 0.2 {
                 self.dock_width_current = base_target_bar_w;
                 false
             } else {
-                let alpha = 1.0 - (-16.0 * dt).exp();
-                self.dock_width_current += diff * alpha;
-                if (base_target_bar_w - self.dock_width_current).abs() < 0.4 {
+                self.dock_width_current += diff * width_alpha;
+                if (base_target_bar_w - self.dock_width_current).abs() < 0.2 {
                     self.dock_width_current = base_target_bar_w;
                     false
                 } else {
@@ -988,6 +990,24 @@ impl Render for IslandUiView {
                 }
             }
         };
+        let target_mode_blend = if is_dock { 1.0f32 } else { 0.0f32 };
+        let blend_eps = (0.2 / (0.5 * (8.0 + right_w)).max(1.0)).min(0.001);
+        let dock_mode_moving = {
+            let diff = target_mode_blend - self.dock_mode_blend;
+            if diff.abs() < blend_eps {
+                self.dock_mode_blend = target_mode_blend;
+                false
+            } else {
+                self.dock_mode_blend += diff * width_alpha;
+                if (target_mode_blend - self.dock_mode_blend).abs() < blend_eps {
+                    self.dock_mode_blend = target_mode_blend;
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        let dock_width_animating = dock_width_moving || dock_mode_moving;
         self.dock_width_animating = dock_width_animating;
         self.was_dock_mode = is_dock;
         let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
@@ -1056,6 +1076,7 @@ impl Render for IslandUiView {
                 resting_bar_w,
                 is_dock,
                 base_is_compact_pill,
+                self.dock_mode_blend,
                 centered,
             );
             let peak_icon_dp = if cfg.dock_magnify {
@@ -1654,7 +1675,8 @@ impl Render for IslandUiView {
 }
 
 /// Resolves the horizontal anchor bounds for the unified compact icon strip across resting
-/// Dock, resting Standard (Center/Left), and live `Dock -> 标准` pill expansion.
+/// Dock, resting Standard (Center/Left), and live `Dock <-> 标准` transitions.
+#[allow(clippy::too_many_arguments)]
 fn resolve_strip_wave_anchor(
     bar_logical_w: f32,
     bar_inset: f32,
@@ -1662,31 +1684,31 @@ fn resolve_strip_wave_anchor(
     resting_bar_w: f32,
     is_dock: bool,
     base_is_compact_pill: bool,
+    dock_mode_blend: f32,
     centered: bool,
 ) -> WaveAnchor {
+    let blend = dock_mode_blend.clamp(0.0, 1.0);
     let (min_left, max_right) = if is_dock || !base_is_compact_pill {
         let min_l = bar_inset;
         let max_r = (bar_logical_w - bar_inset - 8.0 - right_w).max(min_l + 120.0);
         (min_l, max_r)
     } else {
-        // Expanding `Dock -> 标准`: lock bounds to the live glass pill so icons glide
-        // monotonically from the Dock resting position to Standard Center/Left with zero
-        // frame-0 snap and zero Flexbox dual-rounding jitter.
+        // Expanding `Dock -> 标准`: lock bounds to the live glass pill so left-aligned mode
+        // glides monotonically with the expanding left rim and centered mode never overlaps
+        // `right_zone` even on very crowded bars.
         let pill_left = ((bar_logical_w - resting_bar_w) * 0.5).max(0.0);
         let pill_right = (pill_left + resting_bar_w).min(bar_logical_w);
         let min_l = pill_left + bar_inset;
         let max_r = (pill_right - bar_inset - 8.0 - right_w).max(min_l);
         (min_l, max_r)
     };
-    if is_dock {
+    if is_dock || centered {
+        // Interpolate the icon strip center with `dock_mode_blend` (1.0 = Dock center,
+        // 0.0 = Standard screen center) on the exact same exponential curve as the glass pill,
+        // so icons glide smoothly with natural ease-out instead of slamming into the clamp wall
+        // after 2 frames.
         WaveAnchor::Center {
-            center_x: bar_logical_w * 0.5 - 0.5 * (8.0 + right_w),
-            min_left,
-            max_right,
-        }
-    } else if centered {
-        WaveAnchor::Center {
-            center_x: bar_logical_w * 0.5,
+            center_x: bar_logical_w * 0.5 - blend * 0.5 * (8.0 + right_w),
             min_left,
             max_right,
         }
@@ -1767,6 +1789,7 @@ mod tests {
                 resting_bar_w,
                 is_dock,
                 is_dock,
+                if is_dock { 1.0 } else { 0.0 },
                 centered,
             );
             let with_magnify = solve_wave_layout(&WaveLayoutInput {
@@ -1859,6 +1882,7 @@ mod tests {
             dock_w,
             true,
             true,
+            1.0,
             true,
         );
         let dock_layout = solve_wave_layout(&WaveLayoutInput {
@@ -1881,12 +1905,19 @@ mod tests {
             .map(|it| ((dock_layout.strip_left + it.center_x) * scale).round() as i32)
             .collect();
 
-        // Standard centered: frame 0 at dock_w matches Dock exactly, then slides monotonically
-        // right to screen center and stays 100% still (0px jitter) as the pill finishes expanding.
+        // Standard centered: simulate real 60Hz exponential frames (`alpha = 1 - exp(-16*dt)`).
+        // Icons must move monotonically right AND decelerate smoothly over many frames (never
+        // finishing 100% of their travel in 2 abrupt jumps and slamming into a clamp wall).
         let mut prev_xs = dock_phys_xs.clone();
-        for step in 0..=40 {
-            let t = step as f32 / 40.0;
-            let live_w = dock_w + (bar_w - dock_w) * t;
+        let mut live_w = dock_w;
+        let mut blend = 1.0f32;
+        let alpha_60hz = 1.0 - (-16.0_f32 / 60.0).exp();
+        let mut moving_frames = 0usize;
+        for step in 0..=30 {
+            if step > 0 {
+                live_w += (bar_w - live_w) * alpha_60hz;
+                blend += (0.0 - blend) * alpha_60hz;
+            }
             let base_is_compact_pill = (bar_w - live_w) > 0.5;
             let anchor = resolve_strip_wave_anchor(
                 bar_w,
@@ -1895,6 +1926,7 @@ mod tests {
                 live_w,
                 false,
                 base_is_compact_pill,
+                blend,
                 true,
             );
             let layout = solve_wave_layout(&WaveLayoutInput {
@@ -1919,6 +1951,9 @@ mod tests {
             if step == 0 {
                 assert_eq!(cur_xs, dock_phys_xs, "frame 0 of Dock->Standard must not jump");
             }
+            if cur_xs[0] > prev_xs[0] {
+                moving_frames += 1;
+            }
             for (prev, cur) in prev_xs.iter().zip(cur_xs.iter()) {
                 assert!(
                     *cur >= *prev,
@@ -1927,6 +1962,10 @@ mod tests {
             }
             prev_xs = cur_xs;
         }
+        assert!(
+            moving_frames >= 12,
+            "centered Dock->Standard should ease smoothly across >=12 frames, moved on {moving_frames}"
+        );
 
         // Standard left-aligned: frame 0 matches Dock exactly, then slides monotonically left.
         let mut prev_left_xs = dock_phys_xs.clone();
@@ -1941,6 +1980,7 @@ mod tests {
                 live_w,
                 false,
                 base_is_compact_pill,
+                1.0 - t,
                 false,
             );
             let layout = solve_wave_layout(&WaveLayoutInput {
