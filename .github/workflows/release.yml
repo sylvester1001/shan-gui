@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history and tags, so `git describe --tags --abbrev=0` in build.rs
+          # and scripts/build-installer.ps1 resolves the pushed tag.
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $dirs = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6",
+            "$env:ProgramFiles\Inno Setup 6",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6"
+          )
+          $found = $dirs | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'ISCC.exe') } | Select-Object -First 1
+          if (-not $found -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            Write-Host 'Inno Setup 6 not found; installing via Chocolatey...'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+            $found = $dirs | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'ISCC.exe') } | Select-Object -First 1
+          }
+          if ($found) {
+            Write-Host "Inno Setup 6 found at: $found"
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $found
+          } elseif (Get-Command ISCC.exe -ErrorAction SilentlyContinue) {
+            Write-Host "ISCC.exe found on PATH: $((Get-Command ISCC.exe).Source)"
+          } else {
+            throw 'ISCC.exe (Inno Setup 6) is not available.'
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: .\scripts\build-installer.ps1
+
+      - name: Prepare release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^[vV]', ''
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $installer = "dist\ShanGui-Setup-$version.exe"
+          foreach ($f in @($installer, 'dist\SHA256SUMS.txt')) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "Expected release asset not found: $f" }
+          }
+          "installer=$installer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Extract the "## [<version>]" section of CHANGELOG.md (up to the next "## " heading
+          # or the trailing link-reference definitions).
+          $notes = ''
+          if (Test-Path -LiteralPath 'CHANGELOG.md') {
+            $lines = Get-Content -LiteralPath 'CHANGELOG.md' -Encoding UTF8
+            $escaped = [regex]::Escape($version)
+            $start = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "^##\s+\[$escaped\](\s|$)") { $start = $i + 1; break }
+            }
+            if ($start -ge 0) {
+              $body = New-Object System.Collections.Generic.List[string]
+              for ($i = $start; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match '^##\s' -or $lines[$i] -match '^\[[^\]]+\]:\s') { break }
+                $body.Add($lines[$i])
+              }
+              $notes = ($body -join "`n").Trim()
+            }
+          }
+          $notesPath = 'dist\RELEASE_NOTES.md'
+          if ($notes) {
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) $notesPath), $notes + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Release notes from CHANGELOG.md [$version]:"
+            Write-Host $notes
+          } else {
+            "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "No CHANGELOG.md section for [$version]; falling back to generated notes."
+          }
+
+          # Pre-release for 0.x versions and any tag with a pre-release suffix (e.g. v1.0.0-beta.1).
+          $prerelease = ($tag -like 'v0.*') -or ($tag -like '*-*')
+          "prerelease=$($prerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $title = "ShanGui $tag"
+          if ($prerelease) { $title += ' (Pre-release)' }
+          "title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release (changelog notes)
+        if: steps.meta.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.meta.outputs.title }}
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ steps.meta.outputs.installer }}
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (generated notes)
+        if: steps.meta.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.meta.outputs.title }}
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ steps.meta.outputs.installer }}
+            dist/SHA256SUMS.txt
