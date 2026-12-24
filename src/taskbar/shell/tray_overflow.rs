@@ -185,6 +185,9 @@ struct ActiveOverflow {
     /// hover card) while the overflow panel is open. Tracked separately from `baseline_fg`
     /// so closing that hover card and returning focus to `baseline_fg` does not dismiss `^`.
     hover_popup_fg: Option<isize>,
+    /// Process ID of the tray icon most recently right-clicked inside `^` overflow so its
+    /// native context menu taking foreground is adopted without dismissing the overflow panel.
+    rclick_owner_pid: Option<u32>,
     opened_at: Instant,
     armed: bool,
     last_lclick_ms: u64,
@@ -506,6 +509,7 @@ fn open_overflow(token: u64, anchor: MenuAnchor, look: MenuLook) {
             tracking_leave: false,
             baseline_fg,
             hover_popup_fg: None,
+            rclick_owner_pid: None,
             opened_at: Instant::now(),
             armed: false,
             last_lclick_ms: 0,
@@ -892,11 +896,12 @@ fn evaluate_foreground_change(
     hover_popup_fg: Option<isize>,
     fg_pid: Option<u32>,
     hovered_pid: Option<u32>,
+    rclick_owner_pid: Option<u32>,
 ) -> ForegroundAction {
     if fg == 0 || fg == baseline_fg || fg == self_hwnd || hover_popup_fg == Some(fg) {
         return ForegroundAction::Keep;
     }
-    if fg_pid.is_some() && fg_pid == hovered_pid {
+    if fg_pid.is_some() && (fg_pid == hovered_pid || fg_pid == rclick_owner_pid) {
         return ForegroundAction::AdoptHoverPopup;
     }
     ForegroundAction::Dismiss
@@ -1053,6 +1058,13 @@ unsafe extern "system" fn hit_wndproc(
                         Some((active.token, active.look.clone(), menu_anchor)),
                     ));
                 }
+                if kind == TrayClickKind::Right {
+                    // Keep `^` overflow open while a third-party tray icon opens its own
+                    // context menu (matching Windows 11 native tray): hide our text tooltip
+                    // and record the icon's PID so its foreground context menu is adopted.
+                    close_tip_only(active);
+                    active.rclick_owner_pid = hwnd_pid(entry.key.hwnd_raw);
+                }
                 Some((entry, kind, None))
             });
 
@@ -1068,10 +1080,10 @@ unsafe extern "system" fn hit_wndproc(
                     return LRESULT(0);
                 }
                 match kind {
-                    TrayClickKind::Left | TrayClickKind::DoubleLeft | TrayClickKind::Right => {
+                    TrayClickKind::Left | TrayClickKind::DoubleLeft => {
                         close_active(true);
                     }
-                    TrayClickKind::Middle => {}
+                    TrayClickKind::Right | TrayClickKind::Middle => {}
                 }
                 dispatch_tray_click(&entry, kind, sx, sy);
             }
@@ -1155,6 +1167,7 @@ unsafe extern "system" fn hit_wndproc(
                         active.hover_popup_fg,
                         fg_pid,
                         hovered_pid,
+                        active.rclick_owner_pid,
                     ) {
                         ForegroundAction::Keep => {}
                         ForegroundAction::AdoptHoverPopup => {
@@ -1194,7 +1207,7 @@ mod tests {
 
         // Unchanged foreground stays open.
         assert_eq!(
-            evaluate_foreground_change(baseline, baseline, overflow, None, None, Some(42)),
+            evaluate_foreground_change(baseline, baseline, overflow, None, None, Some(42), None),
             ForegroundAction::Keep
         );
 
@@ -1207,6 +1220,22 @@ mod tests {
                 None,
                 Some(42),
                 Some(42),
+                None,
+            ),
+            ForegroundAction::AdoptHoverPopup
+        );
+
+        // Right-clicked third-party tray app (pid=88) takes foreground even after cursor leaves
+        // the tray grid into its context menu -> adopt without dismissing overflow.
+        assert_eq!(
+            evaluate_foreground_change(
+                feishu_popup,
+                baseline,
+                overflow,
+                None,
+                Some(88),
+                None,
+                Some(88),
             ),
             ForegroundAction::AdoptHoverPopup
         );
@@ -1218,6 +1247,7 @@ mod tests {
                 baseline,
                 overflow,
                 Some(feishu_popup),
+                None,
                 None,
                 None,
             ),
@@ -1234,6 +1264,7 @@ mod tests {
                 Some(feishu_popup),
                 None,
                 Some(99),
+                Some(88),
             ),
             ForegroundAction::Keep
         );
@@ -1247,6 +1278,7 @@ mod tests {
                 Some(feishu_popup),
                 Some(777),
                 Some(42),
+                Some(88),
             ),
             ForegroundAction::Dismiss
         );
