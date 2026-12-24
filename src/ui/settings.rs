@@ -31,8 +31,8 @@ use windows::{
                 DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HICON, HTCAPTION,
                 HTCLIENT, HTTRANSPARENT, HWND_MESSAGE, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindow,
                 LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MSG, PostMessageW,
-                RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-                TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+                RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_SETCURSOR,
                 WM_WINDOWPOSCHANGED, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW,
                 WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
@@ -64,9 +64,9 @@ use crate::{
 };
 
 const CONTENT_W_LOGICAL: f32 = 460.0;
-const CONTENT_H_LOGICAL: f32 = 692.0;
 const CORNER_LOGICAL: f32 = 26.0;
 const MARGIN_X: f32 = 24.0;
+const ABOUT_TEXT_BLOCK_H: f32 = 62.0;
 const TITLEBAR_DRAG_H: f32 = 64.0;
 const ROW_START_Y: f32 = 162.0;
 const ROW_STEP: f32 = 42.0;
@@ -116,6 +116,7 @@ struct TaskbarRowsLayout {
     y_autostart: f32,
     y_actions: f32,
     y_about_section: f32,
+    content_h_logical: f32,
 }
 
 fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> TaskbarRowsLayout {
@@ -142,6 +143,7 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
     let y_autostart = y_cfg_section + 18.0;
     let y_actions = y_autostart + ROW_STEP + 10.0;
     let y_about_section = y_actions + 48.0;
+    let content_h_logical = y_about_section + ABOUT_TEXT_BLOCK_H + MARGIN_X;
     TaskbarRowsLayout {
         is_dock,
         y_mode,
@@ -156,6 +158,7 @@ fn compute_taskbar_rows(config: &BarConfig, sys: SystemTaskbarSettings) -> Taskb
         y_autostart,
         y_actions,
         y_about_section,
+        content_h_logical,
     }
 }
 
@@ -186,6 +189,7 @@ struct SettingsModel {
     pad_phys: i32,
     content_w_phys: i32,
     content_h_phys: i32,
+    content_h_logical: f32,
     plate: PhysRect,
     content: PhysRect,
     config: BarConfig,
@@ -207,15 +211,21 @@ struct SettingsModel {
 }
 
 impl SettingsModel {
-    fn new(hwnd: HWND, scale: f32, plate: PhysRect, content: PhysRect) -> Self {
+    fn new(
+        hwnd: HWND,
+        scale: f32,
+        plate: PhysRect,
+        content: PhysRect,
+        config: BarConfig,
+        sys: SystemTaskbarSettings,
+    ) -> Self {
         let scale = scale.max(1.0);
         let pad_phys = (SETTINGS_SHADOW_PAD_LOGICAL * scale).round() as i32;
+        let rows = compute_taskbar_rows(&config, sys);
         let content_w_phys = (CONTENT_W_LOGICAL * scale).round() as i32;
-        let content_h_phys = (CONTENT_H_LOGICAL * scale).round() as i32;
-        let config = BarConfig::load_or_default(crate::paths::config_file_path());
+        let content_h_phys = (rows.content_h_logical * scale).round() as i32;
         let autostart_enabled = crate::taskbar::shell::autostart::is_autostart_enabled();
 
-        let sys = read_system_taskbar_settings();
         let toggles = build_toggles(&config, sys, autostart_enabled);
         let buttons = build_buttons(&config, sys);
 
@@ -226,6 +236,7 @@ impl SettingsModel {
             pad_phys,
             content_w_phys,
             content_h_phys,
+            content_h_logical: rows.content_h_logical,
             plate,
             content,
             config,
@@ -291,13 +302,34 @@ impl SettingsModel {
         self.fg_dirty = true;
     }
 
-    fn rebuild_mode_layout(&mut self) {
+    fn sync_content_height(&mut self, rows: TaskbarRowsLayout) -> Option<(i32, i32)> {
+        let next_h_phys = (rows.content_h_logical * self.scale).round() as i32;
+        self.content_h_logical = rows.content_h_logical;
+        if next_h_phys == self.content_h_phys {
+            return None;
+        }
+        self.content_h_phys = next_h_phys;
+        let pw = self.content_w_phys + self.pad_phys * 2;
+        let ph = self.content_h_phys + self.pad_phys * 2;
+        self.plate.right = self.plate.left + pw;
+        self.plate.bottom = self.plate.top + ph;
+        self.content.right = self.plate.left + self.pad_phys + self.content_w_phys;
+        self.content.bottom = self.plate.top + self.pad_phys + self.content_h_phys;
+        self.bg_dirty = true;
+        self.fg_dirty = true;
+        self.dirty = true;
+        Some((pw, ph))
+    }
+
+    fn rebuild_mode_layout(&mut self) -> Option<(i32, i32)> {
         let sys = read_system_taskbar_settings();
+        let rows = compute_taskbar_rows(&self.config, sys);
         self.toggles = build_toggles(&self.config, sys, self.autostart_enabled);
         self.buttons = build_buttons(&self.config, sys);
         self.bg_dirty = true;
         self.fg_dirty = true;
         self.dirty = true;
+        self.sync_content_height(rows)
     }
 
     fn save_config(&self) {
@@ -319,13 +351,13 @@ impl SettingsModel {
         self.dirty = true;
     }
 
-    fn apply_bar_mode(&mut self, mode: BarShellMode) {
+    fn apply_bar_mode(&mut self, mode: BarShellMode) -> Option<(i32, i32)> {
         if self.config.bar_mode == mode {
-            return;
+            return None;
         }
         self.config.bar_mode = mode;
         self.save_config();
-        self.rebuild_mode_layout();
+        self.rebuild_mode_layout()
     }
 
     fn apply_alignment(&mut self, align: TaskbarAlignment) {
@@ -338,19 +370,20 @@ impl SettingsModel {
         self.dirty = true;
     }
 
-    fn apply_combine_mode(&mut self, mode: CombineMode) {
+    fn apply_combine_mode(&mut self, mode: CombineMode) -> Option<(i32, i32)> {
         if self.config.combine_mode == mode {
-            return;
+            return None;
         }
         let sys = read_system_taskbar_settings();
         let prev_magnify = self.config.supports_icon_magnify(sys);
         self.config.combine_mode = mode;
         self.save_config();
         if self.config.supports_icon_magnify(sys) != prev_magnify {
-            self.rebuild_mode_layout();
+            self.rebuild_mode_layout()
         } else {
             self.sync_option_buttons();
             self.dirty = true;
+            None
         }
     }
 
@@ -364,7 +397,7 @@ impl SettingsModel {
         self.dirty = true;
     }
 
-    fn reset_defaults(&mut self) {
+    fn reset_defaults(&mut self) -> Option<(i32, i32)> {
         let def = BarConfig::default();
         let sys = read_system_taskbar_settings();
         let prev_layout = compute_taskbar_rows(&self.config, sys);
@@ -378,10 +411,10 @@ impl SettingsModel {
         self.config.dock_magnify_size = def.dock_magnify_size;
         self.save_config();
         let next_layout = compute_taskbar_rows(&self.config, sys);
-        if prev_layout.row_count != next_layout.row_count
+        let resize_to = if prev_layout.row_count != next_layout.row_count
             || prev_layout.is_dock != next_layout.is_dock
         {
-            self.rebuild_mode_layout();
+            self.rebuild_mode_layout()
         } else {
             self.sync_option_buttons();
             self.toggles[TOGGLE_SEARCH_IDX].set_checked_animated(def.show_search_button);
@@ -389,9 +422,11 @@ impl SettingsModel {
             if let Some(t) = self.toggles.get_mut(TOGGLE_DOCK_MAGNIFY_IDX) {
                 t.set_checked_animated(def.dock_magnify);
             }
-        }
+            None
+        };
         self.animating = true;
         self.dirty = true;
+        resize_to
     }
 
     fn update_rect(&mut self, wr: RECT) {
@@ -552,15 +587,6 @@ impl SettingsModel {
                 text: "「表独立兮山之上，云容容兮而在下」".into(),
                 rect: UiRect::new(MARGIN_X - 5.0, rows.y_about_section + 44.0, 310.0, 18.0),
                 font_px: 12.5,
-                latin_weight: 400,
-                cjk_weight: 400,
-                color: section_col,
-                centered: false,
-            },
-            UiLabelPaint {
-                text: "关闭后可随时从系统托盘（^）打开设置".into(),
-                rect: UiRect::new(MARGIN_X, rows.y_about_section + 68.0, 360.0, 16.0),
-                font_px: 11.5,
                 latin_weight: 400,
                 cjk_weight: 400,
                 color: section_col,
@@ -1108,9 +1134,12 @@ fn open_or_focus_on_host_thread() {
     }
 
     let (mon_rect, scale) = primary_monitor_and_scale();
+    let config = BarConfig::load_or_default(crate::paths::config_file_path());
+    let sys = read_system_taskbar_settings();
+    let rows = compute_taskbar_rows(&config, sys);
     let pad = (SETTINGS_SHADOW_PAD_LOGICAL * scale).round() as i32;
     let cw = (CONTENT_W_LOGICAL * scale).round() as i32;
-    let ch = (CONTENT_H_LOGICAL * scale).round() as i32;
+    let ch = (rows.content_h_logical * scale).round() as i32;
     let pw = cw + pad * 2;
     let ph = ch + pad * 2;
     let left = mon_rect.left + (mon_rect.width() - pw) / 2;
@@ -1152,7 +1181,7 @@ fn open_or_focus_on_host_thread() {
         };
         {
             let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(SettingsModel::new(hwnd, scale, plate, content));
+            *guard = Some(SettingsModel::new(hwnd, scale, plate, content, config, sys));
         }
         bridge::signal_menu();
 
@@ -1219,7 +1248,7 @@ unsafe extern "system" fn window_wndproc(
                 };
                 let lx = (sx - m.content.left) as f32 / m.scale;
                 let ly = (sy - m.content.top) as f32 / m.scale;
-                if lx < 0.0 || ly < 0.0 || lx > CONTENT_W_LOGICAL || ly > CONTENT_H_LOGICAL {
+                if lx < 0.0 || ly < 0.0 || lx > CONTENT_W_LOGICAL || ly > m.content_h_logical {
                     HTTRANSPARENT as u32
                 } else if ly <= TITLEBAR_DRAG_H && !m.hit_any_control(lx, ly) {
                     HTCAPTION
@@ -1379,7 +1408,7 @@ unsafe extern "system" fn window_wndproc(
                 let _ = ReleaseCapture();
             }
             let (cx, cy) = lparam_to_client(lparam);
-            let (should_close, open_dir, open_github, autostart_update, woke) = {
+            let (should_close, open_dir, open_github, autostart_update, resize_to, woke) = {
                 let mut guard = SETTINGS_MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(m) = guard.as_mut() else {
                     return LRESULT(0);
@@ -1409,6 +1438,7 @@ unsafe extern "system" fn window_wndproc(
                         autostart_update = Some(val);
                     }
                 }
+                let mut resize_to = None;
                 if let Some(val) = m
                     .toggles
                     .get_mut(TOGGLE_DOCK_MAGNIFY_IDX)
@@ -1426,6 +1456,7 @@ unsafe extern "system" fn window_wndproc(
                         m.buttons = build_buttons(&m.config, sys);
                         m.bg_dirty = true;
                         m.fg_dirty = true;
+                        resize_to = m.sync_content_height(rows);
                     }
                 }
 
@@ -1438,18 +1469,42 @@ unsafe extern "system" fn window_wndproc(
                         BTN_THEME_SYSTEM => m.apply_theme(ThemeMode::System),
                         BTN_THEME_CLEAR => m.apply_theme(ThemeMode::Clear),
                         BTN_THEME_DARK => m.apply_theme(ThemeMode::Dark),
-                        BTN_MODE_TASKBAR => m.apply_bar_mode(BarShellMode::FullWidth),
-                        BTN_MODE_DOCK => m.apply_bar_mode(BarShellMode::DockIsland),
+                        BTN_MODE_TASKBAR => {
+                            if let Some(sz) = m.apply_bar_mode(BarShellMode::FullWidth) {
+                                resize_to = Some(sz);
+                            }
+                        }
+                        BTN_MODE_DOCK => {
+                            if let Some(sz) = m.apply_bar_mode(BarShellMode::DockIsland) {
+                                resize_to = Some(sz);
+                            }
+                        }
                         BTN_ALIGN_LEFT => m.apply_alignment(TaskbarAlignment::Left),
                         BTN_ALIGN_CENTER => m.apply_alignment(TaskbarAlignment::Center),
-                        BTN_COMBINE_ALWAYS => m.apply_combine_mode(CombineMode::Always),
-                        BTN_COMBINE_WHEN_FULL => m.apply_combine_mode(CombineMode::WhenFull),
-                        BTN_COMBINE_NEVER => m.apply_combine_mode(CombineMode::Never),
+                        BTN_COMBINE_ALWAYS => {
+                            if let Some(sz) = m.apply_combine_mode(CombineMode::Always) {
+                                resize_to = Some(sz);
+                            }
+                        }
+                        BTN_COMBINE_WHEN_FULL => {
+                            if let Some(sz) = m.apply_combine_mode(CombineMode::WhenFull) {
+                                resize_to = Some(sz);
+                            }
+                        }
+                        BTN_COMBINE_NEVER => {
+                            if let Some(sz) = m.apply_combine_mode(CombineMode::Never) {
+                                resize_to = Some(sz);
+                            }
+                        }
                         BTN_MAGNIFY_SMALL => m.apply_magnify_size(IconMagnifySize::Small),
                         BTN_MAGNIFY_MEDIUM => m.apply_magnify_size(IconMagnifySize::Medium),
                         BTN_MAGNIFY_LARGE => m.apply_magnify_size(IconMagnifySize::Large),
                         BTN_OPEN_CONFIG_DIR => open_dir = true,
-                        BTN_RESET_DEFAULTS => m.reset_defaults(),
+                        BTN_RESET_DEFAULTS => {
+                            if let Some(sz) = m.reset_defaults() {
+                                resize_to = Some(sz);
+                            }
+                        }
                         BTN_OPEN_GITHUB => open_github = true,
                         _ => {}
                     }
@@ -1457,8 +1512,28 @@ unsafe extern "system" fn window_wndproc(
 
                 m.animating = true;
                 m.dirty = true;
-                (should_close, open_dir, open_github, autostart_update, true)
+                (
+                    should_close,
+                    open_dir,
+                    open_github,
+                    autostart_update,
+                    resize_to,
+                    true,
+                )
             };
+            if let Some((pw, ph)) = resize_to {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        pw,
+                        ph,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             if let Some(enabled) = autostart_update {
                 spawn_autostart_write(enabled);
             }
@@ -1510,5 +1585,42 @@ unsafe extern "system" fn window_wndproc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_content_height_adapts_tightly_to_visible_rows() {
+        let sys = SystemTaskbarSettings {
+            alignment: ResolvedAlignment::Center,
+            combine_mode: ResolvedCombineMode::Always,
+        };
+
+        let mut dock_mag = BarConfig::default();
+        dock_mag.bar_mode = BarShellMode::DockIsland;
+        dock_mag.dock_magnify = true;
+        let r_dock_mag = compute_taskbar_rows(&dock_mag, sys);
+        assert_eq!(r_dock_mag.row_count, 5);
+        assert_eq!(
+            r_dock_mag.content_h_logical,
+            r_dock_mag.y_about_section + ABOUT_TEXT_BLOCK_H + MARGIN_X
+        );
+
+        let mut dock_no_mag = dock_mag.clone();
+        dock_no_mag.dock_magnify = false;
+        let r_dock_no_mag = compute_taskbar_rows(&dock_no_mag, sys);
+        assert_eq!(r_dock_no_mag.row_count, 4);
+        assert!((r_dock_mag.content_h_logical - r_dock_no_mag.content_h_logical - ROW_STEP).abs() < 1e-3);
+
+        let mut full_mag = BarConfig::default();
+        full_mag.bar_mode = BarShellMode::FullWidth;
+        full_mag.combine_mode = CombineMode::Always;
+        full_mag.dock_magnify = true;
+        let r_full_mag = compute_taskbar_rows(&full_mag, sys);
+        assert_eq!(r_full_mag.row_count, 7);
+        assert!((r_full_mag.content_h_logical - r_dock_mag.content_h_logical - ROW_STEP * 2.0).abs() < 1e-3);
     }
 }
