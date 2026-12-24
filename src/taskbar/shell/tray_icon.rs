@@ -15,10 +15,7 @@ use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-        Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-            DeleteObject, HBITMAP, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
-        },
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -28,12 +25,12 @@ use windows::{
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, CreateIconIndirect, CreateWindowExW,
-                DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos,
-                GetMessageW, HICON, ICONINFO, IsWindow, MSG, PostMessageW, PostQuitMessage,
-                RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TranslateMessage,
-                WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-                WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
+                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IsWindow, MSG,
+                PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+                SetForegroundWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+                WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+                WS_POPUP,
             },
         },
     },
@@ -129,7 +126,9 @@ fn run_tray_thread() {
         };
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let hicon = create_placeholder_tray_icon().unwrap_or_default();
+        let tray_icon_px =
+            (16.0 * monitor_scale_at(POINT { x: 0, y: 0 })).round().clamp(16.0, 64.0) as i32;
+        let hicon = crate::win32::window::load_app_icon(tray_icon_px).unwrap_or_default();
 
         TRAY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(TrayState {
@@ -150,12 +149,10 @@ fn run_tray_thread() {
         }
 
         remove_notify_icon(hwnd);
+        // `hicon` is loaded with `LR_SHARED` by `win32::window::load_app_icon`, so it must not
+        // be destroyed with `DestroyIcon`.
         TRAY_STATE.with(|slot| {
-            if let Some(state) = slot.borrow_mut().take() {
-                if !state.hicon.is_invalid() {
-                    let _ = DestroyIcon(state.hicon);
-                }
-            }
+            let _ = slot.borrow_mut().take();
         });
         TRAY_HWND.store(0, Ordering::Release);
         TRAY_STOPPED.store(true, Ordering::Release);
@@ -326,142 +323,4 @@ fn monitor_scale_at(pt: POINT) -> f32 {
         }
     }
     1.0
-}
-
-/// Renders a crisp 32×32 placeholder tray icon (dark glass squircle with luminous rim and
-/// minimalist twin-peak mountain silhouette) visible on both dark and light Windows trays.
-/// Replace this function once the final `.ico` logo asset is ready.
-fn create_placeholder_tray_icon() -> Option<HICON> {
-    const SIZE: i32 = 32;
-    let pixels = rasterize_placeholder_icon_bgra(SIZE as usize);
-
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE, // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    unsafe {
-        let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-        let Ok(hbm_color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            return None;
-        };
-        if bits_ptr.is_null() {
-            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-            return None;
-        }
-        std::ptr::copy_nonoverlapping(
-            pixels.as_ptr(),
-            bits_ptr as *mut u8,
-            pixels.len(),
-        );
-
-        let hbm_mask: HBITMAP = CreateBitmap(SIZE, SIZE, 1, 1, None);
-        if hbm_mask.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-            return None;
-        }
-
-        let info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
-        let icon = CreateIconIndirect(&info).ok();
-        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-        let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
-        icon
-    }
-}
-
-fn sdf_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = px.abs() - (hx - r);
-    let qy = py.abs() - (hy - r);
-    let out_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let in_d = qx.max(qy).min(0.0);
-    out_d + in_d - r
-}
-
-fn rasterize_placeholder_icon_bgra(size: usize) -> Vec<u8> {
-    let mut out = vec![0u8; size * size * 4];
-    let center = size as f32 * 0.5;
-    let half = size as f32 * 0.5 - 1.5;
-    let radius = size as f32 * 0.28;
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5 - center;
-            let fy = y as f32 + 0.5 - center;
-            let d = sdf_rounded_box(fx, fy, half, half, radius);
-            let outer_a = (0.5 - d).clamp(0.0, 1.0);
-            if outer_a <= 0.001 {
-                continue;
-            }
-
-            // Deep obsidian-glass gradient base so it reads clearly on both light & dark trays.
-            let t_y = ((y as f32) / (size as f32)).clamp(0.0, 1.0);
-            let mut r = 24.0 + (1.0 - t_y) * 28.0;
-            let mut g = 32.0 + (1.0 - t_y) * 44.0;
-            let mut b = 52.0 + (1.0 - t_y) * 64.0;
-
-            // Luminous Liquid Glass rim highlight along the rounded contour.
-            let rim = (1.0 - (d + 1.0).abs() / 1.35).clamp(0.0, 1.0);
-            let spec_dir = (0.68 - (fx + fy) / (size as f32 * 1.1)).clamp(0.28, 1.0);
-            let rim_boost = rim * spec_dir * 0.62;
-            r = r * (1.0 - rim_boost) + 225.0 * rim_boost;
-            g = g * (1.0 - rim_boost) + 242.0 * rim_boost;
-            b = b * (1.0 - rim_boost) + 255.0 * rim_boost;
-
-            // Minimalist centered twin-peak ("山") + bottom Dock pill bar in crisp white.
-            let nx = fx / (size as f32);
-            let ny = fy / (size as f32);
-            let peak_main = ((nx.abs() * 1.30 - 0.22) - ny).max(ny - 0.13);
-            let peak_side = (((nx - 0.15).abs() * 1.35 - 0.09) - ny).max(ny - 0.13);
-            let mountain_d = peak_main.min(peak_side);
-            let mountain_a = ((-mountain_d) / 0.045).clamp(0.0, 1.0);
-            let bar_d =
-                sdf_rounded_box(fx, fy - size as f32 * 0.24, size as f32 * 0.25, 1.3, 1.3);
-            let bar_a = (0.5 - bar_d).clamp(0.0, 1.0);
-            let glyph_a = mountain_a.max(bar_a) * 0.94;
-
-            r = r * (1.0 - glyph_a) + 248.0 * glyph_a;
-            g = g * (1.0 - glyph_a) + 250.0 * glyph_a;
-            b = b * (1.0 - glyph_a) + 255.0 * glyph_a;
-
-            let a = (outer_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            let idx = (y * size + x) * 4;
-            // Straight BGRA for 32-bit GDI alpha HICON.
-            out[idx] = b.round().clamp(0.0, 255.0) as u8;
-            out[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-            out[idx + 2] = r.round().clamp(0.0, 255.0) as u8;
-            out[idx + 3] = a;
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn placeholder_tray_icon_has_transparent_corners_and_opaque_center() {
-        let px = rasterize_placeholder_icon_bgra(32);
-        assert_eq!(px.len(), 32 * 32 * 4);
-        // Corner pixel (0, 0) must stay transparent for the rounded squircle.
-        assert_eq!(px[3], 0);
-        // Center pixel (16, 16) must be fully opaque.
-        let center_idx = (16 * 32 + 16) * 4;
-        assert_eq!(px[center_idx + 3], 255);
-    }
 }

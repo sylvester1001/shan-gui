@@ -28,9 +28,9 @@ use windows::{
             },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
-                DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HICON, HTCAPTION,
-                HTCLIENT, HTTRANSPARENT, HWND_MESSAGE, IDC_ARROW, IMAGE_ICON, IsIconic, IsWindow,
-                LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MSG, PostMessageW,
+                DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HTCAPTION,
+                HTCLIENT, HTTRANSPARENT, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow, LoadCursorW,
+                MSG, PostMessageW,
                 RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_SETCURSOR,
@@ -39,7 +39,7 @@ use windows::{
             },
         },
     },
-    core::{PCWSTR, w},
+    core::w,
 };
 
 use crate::{
@@ -999,16 +999,7 @@ fn run_host_thread(ready_tx: std::sync::mpsc::SyncSender<isize>) {
             lpszClassName: host_class,
             ..Default::default()
         });
-        let app_icon = LoadImageW(
-            Some(h_inst.into()),
-            PCWSTR(1 as *const u16),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
-        )
-        .map(|h| HICON(h.0))
-        .unwrap_or_default();
+        let app_icon = crate::win32::window::load_app_icon(0).unwrap_or_default();
         let win_class = w!("LiquidGlassSettingsWindow");
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_wndproc),

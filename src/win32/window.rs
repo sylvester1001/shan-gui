@@ -9,16 +9,18 @@ use windows::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromPoint,
         },
-        System::Threading::{
-            OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::OpenProcess,
+            Threading::{PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
         },
         UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, IsWindow,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+            GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, HICON, IMAGE_ICON,
+            IsWindow, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
         },
     },
-    core::PWSTR,
+    core::{PCWSTR, PWSTR},
 };
 
 use crate::layout::PhysRect;
@@ -88,6 +90,37 @@ pub fn work_area_at(x: i32, y: i32) -> Option<PhysRect> {
             right: work.right,
             bottom: work.bottom,
         })
+    }
+}
+
+/// Loads the embedded ShanGui application icon (resource ID `1` from `assets/shan-gui.rc`).
+///
+/// Pass `size_px = 0` to let Windows pick the default system icon size (`LR_DEFAULTSIZE`),
+/// or an explicit pixel size (e.g. `16`, `20`, `24`, `32`) for crisp DPI-matched tray icons.
+/// Uses `LR_SHARED`, so callers must not pass the returned `HICON` to `DestroyIcon`.
+pub fn load_app_icon(size_px: i32) -> Option<HICON> {
+    unsafe {
+        let h_inst = GetModuleHandleW(None).ok()?;
+        let flags = if size_px <= 0 {
+            LR_DEFAULTSIZE | LR_SHARED
+        } else {
+            LR_SHARED
+        };
+        let (cx, cy) = if size_px <= 0 {
+            (0, 0)
+        } else {
+            (size_px, size_px)
+        };
+        LoadImageW(
+            Some(h_inst.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            flags,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
     }
 }
 
