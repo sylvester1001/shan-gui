@@ -653,8 +653,14 @@ impl IslandUiView {
         (self.card_height() - 8.0).max(28.0)
     }
 
+    /// Distance from `right_capsule`'s outer edge to an inner button's edge (top/bottom/left/right).
+    fn inner_item_inset(&self) -> f32 {
+        ((self.card_height() - self.inner_item_height()) * 0.5).max(2.0)
+    }
+
+    /// Concentric inner button corner radius: `R_inner = R_capsule - inset`.
     fn inner_item_radius(&self) -> f32 {
-        (self.card_radius() - 3.0).max(6.0)
+        (self.card_radius() - self.inner_item_inset()).max(4.0)
     }
 
     pub(super) fn resolved_glass_theme(&self) -> crate::theme::GlassThemeKind {
@@ -822,9 +828,13 @@ impl Render for IslandUiView {
             .child(self.render_tray_overflow_button(cx))
             .child(tray_strip);
 
+        let capsule_inset = self.inner_item_inset();
+        // `right_capsule` has a 1dp border, so inner horizontal padding is `inset - 1dp` to make
+        // the outer-edge-to-button gap uniform on all 4 sides and keep corners strictly concentric.
+        let capsule_pad_x = (capsule_inset - 1.0).max(0.0);
         let right_capsule = div()
             .h(px(self.card_height()))
-            .px(px(4.0))
+            .px(px(capsule_pad_x))
             .rounded(px(self.card_radius()))
             .bg(rgba(pal.right_capsule_bg))
             .border_1()
@@ -841,8 +851,9 @@ impl Render for IslandUiView {
                 if let (Some(cluster_b), Some(clock_b)) = (bounds.first(), bounds.last()) {
                     let chevron_w = (f32::from(cluster_b.size.width) - tray_span_w).max(20.0);
                     let chevron_cx = f32::from(cluster_b.origin.x) + chevron_w * 0.5;
-                    let capsule_right =
-                        f32::from(clock_b.origin.x) + f32::from(clock_b.size.width) + 5.0;
+                    let capsule_right = f32::from(clock_b.origin.x)
+                        + f32::from(clock_b.size.width)
+                        + capsule_inset;
                     let dist = (capsule_right - chevron_cx) + bar_inset_for_chevron;
                     if dist > 20.0 {
                         if let Ok(mut slot) = chevron_dist_slot.lock() {
