@@ -187,6 +187,17 @@ impl DockWaveState {
         changed || self.gain > 0.001
     }
 
+    /// Immediately zeroes hover and gain state when hover magnification is disabled so
+    /// re-enabling magnification later always starts cleanly from rest.
+    pub(super) fn reset_to_rest(&mut self) {
+        self.hovered = false;
+        self.gain = 0.0;
+        self.gain_start = 0.0;
+        self.gain_target = 0.0;
+        self.gain_duration_s = 0.0;
+        self.animating = false;
+    }
+
     /// Advances smooth gain & cursor filtering for the current frame. Returns `true` while
     /// further animation frames are required.
     pub(super) fn tick(&mut self, now: Instant) -> bool {

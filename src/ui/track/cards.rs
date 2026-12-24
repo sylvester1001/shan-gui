@@ -568,7 +568,7 @@ impl IslandUiView {
                 Some(pal.indicator_active_glow),
             )
         } else if compact_dot {
-            (px(3.5), px(3.5), pal.indicator_open, None)
+            (px(4.0), px(4.0), pal.indicator_open, None)
         } else {
             (px(6.0), px(2.5), pal.indicator_open, None)
         };

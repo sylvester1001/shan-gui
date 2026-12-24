@@ -244,11 +244,24 @@ impl IslandUiView {
         }
     }
 
+    /// Whether interactive hover wave magnification is currently eligible to activate.
+    ///
+    /// Note that all compact/merged modes (`compact_icons == true`) still render through the
+    /// unified continuous strip renderer even when this returns `false` (with `gain = 0` and
+    /// `peak_icon_dp = base_icon_dp`), so toggling hover magnification or transitioning
+    /// `Dock <-> 标准` never shifts resting icon positions or clips indicator dots.
+    pub(super) fn wave_magnify_eligible(&self) -> bool {
+        let cfg = self.config_watcher.config();
+        self.last_compact_icons
+            && cfg.dock_magnify
+            && (cfg.is_dock_mode() || !self.dock_width_animating)
+    }
+
     /// Pins the magnification wave on the icon whose context menu was just opened (matching
     /// macOS Dock: the opened icon stays highlighted right beneath its menu until dismissed
     /// or another icon's menu is opened).
     pub(super) fn pin_wave_for_menu_at_x(&mut self, cursor_x: f32, cx: &mut Context<Self>) {
-        if self.last_compact_icons && self.config_watcher.config().dock_magnify {
+        if self.wave_magnify_eligible() {
             self.menu_pinned_wave_x = Some(cursor_x);
             if self.dock_wave.set_hover(true, cursor_x) {
                 cx.notify();
@@ -486,6 +499,10 @@ impl IslandUiView {
     /// `HTTRANSPARENT` wings always settle cleanly without touching Win32 messages, while
     /// holding the wave pinned on the menu-owner icon while a context menu is open.
     pub(super) fn reconcile_wave_cursor_bounds(&mut self) -> bool {
+        if !self.wave_magnify_eligible() {
+            self.menu_pinned_wave_x = None;
+            return self.dock_wave.clear_hover();
+        }
         if crate::taskbar::menu::is_open() {
             if let Some(pin_x) = self.menu_pinned_wave_x {
                 return self.dock_wave.set_hover(true, pin_x);
@@ -530,7 +547,7 @@ impl IslandUiView {
     }
 
     pub(super) fn wave_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let eligible = self.last_compact_icons && self.config_watcher.config().dock_magnify;
+        let eligible = self.wave_magnify_eligible();
         if !eligible {
             self.menu_pinned_wave_x = None;
             if self.dock_wave.clear_hover() {
@@ -976,7 +993,9 @@ impl Render for IslandUiView {
         let base_bar_w = self.dock_width_current.clamp(280.0, self.bar_logical_w);
         let resting_bar_w = (base_bar_w + tray_span_w).clamp(280.0, self.bar_logical_w);
         let base_is_compact_pill = is_dock || (self.bar_logical_w - resting_bar_w) > 0.5;
-        let wave_mode = compact_icons && cfg.dock_magnify && (is_dock || !base_is_compact_pill);
+        let wave_magnify_active =
+            compact_icons && cfg.dock_magnify && (is_dock || !base_is_compact_pill);
+        let strip_mode = compact_icons;
 
         let bar_backdrop = div()
             .id("island-bar-backdrop")
@@ -1018,28 +1037,31 @@ impl Render for IslandUiView {
         let mut live_bar_w = resting_bar_w;
         let floating_overlay;
 
-        if wave_mode {
-            wave_animating = self.dock_wave.tick(anim_now);
-            let min_left = self.bar_inset();
-            let max_right =
-                (self.bar_logical_w - self.bar_inset() - 8.0 - right_w).max(min_left + 120.0);
-            let anchor = if is_dock {
-                WaveAnchor::Center {
-                    center_x: self.bar_logical_w * 0.5 - 0.5 * (8.0 + right_w),
-                    min_left,
-                    max_right,
-                }
-            } else if centered {
-                WaveAnchor::Center {
-                    center_x: self.bar_logical_w * 0.5,
-                    min_left,
-                    max_right,
-                }
+        if strip_mode {
+            if wave_magnify_active {
+                wave_animating = self.dock_wave.tick(anim_now);
+            } else if cfg.dock_magnify {
+                // Temporarily paused while expanding `Dock -> 标准`: gracefully collapse any
+                // active wave so icons settle smoothly to rest without snapping.
+                self.dock_wave.clear_hover();
+                wave_animating = self.dock_wave.tick(anim_now);
             } else {
-                WaveAnchor::Left {
-                    left_x: min_left,
-                    max_right,
-                }
+                self.dock_wave.reset_to_rest();
+                wave_animating = false;
+            }
+            let anchor = resolve_strip_wave_anchor(
+                self.bar_logical_w,
+                self.bar_inset(),
+                right_w,
+                resting_bar_w,
+                is_dock,
+                base_is_compact_pill,
+                centered,
+            );
+            let peak_icon_dp = if cfg.dock_magnify {
+                cfg.dock_magnify_size.peak_icon_dp()
+            } else {
+                COMPACT_APP_ICON_SIZE
             };
 
             let wave_input = WaveLayoutInput {
@@ -1047,12 +1069,16 @@ impl Render for IslandUiView {
                 app_count,
                 base_slot: side,
                 base_icon_dp: COMPACT_APP_ICON_SIZE,
-                peak_icon_dp: cfg.dock_magnify_size.peak_icon_dp(),
+                peak_icon_dp,
                 sys_gap: sys_gap_px,
                 app_gap: task_gap_px,
                 divider_span,
                 anchor,
-                gain: self.dock_wave.gain(),
+                gain: if cfg.dock_magnify {
+                    self.dock_wave.gain()
+                } else {
+                    0.0
+                },
                 cursor_x: self.dock_wave.cursor_x(),
                 dpi_scale: self.scale_factor.max(1.0),
             };
@@ -1285,8 +1311,10 @@ impl Render for IslandUiView {
                 .child(wave_icons_canvas);
 
             // Match right-capsule inset to the exact physical right edge of `pill_publish`
-            // (including odd-pixel parity!) so right-zone & clock/date stay locked to the pill.
-            let right_inset_from_window = if is_dock {
+            // (including odd-pixel parity and during `Dock -> 标准` expansion!) so right-zone
+            // & clock/date stay locked to the live glass pill.
+            let is_compact_pill = is_dock || (self.bar_logical_w - live_bar_w) > 0.5;
+            let right_inset_from_window = if is_compact_pill {
                 let w_phys = (live_bar_w * scale)
                     .round()
                     .clamp(120.0, self.bar_width_phys as f32);
@@ -1393,78 +1421,134 @@ impl Render for IslandUiView {
                 .items_center();
 
             if is_compact_pill {
-                let mut shell = div()
-                    .w(px(live_bar_w))
-                    .h_full()
-                    .px(px(self.bar_inset()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .overflow_hidden();
-
                 if is_dock {
-                    shell = shell
-                        .child(pinned_zone)
-                        .child(divider)
-                        .child(task_zone.flex_1())
-                        .child(right_zone);
-                } else if centered {
-                    let final_task_max_w = (self.bar_logical_w
-                        - self.bar_inset() * 2.0
-                        - pinned_w
-                        - 1.0
-                        - right_w * 2.0
-                        - 32.0)
-                        .max(120.0);
-                    let frozen_task = div()
-                        .min_w_0()
-                        .flex_shrink()
-                        .overflow_hidden()
-                        .child(task_zone.max_w(px(final_task_max_w)).flex_shrink_0());
-                    let cluster = div()
-                        .min_w_0()
-                        .flex_shrink()
+                    let shell = div()
+                        .w(px(live_bar_w))
+                        .h_full()
+                        .px(px(self.bar_inset()))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(pinned_zone)
-                        .child(divider)
-                        .child(frozen_task);
-                    let right_slot = div()
-                        .flex_1()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .child(right_zone);
-                    shell = shell
-                        .child(div().flex_1().min_w_0())
-                        .child(cluster)
-                        .child(right_slot);
-                } else {
-                    let final_task_w = (self.bar_logical_w
-                        - self.bar_inset() * 2.0
-                        - pinned_w
-                        - 1.0
-                        - right_w
-                        - 24.0)
-                        .max(120.0);
-                    let frozen_task = div()
-                        .flex_1()
-                        .min_w_0()
                         .overflow_hidden()
-                        .child(task_zone.w(px(final_task_w)).flex_shrink_0());
-                    shell = shell
                         .child(pinned_zone)
                         .child(divider)
-                        .child(frozen_task)
+                        .child(task_zone.flex_1())
                         .child(right_zone);
+                    bar_row = bar_row.child(shell);
+                } else {
+                    // Expanding `Dock -> 标准` in unmerged (`compact_icons == false`) mode:
+                    // snap the outer clip shell to exact physical pixels and counter-offset the
+                    // centered inner row by `-pill_left_log` so `cluster` never suffers dual
+                    // Flexbox integer rounding jitter while the glass pill sweeps outward.
+                    let scale = self.scale_factor.max(1.0);
+                    let w_phys = (live_bar_w * scale)
+                        .round()
+                        .clamp(120.0, self.bar_width_phys as f32);
+                    let pill_left_phys = ((self.bar_width_phys as f32 - w_phys) * 0.5).round();
+                    let pill_left_log = pill_left_phys / scale;
+                    let pill_w_log = w_phys / scale;
+                    let clip_w = (pill_w_log - self.bar_inset() - 8.0 - right_w).max(0.0);
+
+                    let clip_content = if centered {
+                        let final_task_max_w = (self.bar_logical_w
+                            - self.bar_inset() * 2.0
+                            - pinned_w
+                            - 1.0
+                            - right_w * 2.0
+                            - 32.0)
+                            .max(120.0);
+                        let frozen_task = div()
+                            .h_full()
+                            .min_w_0()
+                            .flex_shrink()
+                            .overflow_hidden()
+                            .child(task_zone.max_w(px(final_task_max_w)).flex_shrink_0());
+                        let cluster = div()
+                            .h_full()
+                            .min_w_0()
+                            .flex_shrink()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(pinned_zone)
+                            .child(divider)
+                            .child(frozen_task);
+                        let right_placeholder = div().flex_1().min_w(px(right_w));
+                        div()
+                            .absolute()
+                            .left(px(-pill_left_log))
+                            .top_0()
+                            .w(px(self.bar_logical_w))
+                            .h_full()
+                            .px(px(self.bar_inset()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w_0())
+                            .child(cluster)
+                            .child(right_placeholder)
+                    } else {
+                        let final_task_w = (self.bar_logical_w
+                            - self.bar_inset() * 2.0
+                            - pinned_w
+                            - 1.0
+                            - right_w
+                            - 24.0)
+                            .max(120.0);
+                        let frozen_task = div()
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(task_zone.w(px(final_task_w)).flex_shrink_0());
+                        div()
+                            .h_full()
+                            .pl(px(self.bar_inset()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(pinned_zone)
+                            .child(divider)
+                            .child(frozen_task)
+                    };
+
+                    let shell = div()
+                        .absolute()
+                        .left(px(pill_left_log))
+                        .top_0()
+                        .w(px(pill_w_log))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .w(px(clip_w))
+                                .h_full()
+                                .overflow_hidden()
+                                .child(clip_content),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(self.bar_inset()))
+                                .top_0()
+                                .h_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(right_zone),
+                        );
+                    bar_row = bar_row.child(shell);
                 }
-                bar_row = bar_row.child(shell);
             } else if centered {
                 let cluster = div()
+                    .h_full()
                     .min_w_0()
                     .flex_shrink()
                     .flex()
@@ -1537,7 +1621,7 @@ impl Render for IslandUiView {
         let region_expanded = wave_animating
             || dock_width_animating
             || tray_part_animating
-            || (wave_mode && self.dock_wave.gain() > 0.01)
+            || (strip_mode && self.dock_wave.gain() > 0.01)
             || self.wave_overflow_hit_logical.is_some()
             || self.drag.is_some()
             || self.drag_motion.is_animating(anim_now, self.scale_factor);
@@ -1569,6 +1653,51 @@ impl Render for IslandUiView {
     }
 }
 
+/// Resolves the horizontal anchor bounds for the unified compact icon strip across resting
+/// Dock, resting Standard (Center/Left), and live `Dock -> 标准` pill expansion.
+fn resolve_strip_wave_anchor(
+    bar_logical_w: f32,
+    bar_inset: f32,
+    right_w: f32,
+    resting_bar_w: f32,
+    is_dock: bool,
+    base_is_compact_pill: bool,
+    centered: bool,
+) -> WaveAnchor {
+    let (min_left, max_right) = if is_dock || !base_is_compact_pill {
+        let min_l = bar_inset;
+        let max_r = (bar_logical_w - bar_inset - 8.0 - right_w).max(min_l + 120.0);
+        (min_l, max_r)
+    } else {
+        // Expanding `Dock -> 标准`: lock bounds to the live glass pill so icons glide
+        // monotonically from the Dock resting position to Standard Center/Left with zero
+        // frame-0 snap and zero Flexbox dual-rounding jitter.
+        let pill_left = ((bar_logical_w - resting_bar_w) * 0.5).max(0.0);
+        let pill_right = (pill_left + resting_bar_w).min(bar_logical_w);
+        let min_l = pill_left + bar_inset;
+        let max_r = (pill_right - bar_inset - 8.0 - right_w).max(min_l);
+        (min_l, max_r)
+    };
+    if is_dock {
+        WaveAnchor::Center {
+            center_x: bar_logical_w * 0.5 - 0.5 * (8.0 + right_w),
+            min_left,
+            max_right,
+        }
+    } else if centered {
+        WaveAnchor::Center {
+            center_x: bar_logical_w * 0.5,
+            min_left,
+            max_right,
+        }
+    } else {
+        WaveAnchor::Left {
+            left_x: min_left,
+            max_right,
+        }
+    }
+}
+
 /// Unified hit predicate shared conceptually with `reconcile_wave_cursor_bounds`:
 /// accepts pointers inside the resting glass bar band OR inside the protruding head bounds of
 /// currently magnified icons, while rejecting empty headroom air above unmagnified icons so
@@ -1595,7 +1724,10 @@ fn point_in_wave_hit_area(
 
 #[cfg(test)]
 mod tests {
-    use super::point_in_wave_hit_area;
+    use super::{
+        COMPACT_APP_ICON_SIZE, WaveLayoutInput, point_in_wave_hit_area, resolve_strip_wave_anchor,
+        solve_settled_peak_item, solve_wave_layout,
+    };
 
     #[test]
     fn wave_hit_area_rejects_empty_headroom_above_unmagnified_icons() {
@@ -1617,5 +1749,229 @@ mod tests {
 
         // Empty headroom air above A when nothing is magnified -> NOT a hit!
         assert!(!point_in_wave_hit_area(520.0, 20.0, span, glass_top, bar_h, None));
+    }
+
+    #[test]
+    fn toggling_dock_magnify_does_not_shift_resting_icon_positions() {
+        let bar_w = 2536.0;
+        let bar_inset = 7.0;
+        let right_w = 340.0;
+        let scale = 1.5;
+
+        for (is_dock, centered) in [(true, true), (false, true), (false, false)] {
+            let resting_bar_w = if is_dock { 1142.0 } else { bar_w };
+            let anchor = resolve_strip_wave_anchor(
+                bar_w,
+                bar_inset,
+                right_w,
+                resting_bar_w,
+                is_dock,
+                is_dock,
+                centered,
+            );
+            let with_magnify = solve_wave_layout(&WaveLayoutInput {
+                sys_count: 3,
+                app_count: 10,
+                base_slot: 46.0,
+                base_icon_dp: COMPACT_APP_ICON_SIZE,
+                peak_icon_dp: 54.0,
+                sys_gap: 8.0,
+                app_gap: 8.0,
+                divider_span: 13.0,
+                anchor,
+                gain: 0.0,
+                cursor_x: 0.0,
+                dpi_scale: scale,
+            });
+            let without_magnify = solve_wave_layout(&WaveLayoutInput {
+                sys_count: 3,
+                app_count: 10,
+                base_slot: 46.0,
+                base_icon_dp: COMPACT_APP_ICON_SIZE,
+                peak_icon_dp: COMPACT_APP_ICON_SIZE,
+                sys_gap: 8.0,
+                app_gap: 8.0,
+                divider_span: 13.0,
+                anchor,
+                gain: 0.0,
+                cursor_x: 0.0,
+                dpi_scale: scale,
+            });
+
+            assert_eq!(with_magnify.strip_left, without_magnify.strip_left);
+            assert_eq!(with_magnify.strip_width, without_magnify.strip_width);
+            assert_eq!(with_magnify.divider_x, without_magnify.divider_x);
+            assert_eq!(with_magnify.items.len(), without_magnify.items.len());
+            for (a, b) in with_magnify.items.iter().zip(without_magnify.items.iter()) {
+                assert_eq!(a.center_x, b.center_x);
+                assert_eq!(a.slot_width, b.slot_width);
+                assert_eq!(a.scale, b.scale);
+            }
+
+            // Settled peak anchor with magnify OFF must stay locked at scale 1.0 and resting X.
+            let settled_off = solve_settled_peak_item(
+                &WaveLayoutInput {
+                    sys_count: 3,
+                    app_count: 10,
+                    base_slot: 46.0,
+                    base_icon_dp: COMPACT_APP_ICON_SIZE,
+                    peak_icon_dp: COMPACT_APP_ICON_SIZE,
+                    sys_gap: 8.0,
+                    app_gap: 8.0,
+                    divider_span: 13.0,
+                    anchor,
+                    gain: 0.0,
+                    cursor_x: 0.0,
+                    dpi_scale: scale,
+                },
+                5,
+            )
+            .expect("settled item");
+            assert!((settled_off.2 - 1.0).abs() < 1e-5);
+            assert!(
+                (settled_off.0 - (without_magnify.strip_left + without_magnify.items[5].center_x))
+                    .abs()
+                    < 1e-4
+            );
+        }
+    }
+
+    #[test]
+    fn dock_to_standard_expansion_moves_icons_monotonically_without_jitter() {
+        let bar_w = 2536.0;
+        let bar_inset = 7.0;
+        let right_w = 340.0;
+        let scale = 1.5;
+        let sys_count = 3;
+        let app_count = 10;
+        let base_slot = 46.0;
+        let sys_gap = 8.0;
+        let app_gap = 8.0;
+        let divider_span = 13.0;
+        let pinned_w = sys_count as f32 * base_slot + (sys_count - 1) as f32 * sys_gap;
+        let task_w = app_count as f32 * base_slot + (app_count - 1) as f32 * app_gap;
+        let dock_w = bar_inset * 2.0 + pinned_w + divider_span + task_w + 8.0 + right_w;
+
+        let dock_anchor = resolve_strip_wave_anchor(
+            bar_w,
+            bar_inset,
+            right_w,
+            dock_w,
+            true,
+            true,
+            true,
+        );
+        let dock_layout = solve_wave_layout(&WaveLayoutInput {
+            sys_count,
+            app_count,
+            base_slot,
+            base_icon_dp: COMPACT_APP_ICON_SIZE,
+            peak_icon_dp: COMPACT_APP_ICON_SIZE,
+            sys_gap,
+            app_gap,
+            divider_span,
+            anchor: dock_anchor,
+            gain: 0.0,
+            cursor_x: 0.0,
+            dpi_scale: scale,
+        });
+        let dock_phys_xs: Vec<i32> = dock_layout
+            .items
+            .iter()
+            .map(|it| ((dock_layout.strip_left + it.center_x) * scale).round() as i32)
+            .collect();
+
+        // Standard centered: frame 0 at dock_w matches Dock exactly, then slides monotonically
+        // right to screen center and stays 100% still (0px jitter) as the pill finishes expanding.
+        let mut prev_xs = dock_phys_xs.clone();
+        for step in 0..=40 {
+            let t = step as f32 / 40.0;
+            let live_w = dock_w + (bar_w - dock_w) * t;
+            let base_is_compact_pill = (bar_w - live_w) > 0.5;
+            let anchor = resolve_strip_wave_anchor(
+                bar_w,
+                bar_inset,
+                right_w,
+                live_w,
+                false,
+                base_is_compact_pill,
+                true,
+            );
+            let layout = solve_wave_layout(&WaveLayoutInput {
+                sys_count,
+                app_count,
+                base_slot,
+                base_icon_dp: COMPACT_APP_ICON_SIZE,
+                peak_icon_dp: COMPACT_APP_ICON_SIZE,
+                sys_gap,
+                app_gap,
+                divider_span,
+                anchor,
+                gain: 0.0,
+                cursor_x: 0.0,
+                dpi_scale: scale,
+            });
+            let cur_xs: Vec<i32> = layout
+                .items
+                .iter()
+                .map(|it| ((layout.strip_left + it.center_x) * scale).round() as i32)
+                .collect();
+            if step == 0 {
+                assert_eq!(cur_xs, dock_phys_xs, "frame 0 of Dock->Standard must not jump");
+            }
+            for (prev, cur) in prev_xs.iter().zip(cur_xs.iter()) {
+                assert!(
+                    *cur >= *prev,
+                    "centered Dock->Standard jittered backward at step {step}: {prev} -> {cur}"
+                );
+            }
+            prev_xs = cur_xs;
+        }
+
+        // Standard left-aligned: frame 0 matches Dock exactly, then slides monotonically left.
+        let mut prev_left_xs = dock_phys_xs.clone();
+        for step in 0..=40 {
+            let t = step as f32 / 40.0;
+            let live_w = dock_w + (bar_w - dock_w) * t;
+            let base_is_compact_pill = (bar_w - live_w) > 0.5;
+            let anchor = resolve_strip_wave_anchor(
+                bar_w,
+                bar_inset,
+                right_w,
+                live_w,
+                false,
+                base_is_compact_pill,
+                false,
+            );
+            let layout = solve_wave_layout(&WaveLayoutInput {
+                sys_count,
+                app_count,
+                base_slot,
+                base_icon_dp: COMPACT_APP_ICON_SIZE,
+                peak_icon_dp: COMPACT_APP_ICON_SIZE,
+                sys_gap,
+                app_gap,
+                divider_span,
+                anchor,
+                gain: 0.0,
+                cursor_x: 0.0,
+                dpi_scale: scale,
+            });
+            let cur_xs: Vec<i32> = layout
+                .items
+                .iter()
+                .map(|it| ((layout.strip_left + it.center_x) * scale).round() as i32)
+                .collect();
+            if step == 0 {
+                assert_eq!(cur_xs, dock_phys_xs);
+            }
+            for (prev, cur) in prev_left_xs.iter().zip(cur_xs.iter()) {
+                assert!(
+                    *cur <= *prev,
+                    "left-aligned Dock->Standard jittered forward at step {step}: {prev} -> {cur}"
+                );
+            }
+            prev_left_xs = cur_xs;
+        }
     }
 }

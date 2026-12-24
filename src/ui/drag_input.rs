@@ -270,7 +270,7 @@ impl IslandUiView {
                 self.bar_logical_w,
             );
         }
-        if self.last_wave_input.is_some() {
+        if self.last_wave_input.is_some() && self.wave_magnify_eligible() {
             let wave_x = pointer_x.clamp(track_min_x, track_max_x);
             self.dock_wave.set_hover(true, wave_x);
         }
@@ -339,7 +339,7 @@ impl IslandUiView {
             .unwrap_or_else(|| f32::from(drag.origin_bounds.origin.x));
         let play_landing_glow = !self.last_compact_icons;
         self.drag_motion.end_drag(now, target_x, play_landing_glow);
-        if self.last_wave_input.is_some() {
+        if self.last_wave_input.is_some() && self.wave_magnify_eligible() {
             if self.is_point_in_wave_band(ev.position) {
                 self.dock_wave.set_hover(true, f32::from(ev.position.x));
             } else {
