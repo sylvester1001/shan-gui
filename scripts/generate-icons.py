@@ -5,7 +5,8 @@ Canonical input:
     assets/shan-gui-source.png   (transparent RGBA artwork)
 
 Generated outputs:
-    assets/shan-gui.png          (1024x1024 master PNG for docs / web / UI)
+    assets/shan-gui.png          (1024x1024 master PNG for docs / web)
+    assets/shan-gui-128.png      (128x128 PNG embedded in the Settings window "About" row)
     assets/shan-gui.ico          (9-size PNG-compressed 32-bit RGBA ICO for EXE, installer,
                                   desktop shortcut, Settings window, and system tray)
 
@@ -22,6 +23,7 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_PNG = REPO_ROOT / "assets" / "shan-gui-source.png"
 OUT_PNG = REPO_ROOT / "assets" / "shan-gui.png"
+OUT_UI_PNG = REPO_ROOT / "assets" / "shan-gui-128.png"
 OUT_ICO = REPO_ROOT / "assets" / "shan-gui.ico"
 
 # Apple-style continuous-curvature superellipse (`|x|^n + |y|^n = 1`).
@@ -38,6 +40,8 @@ BORDER_RGB = 20.0
 
 # Covers Windows 11 tray / taskbar / Alt+Tab / Explorer across 100%-200% DPI cleanly.
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+# In-app UI raster: >= 3x the largest logical size we draw (40dp About icon @ 300% DPI).
+UI_PNG_SIZE = 128
 
 
 def make_squircle_mask(size: int, exponent: float, margin_ratio: float = 0.0) -> np.ndarray:
@@ -94,12 +98,16 @@ def render_master(src_path: Path) -> Image.Image:
 def main() -> None:
     master = render_master(SRC_PNG)
     master.save(OUT_PNG, "PNG")
+    master.resize((UI_PNG_SIZE, UI_PNG_SIZE), Image.Resampling.LANCZOS).save(
+        OUT_UI_PNG, "PNG", optimize=True
+    )
     master.resize((256, 256), Image.Resampling.LANCZOS).save(
         OUT_ICO,
         format="ICO",
         sizes=[(s, s) for s in ICO_SIZES],
     )
     print(f"Wrote {OUT_PNG} ({OUT_PNG.stat().st_size} bytes)")
+    print(f"Wrote {OUT_UI_PNG} ({OUT_UI_PNG.stat().st_size} bytes)")
     print(f"Wrote {OUT_ICO} ({OUT_ICO.stat().st_size} bytes, sizes={ICO_SIZES})")
 
 
