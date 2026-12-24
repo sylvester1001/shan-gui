@@ -97,3 +97,71 @@ pub fn handoff_to_menu() {
 pub fn is_open() -> bool {
     state::is_open()
 }
+
+/// Returns true when the cursor's live velocity trajectory is actively aiming upward
+/// toward the currently open preview panel (or already inside its direct/gap zone).
+///
+/// Horizontal sweeps between adjacent taskbar icons return `false`, preserving 0ms
+/// instant switching with zero stickiness.
+/// Returns true when a neighbor taskbar button's hover should wait briefly instead of
+/// hijacking the currently open preview at 0ms.
+///
+/// Only defers while the cursor is still on the preview/anchor itself OR its live velocity
+/// ray is actively aiming upward toward the preview. Horizontal sweeps (including across
+/// Dock-magnified icon heads protruding above `bar_top`) return `false` for 0ms switching.
+pub(crate) fn should_defer_neighbor_hover() -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let cursor = (pt.x, pt.y);
+    state::with_active_bridge(|zone| {
+        if layout::cursor_in_direct_zone(cursor, zone.anchor_button, zone.content) {
+            return true;
+        }
+        zone.trail_origin()
+            .is_some_and(|origin| layout::is_cursor_aiming_at_preview(origin, cursor, zone.content))
+    })
+    .unwrap_or(false)
+}
+
+/// Returns true while the open preview should stay alive (cursor inside content/anchor,
+/// inside the vertical bridge gap, or actively moving diagonally upward toward the preview).
+pub(crate) fn should_keep_preview_open() -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let cursor = (pt.x, pt.y);
+    state::with_active_bridge(|zone| {
+        if layout::cursor_in_bridge_zone(cursor, zone.anchor_button, zone.content, zone.bar_top) {
+            return true;
+        }
+        zone.trail_origin()
+            .is_some_and(|origin| layout::is_cursor_aiming_at_preview(origin, cursor, zone.content))
+    })
+    .unwrap_or(false)
+}
+
+/// Returns true if the cursor currently lies inside `rect` (screen-space physical pixels).
+pub(crate) fn cursor_in_rect(rect: crate::layout::PhysRect) -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+/// Returns true if the cursor currently lies inside the open preview's content rect
+/// or directly on its anchor taskbar button.
+pub(crate) fn cursor_in_active_direct_zone() -> bool {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let cursor = (pt.x, pt.y);
+    state::with_active_bridge(|zone| {
+        layout::cursor_in_direct_zone(cursor, zone.anchor_button, zone.content)
+    })
+    .unwrap_or(false)
+}

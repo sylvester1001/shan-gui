@@ -251,9 +251,17 @@ fn handle_command(state: &mut HostState, cmd: TipCommand) {
                 let _ = KillTimer(Some(state.host_hwnd()), TIMER_HIDE);
             }
 
-            // If an active hover preview is open, seamlessly hand off the shared plate so
-            // the glass shrinks/slides directly into the tooltip without an extra 400ms wait.
+            // If an active preview is open and the cursor's velocity vector is actively
+            // aiming upward toward that preview, defer tooltip handoff briefly so diagonal
+            // brushing never hijacks it (horizontal sweeps to neighbor icons stay 0ms).
             let handed_off_from_preview = crate::taskbar::preview::is_open();
+            if handed_off_from_preview && crate::taskbar::preview::should_defer_neighbor_hover() {
+                state.pending = Some(target);
+                unsafe {
+                    let _ = SetTimer(Some(state.host_hwnd()), TIMER_SHOW, 150, None);
+                }
+                return;
+            }
             if handed_off_from_preview {
                 crate::taskbar::preview::handoff_to_menu();
             }
@@ -319,10 +327,19 @@ fn handle_timer(state: &mut HostState, id: usize) {
                 return;
             };
             if crate::taskbar::menu::is_open()
-                || crate::taskbar::preview::is_open()
                 || crate::taskbar::fullscreen::is_fullscreen_hidden()
             {
                 return;
+            }
+            if crate::taskbar::preview::is_open() {
+                // Only hand off from an open preview if the cursor is genuinely still
+                // resting on this tooltip's button and not inside the preview/anchor.
+                if crate::taskbar::preview::cursor_in_active_direct_zone()
+                    || !crate::taskbar::preview::cursor_in_rect(target.anchor.button)
+                {
+                    return;
+                }
+                crate::taskbar::preview::handoff_to_menu();
             }
             publish_tooltip(state, target);
         }

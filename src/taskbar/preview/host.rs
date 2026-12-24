@@ -37,12 +37,16 @@ use windows::{
 };
 
 use super::input::{build_render_items, hit_wndproc, hover_glow_for_hit, republish_overlay};
-use super::layout::{PreviewHit, PreviewMode, compute_layout, cursor_in_bridge_zone, hit_test};
+use super::layout::{
+    PreviewHit, PreviewMode, compute_layout, cursor_in_bridge_zone, cursor_in_direct_zone,
+    hit_test, is_cursor_aiming_at_preview,
+};
 use super::render::rasterize_preview;
 use super::state::{
-    ActivePreview, CLOSE_MAX_MS, HIDE_GRACE_MS, HOST_STATE, HostState, OPEN_DELAY_MS,
-    PreviewCommand, PreviewTarget, TICK_INTERVAL_MS, TIMER_HIDE, TIMER_OPEN, TIMER_TICK,
-    WM_APP_COMMAND, enqueue_command, set_open, take_commands,
+    AIM_SWITCH_DELAY_MS, ActiveBridgeZone, ActivePreview, CLOSE_MAX_MS, HIDE_GRACE_MS, HOST_STATE,
+    HostState, OPEN_DELAY_MS, PreviewCommand, PreviewTarget, TICK_INTERVAL_MS, TIMER_HIDE,
+    TIMER_OPEN, TIMER_TICK, WM_APP_COMMAND, enqueue_command, record_and_trail_origin,
+    set_active_bridge, set_open, take_commands, update_active_anchor,
 };
 use super::thumbs::{ensure_thumb_pool, ensure_thumbs_above_hit, thumb_wndproc};
 use crate::glass::bridge::{self, PlateRequest};
@@ -227,13 +231,36 @@ fn handle_command(state: &mut HostState, cmd: PreviewCommand) {
                 let _ = KillTimer(Some(state.host_hwnd), TIMER_HIDE);
             }
             if let Some(active) = state.active.as_mut() {
+                if active.closing_since.is_none() && active.target.key != target.key {
+                    if super::should_defer_neighbor_hover() {
+                        // Cursor velocity is actively aiming upward toward the open preview:
+                        // defer neighbor switch briefly so diagonal brushing never hijacks it,
+                        // while horizontal sweeps remain 0ms instant.
+                        state.pending_open = Some(target);
+                        unsafe {
+                            let _ = SetTimer(
+                                Some(state.host_hwnd),
+                                TIMER_OPEN,
+                                AIM_SWITCH_DELAY_MS,
+                                None,
+                            );
+                        }
+                        return;
+                    }
+                }
                 active.hide_armed = false;
                 if active.closing_since.is_some() || active.target.key != target.key {
-                    // Already visible (or fading out): 0ms seamless switch!
+                    // Already visible (or fading out) and not aiming at the old preview:
+                    // 0ms seamless horizontal switch!
                     open_or_switch(state, target, false);
                 } else {
-                    // Same slot re-entered: refresh anchor/windows silently if needed.
+                    // Same slot re-entered: cancel any deferred neighbor switch and refresh anchor.
+                    state.pending_open = None;
+                    unsafe {
+                        let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
+                    }
                     active.target.anchor = target.anchor;
+                    update_active_anchor(active.target.anchor.button, active.target.anchor.bar_top);
                 }
             } else if handed_off_from_tip {
                 open_or_switch(state, target, false);
@@ -315,6 +342,27 @@ fn handle_timer(state: &mut HostState, id: usize) {
             {
                 return;
             }
+            // If an active preview is already open for another slot, only switch when the
+            // cursor is actually still resting on the deferred target button (and not inside
+            // the active preview or its anchor button).
+            if let Some(active) = state.active.as_ref() {
+                if active.closing_since.is_none() && active.target.key != target.key {
+                    let mut pt = POINT::default();
+                    let still_on_target = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                        && pt.x >= target.anchor.button.left
+                        && pt.x < target.anchor.button.right
+                        && pt.y >= target.anchor.button.top
+                        && pt.y < target.anchor.button.bottom
+                        && !cursor_in_direct_zone(
+                            (pt.x, pt.y),
+                            active.target.anchor.button,
+                            active.layout.content,
+                        );
+                    if !still_on_target {
+                        return;
+                    }
+                }
+            }
             open_or_switch(state, target, false);
         }
         TIMER_HIDE => {
@@ -325,17 +373,7 @@ fn handle_timer(state: &mut HostState, id: usize) {
                 if active.closing_since.is_some() {
                     return false;
                 }
-                let mut pt = POINT::default();
-                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                    !cursor_in_bridge_zone(
-                        (pt.x, pt.y),
-                        active.target.anchor.button,
-                        active.layout.content,
-                        active.target.anchor.bar_top,
-                    )
-                } else {
-                    true
-                }
+                !super::should_keep_preview_open()
             });
             if should_close {
                 start_fade_close(state);
@@ -482,6 +520,16 @@ pub(super) fn open_or_switch(state: &mut HostState, target: PreviewTarget, opene
         )
     };
 
+    let mut init_pt = POINT::default();
+    let initial_cursor = unsafe { GetCursorPos(&mut init_pt) }
+        .ok()
+        .map(|_| (init_pt.x, init_pt.y));
+    let active_zone = ActiveBridgeZone::new(
+        target.anchor.button,
+        content,
+        target.anchor.bar_top,
+        initial_cursor,
+    );
     state.active = Some(ActivePreview {
         target,
         layout,
@@ -495,6 +543,7 @@ pub(super) fn open_or_switch(state: &mut HostState, target: PreviewTarget, opene
         prev_lbtn,
         prev_rbtn,
     });
+    set_active_bridge(Some(active_zone));
     set_open(true);
     unsafe {
         let _ = SetTimer(Some(state.host_hwnd), TIMER_TICK, TICK_INTERVAL_MS, None);
@@ -617,22 +666,26 @@ fn on_tick(state: &mut HostState) {
     if unsafe { GetCursorPos(&mut pt) }.is_ok() {
         let cursor = (pt.x, pt.y);
         let content = active.layout.content;
+        let trail_origin = record_and_trail_origin(cursor);
         let in_content = cursor.0 >= content.left
             && cursor.0 < content.right
             && cursor.1 >= content.top
             && cursor.1 < content.bottom;
+        let in_direct = cursor_in_direct_zone(cursor, active.target.anchor.button, content);
         let in_bridge = cursor_in_bridge_zone(
             cursor,
             active.target.anchor.button,
             content,
             active.target.anchor.bar_top,
-        );
+        ) || trail_origin
+            .is_some_and(|origin| is_cursor_aiming_at_preview(origin, cursor, content));
 
-        // Dismiss immediately on any mouse click outside both preview & anchor button.
+        // Dismiss immediately on any mouse click outside both preview & anchor button
+        // (even if the click lands on a neighboring taskbar icon inside the diagonal bridge).
         let lbtn = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
         let rbtn = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
         let outside_click =
-            (!in_bridge) && ((lbtn && !active.prev_lbtn) || (rbtn && !active.prev_rbtn));
+            (!in_direct) && ((lbtn && !active.prev_lbtn) || (rbtn && !active.prev_rbtn));
         active.prev_lbtn = lbtn;
         active.prev_rbtn = rbtn;
         if outside_click {
@@ -641,6 +694,12 @@ fn on_tick(state: &mut HostState) {
         }
 
         if in_content {
+            if state.pending_open.is_some() {
+                state.pending_open = None;
+                unsafe {
+                    let _ = KillTimer(Some(state.host_hwnd), TIMER_OPEN);
+                }
+            }
             if active.hide_armed {
                 active.hide_armed = false;
                 unsafe {

@@ -456,25 +456,71 @@ pub fn hit_test(layout: &PreviewLayout, local_x: i32, local_y: i32) -> PreviewHi
     PreviewHit::None
 }
 
-/// Returns true if a screen-space cursor lies inside the combined interactive zone:
-/// either the anchor taskbar button, the preview content rect, or the vertical bridge
-/// gap connecting them so moving from the taskbar into the preview never triggers dismiss.
+/// Returns true if a screen-space cursor lies directly inside the preview content rect
+/// or its anchor taskbar button (used to distinguish outside clicks from clicks inside
+/// the preview/anchor itself).
+pub fn cursor_in_direct_zone(
+    cursor: (i32, i32),
+    anchor_button: PhysRect,
+    content: PhysRect,
+) -> bool {
+    let (x, y) = cursor;
+    let in_rect = |r: PhysRect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    in_rect(content) || in_rect(anchor_button)
+}
+
+/// Horizontal cushion (physical px) on each side of `content` for the upward aim-ray test.
+const AIM_RAY_PAD_PX: f32 = 8.0;
+/// Minimum upward cursor travel (physical px) over the recent trail window required before
+/// classifying a move as aiming up into the preview (keeps horizontal taskbar sweeps at 0ms).
+const AIM_RAY_MIN_UP_PX: i32 = 3;
+
+/// Returns true if the cursor trajectory from `origin` to `cursor` is actively moving upward
+/// and its straight-line projection intersects the bottom edge of `content`.
+///
+/// Unlike a static trapezoid inside the taskbar, a velocity aim-ray imposes **0ms delay** on
+/// horizontal sweeps between adjacent taskbar icons while still protecting any diagonal upward
+/// move from a narrow merged icon toward the leftmost or rightmost card of a wide preview.
+pub fn is_cursor_aiming_at_preview(
+    origin: (i32, i32),
+    cursor: (i32, i32),
+    content: PhysRect,
+) -> bool {
+    let (ox, oy) = origin;
+    let (cx, cy) = cursor;
+    // Must start below the preview, still be at/below its bottom edge, and move strictly upward.
+    if oy <= content.bottom || cy < content.bottom || cy > oy - AIM_RAY_MIN_UP_PX {
+        return false;
+    }
+    let dy = (oy - cy) as f32;
+    let dx = (cx - ox) as f32;
+    let dist_y = (oy - content.bottom) as f32;
+    let projected_x = ox as f32 + dx * (dist_y / dy);
+    projected_x >= (content.left as f32 - AIM_RAY_PAD_PX)
+        && projected_x <= (content.right as f32 + AIM_RAY_PAD_PX)
+}
+
+/// Returns true if a screen-space cursor lies inside the combined interactive safe zone:
+/// - the preview content rect,
+/// - the anchor taskbar button, OR
+/// - the empty vertical gap between `content.bottom` and `anchor_button.top.max(bar_top)`
+///   across the full horizontal union of the anchor button and preview panel.
 pub fn cursor_in_bridge_zone(
     cursor: (i32, i32),
     anchor_button: PhysRect,
     content: PhysRect,
     bar_top: i32,
 ) -> bool {
-    let (x, y) = cursor;
-    let in_rect = |r: PhysRect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-    if in_rect(content) || in_rect(anchor_button) {
+    if cursor_in_direct_zone(cursor, anchor_button, content) {
         return true;
     }
-    // Vertical bridge corridor between preview bottom and bar top, bounded horizontally
-    // by the union of the anchor button and the preview content rect.
-    if y >= content.bottom && y <= bar_top {
-        let bridge_left = anchor_button.left.min(content.left);
-        let bridge_right = anchor_button.right.max(content.right);
+    let (x, y) = cursor;
+    let bridge_left = anchor_button.left.min(content.left);
+    let bridge_right = anchor_button.right.max(content.right);
+    let gap_bottom = anchor_button.top.max(bar_top);
+
+    // Vertical gap between preview bottom and taskbar button top (no taskbar icons sit here).
+    if y >= content.bottom && y <= gap_bottom {
         return x >= bridge_left && x < bridge_right;
     }
     false
@@ -681,5 +727,27 @@ mod tests {
         assert!(cursor_in_bridge_zone((530, 1006), btn, content, bar_top));
         // Outside horizontally
         assert!(!cursor_in_bridge_zone((300, 1006), btn, content, bar_top));
+    }
+
+    #[test]
+    fn aim_ray_protects_diagonal_travel_without_delaying_horizontal_sweeps() {
+        // Wide 3-window preview panel spanning x=180..864 above the bar (bottom=1002).
+        let content = rect(180, 820, 864, 1002);
+        let origin = (522, 1046);
+
+        // Moving diagonally up-left toward the leftmost preview card (220, 990): protected.
+        assert!(is_cursor_aiming_at_preview(origin, (446, 1032), content));
+        // Moving diagonally up-right toward the rightmost preview card (820, 990): protected.
+        assert!(is_cursor_aiming_at_preview(origin, (596, 1032), content));
+        // Moving straight up into the preview: protected.
+        assert!(is_cursor_aiming_at_preview(origin, (522, 1032), content));
+
+        // Sweeping horizontally to a neighbor icon (even with slight 4px hand jitter): NOT aiming
+        // at the preview -> 0ms instant switch!
+        assert!(!is_cursor_aiming_at_preview(origin, (460, 1046), content));
+        assert!(!is_cursor_aiming_at_preview(origin, (460, 1042), content));
+        assert!(!is_cursor_aiming_at_preview(origin, (584, 1044), content));
+        // Moving downward away from preview: NOT aiming.
+        assert!(!is_cursor_aiming_at_preview(origin, (522, 1056), content));
     }
 }
