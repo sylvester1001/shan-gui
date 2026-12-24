@@ -23,13 +23,14 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-                GetForegroundWindow, GetMessageW, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IsWindow,
-                KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SW_HIDE,
-                SW_SHOWNA, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-                ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-                WM_TIMER, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE,
+                HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
+                PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SetTimer,
+                SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+                WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -180,6 +181,10 @@ struct ActiveOverflow {
     hovered: Option<usize>,
     tracking_leave: bool,
     baseline_fg: isize,
+    /// Foreground HWND opened by a hovered tray app (e.g. Feishu/WeChat unread-message
+    /// hover card) while the overflow panel is open. Tracked separately from `baseline_fg`
+    /// so closing that hover card and returning focus to `baseline_fg` does not dismiss `^`.
+    hover_popup_fg: Option<isize>,
     opened_at: Instant,
     armed: bool,
     last_lclick_ms: u64,
@@ -500,6 +505,7 @@ fn open_overflow(token: u64, anchor: MenuAnchor, look: MenuLook) {
             hovered: None,
             tracking_leave: false,
             baseline_fg,
+            hover_popup_fg: None,
             opened_at: Instant::now(),
             armed: false,
             last_lclick_ms: 0,
@@ -556,6 +562,13 @@ fn show_tip_for_hovered(active: &mut ActiveOverflow) {
         close_tip_only(active);
         return;
     };
+    let fg = unsafe { GetForegroundWindow().0 as isize };
+    if fg != 0 && active.hover_popup_fg == Some(fg) {
+        // The hovered tray app opened its own foreground hover card; keep our text
+        // tooltip hidden so it does not overlap the app's popup.
+        close_tip_only(active);
+        return;
+    }
     let Some(entry) = active.icons.get(idx) else {
         close_tip_only(active);
         return;
@@ -850,6 +863,41 @@ fn is_key_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+fn hwnd_pid(hwnd_raw: isize) -> Option<u32> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(HWND(hwnd_raw as *mut _), Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundAction {
+    Keep,
+    AdoptHoverPopup,
+    Dismiss,
+}
+
+fn evaluate_foreground_change(
+    fg: isize,
+    baseline_fg: isize,
+    self_hwnd: isize,
+    hover_popup_fg: Option<isize>,
+    fg_pid: Option<u32>,
+    hovered_pid: Option<u32>,
+) -> ForegroundAction {
+    if fg == 0 || fg == baseline_fg || fg == self_hwnd || hover_popup_fg == Some(fg) {
+        return ForegroundAction::Keep;
+    }
+    if fg_pid.is_some() && fg_pid == hovered_pid {
+        return ForegroundAction::AdoptHoverPopup;
+    }
+    ForegroundAction::Dismiss
+}
+
 unsafe extern "system" fn hit_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1048,9 +1096,34 @@ unsafe extern "system" fn hit_wndproc(
                     }
                 }
                 let fg = unsafe { GetForegroundWindow().0 as isize };
-                if active.armed && fg != 0 && fg != active.baseline_fg && fg != active.hwnd.0 as isize
+                if active.armed
+                    && fg != 0
+                    && fg != active.baseline_fg
+                    && fg != active.hwnd.0 as isize
+                    && active.hover_popup_fg != Some(fg)
                 {
-                    return TickAction::CloseAndHidePlate;
+                    let fg_pid = hwnd_pid(fg);
+                    let hovered_pid = active
+                        .hovered
+                        .and_then(|idx| active.icons.get(idx))
+                        .and_then(|entry| hwnd_pid(entry.key.hwnd_raw));
+                    match evaluate_foreground_change(
+                        fg,
+                        active.baseline_fg,
+                        active.hwnd.0 as isize,
+                        active.hover_popup_fg,
+                        fg_pid,
+                        hovered_pid,
+                    ) {
+                        ForegroundAction::Keep => {}
+                        ForegroundAction::AdoptHoverPopup => {
+                            active.hover_popup_fg = Some(fg);
+                            close_tip_only(active);
+                        }
+                        ForegroundAction::Dismiss => {
+                            return TickAction::CloseAndHidePlate;
+                        }
+                    }
                 }
                 sync_live_tray_updates(active);
                 TickAction::None
@@ -1065,4 +1138,76 @@ unsafe extern "system" fn hit_wndproc(
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_policy_preserves_tray_when_hovered_app_opens_hover_card() {
+        let baseline = 0x1000;
+        let overflow = 0x2000;
+        let feishu_popup = 0x3000;
+        let other_app = 0x4000;
+
+        // Unchanged foreground stays open.
+        assert_eq!(
+            evaluate_foreground_change(baseline, baseline, overflow, None, None, Some(42)),
+            ForegroundAction::Keep
+        );
+
+        // Hovered tray app (pid=42) opens its own message card and takes foreground -> adopt.
+        assert_eq!(
+            evaluate_foreground_change(
+                feishu_popup,
+                baseline,
+                overflow,
+                None,
+                Some(42),
+                Some(42),
+            ),
+            ForegroundAction::AdoptHoverPopup
+        );
+
+        // Cursor moves into Feishu's message card (hovered becomes None) while card stays fg -> keep.
+        assert_eq!(
+            evaluate_foreground_change(
+                feishu_popup,
+                baseline,
+                overflow,
+                Some(feishu_popup),
+                None,
+                None,
+            ),
+            ForegroundAction::Keep
+        );
+
+        // User moves from Feishu to another tray icon; Feishu closes its card and Windows
+        // restores focus to `baseline` -> still Keep (no premature tray close!).
+        assert_eq!(
+            evaluate_foreground_change(
+                baseline,
+                baseline,
+                overflow,
+                Some(feishu_popup),
+                None,
+                Some(99),
+            ),
+            ForegroundAction::Keep
+        );
+
+        // Switching foreground to an unrelated third app -> Dismiss immediately.
+        assert_eq!(
+            evaluate_foreground_change(
+                other_app,
+                baseline,
+                overflow,
+                Some(feishu_popup),
+                Some(777),
+                Some(42),
+            ),
+            ForegroundAction::Dismiss
+        );
+    }
 }
