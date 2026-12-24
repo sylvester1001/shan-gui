@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
+use crate::config::BarConfig;
+use crate::layout::{MonitorSpec, ResolvedGeometry};
+
 /// Maximum size in bytes of the active log file before rotating to `.prev.log` (1 MiB).
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 1024 * 1024;
 
@@ -251,6 +254,193 @@ impl Log for RotatingFileLogger {
     }
 }
 
+/// Logs concise, privacy-safe OS, display topology, bar geometry, and config details once at
+/// startup so user-submitted log files carry enough context to diagnose environment-specific bugs.
+pub fn log_startup_environment(config: &BarConfig, is_first_run: bool, geom: &ResolvedGeometry) {
+    let os = current_os_label();
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let elevated = crate::taskbar::tasks::self_is_elevated();
+    log::info!(
+        "[env] os=\"{os}\" arch={} elevated={elevated} first_run={is_first_run} profile={profile}",
+        std::env::consts::ARCH,
+    );
+
+    let monitors = crate::layout::enumerate_monitors();
+    log::info!(
+        "[env] {} | bar=({},{})-({},{}) ui=({},{})-({},{}) scale={:.0}%",
+        format_monitors_summary(&monitors),
+        geom.bar_phys.left,
+        geom.bar_phys.top,
+        geom.bar_phys.right,
+        geom.bar_phys.bottom,
+        geom.ui_phys.left,
+        geom.ui_phys.top,
+        geom.ui_phys.right,
+        geom.ui_phys.bottom,
+        geom.scale_factor * 100.0,
+    );
+
+    log::info!("[env] {}", format_config_summary(config));
+}
+
+fn format_windows_os_label(
+    build: Option<u32>,
+    ubr: Option<u32>,
+    display_version: Option<&str>,
+    edition_id: Option<&str>,
+) -> String {
+    let base = match build {
+        Some(b) if b >= 22000 => "Windows 11",
+        Some(_) => "Windows 10",
+        None => "Windows",
+    };
+    let mut out = String::from(base);
+    if let Some(dv) = display_version.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(' ');
+        out.push_str(dv);
+    }
+
+    let mut details = Vec::new();
+    if let Some(b) = build {
+        match ubr {
+            Some(u) => details.push(format!("build {b}.{u}")),
+            None => details.push(format!("build {b}")),
+        }
+    }
+    if let Some(ed) = edition_id.map(str::trim).filter(|s| !s.is_empty()) {
+        details.push(ed.to_string());
+    }
+    if !details.is_empty() {
+        out.push_str(" (");
+        out.push_str(&details.join(", "));
+        out.push(')');
+    }
+    out
+}
+
+fn format_monitors_summary(monitors: &[MonitorSpec]) -> String {
+    if monitors.is_empty() {
+        return "monitors=0".to_string();
+    }
+    let parts: Vec<String> = monitors
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let role = if m.is_primary { " primary" } else { "" };
+            let scale_pct = (m.scale_factor * 100.0).round() as u32;
+            format!(
+                "[{idx}] {}x{} @{scale_pct}%{role} pos=({},{}) wa=({},{})-({},{})",
+                m.bounds_phys.width(),
+                m.bounds_phys.height(),
+                m.bounds_phys.left,
+                m.bounds_phys.top,
+                m.work_area_phys.left,
+                m.work_area_phys.top,
+                m.work_area_phys.right,
+                m.work_area_phys.bottom,
+            )
+        })
+        .collect();
+    format!("monitors={}: {}", monitors.len(), parts.join("; "))
+}
+
+fn format_config_summary(config: &BarConfig) -> String {
+    format!(
+        "cfg replace={} mode={:?} align={:?} combine={:?} theme={:?} magnify={}/{:?} click_fx={:?} pins={} tray_pins={}",
+        config.replace_taskbar,
+        config.bar_mode,
+        config.alignment,
+        config.combine_mode,
+        config.theme,
+        config.dock_magnify,
+        config.dock_magnify_size,
+        config.click_effect,
+        config.pinned_apps.len(),
+        config.pinned_tray_icons.len(),
+    )
+}
+
+#[cfg(windows)]
+fn current_os_label() -> String {
+    let build = read_hklm_current_version_sz("CurrentBuildNumber")
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let ubr = read_hklm_current_version_dword("UBR");
+    let display_version = read_hklm_current_version_sz("DisplayVersion");
+    let edition_id = read_hklm_current_version_sz("EditionID");
+    format_windows_os_label(
+        build,
+        ubr,
+        display_version.as_deref(),
+        edition_id.as_deref(),
+    )
+}
+
+#[cfg(not(windows))]
+fn current_os_label() -> String {
+    std::env::consts::OS.to_string()
+}
+
+#[cfg(windows)]
+fn read_hklm_current_version_sz(value_name: &str) -> Option<String> {
+    use windows::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+        core::{PCWSTR, w},
+    };
+
+    let mut name_utf16: Vec<u16> = value_name.encode_utf16().collect();
+    name_utf16.push(0);
+    let mut buf = [0u16; 128];
+    let mut byte_len = std::mem::size_of_val(&buf) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            PCWSTR(name_utf16.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let u16_len = (byte_len as usize) / 2;
+    let slice = &buf[..u16_len.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let s = String::from_utf16_lossy(&slice[..end]);
+    (!s.trim().is_empty()).then_some(s)
+}
+
+#[cfg(windows)]
+fn read_hklm_current_version_dword(value_name: &str) -> Option<u32> {
+    use windows::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
+        core::{PCWSTR, w},
+    };
+
+    let mut name_utf16: Vec<u16> = value_name.encode_utf16().collect();
+    name_utf16.push(0);
+    let mut val = 0u32;
+    let mut byte_len = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            PCWSTR(name_utf16.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut byte_len),
+        )
+    };
+    status.is_ok().then_some(val)
+}
+
 /// Formats a single log record with local timestamp, padded level, target, and newline.
 pub fn format_log_record(record: &Record<'_>) -> String {
     let ts = format_timestamp();
@@ -462,5 +652,67 @@ mod tests {
         logger.flush();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_windows_os_label_distinguishes_win11_by_build_number() {
+        assert_eq!(
+            format_windows_os_label(Some(26200), Some(8875), Some("25H2"), Some("Professional")),
+            "Windows 11 25H2 (build 26200.8875, Professional)"
+        );
+        assert_eq!(
+            format_windows_os_label(Some(22000), None, Some("21H2"), None),
+            "Windows 11 21H2 (build 22000)"
+        );
+        assert_eq!(
+            format_windows_os_label(Some(19045), Some(5011), Some("22H2"), Some("Core")),
+            "Windows 10 22H2 (build 19045.5011, Core)"
+        );
+        assert_eq!(format_windows_os_label(None, None, None, None), "Windows");
+    }
+
+    #[test]
+    fn format_monitors_summary_includes_resolution_scale_role_and_workarea() {
+        use crate::layout::PhysRect;
+        let monitors = vec![
+            MonitorSpec {
+                hmon_raw: 1,
+                bounds_phys: PhysRect {
+                    left: 0,
+                    top: 0,
+                    right: 3840,
+                    bottom: 2160,
+                },
+                work_area_phys: PhysRect {
+                    left: 0,
+                    top: 0,
+                    right: 3840,
+                    bottom: 2088,
+                },
+                scale_factor: 1.5,
+                is_primary: true,
+            },
+            MonitorSpec {
+                hmon_raw: 2,
+                bounds_phys: PhysRect {
+                    left: 3840,
+                    top: 0,
+                    right: 5760,
+                    bottom: 1080,
+                },
+                work_area_phys: PhysRect {
+                    left: 3840,
+                    top: 0,
+                    right: 5760,
+                    bottom: 1032,
+                },
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+        assert_eq!(
+            format_monitors_summary(&monitors),
+            "monitors=2: [0] 3840x2160 @150% primary pos=(0,0) wa=(0,0)-(3840,2088); [1] 1920x1080 @100% pos=(3840,0) wa=(3840,0)-(5760,1032)"
+        );
     }
 }

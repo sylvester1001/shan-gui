@@ -140,6 +140,14 @@ impl OutputTiming {
         self.refresh_period_ms
     }
 
+    pub(crate) fn refresh_rate(&self) -> RationalRate {
+        self.refresh_rate
+    }
+
+    pub(crate) fn has_high_res_timer(&self) -> bool {
+        !self.wait_timer.is_invalid()
+    }
+
     pub(crate) fn refresh_period_sec(&self) -> f32 {
         (self.refresh_period_ns as f64 * 1e-9) as f32
     }

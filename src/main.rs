@@ -80,6 +80,7 @@ fn main() {
     }
     let bar_layout = BarLayout::from_config(&bar_config);
     let geom = resolve_geometry(&bar_layout, &bar_config);
+    logging::log_startup_environment(&bar_config, is_first_run, &geom);
     let _takeover_guard = ShellTakeoverGuard;
 
     Application::new()

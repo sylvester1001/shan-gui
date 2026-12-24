@@ -373,12 +373,6 @@ fn run_glass_loop(ui_hwnd: HWND, geom: ResolvedGeometry, layout: BarLayout) -> a
 
     let fs_detector = FullscreenDetector::new();
     let mut yield_ctrl = GlassYieldController::new();
-    if capture.is_wgc() {
-        log::info!(
-            "[wgc] adapter_vram={} MiB",
-            renderer.dedicated_vram_bytes / (1024 * 1024),
-        );
-    }
     let mut rendered_initial = false;
     let mut rendered_backdrop = false;
     let mut session_sync = SessionDesktopSync::default();

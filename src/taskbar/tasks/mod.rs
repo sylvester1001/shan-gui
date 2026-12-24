@@ -24,7 +24,7 @@ pub use control::{
     activate_or_toggle_minimize, activate_window_foreground, notify_window_state_event,
     perform_action,
 };
-pub(crate) use elevation::window_needs_broker;
+pub(crate) use elevation::{self_is_elevated, window_needs_broker};
 pub(crate) use enumerate::is_valid_task_window;
 pub use foreground::{clear_last_external_fg, record_external_foreground, set_last_external_fg};
 pub use icons::{extract_aumid_icon, extract_file_icon};

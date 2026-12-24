@@ -112,8 +112,6 @@ pub struct D3DGlassRenderer {
     pub blend_state: ID3D11BlendState,
     pub sampler_clamp: ID3D11SamplerState,
     pub viewport: D3D11_VIEWPORT,
-    /// Dedicated GPU VRAM reported by `IDXGIAdapter1::GetDesc1()` (`0` if unavailable).
-    pub dedicated_vram_bytes: u64,
 }
 
 impl Drop for D3DGlassRenderer {
@@ -139,8 +137,9 @@ impl D3DGlassRenderer {
 
             let (adapter, output) = find_adapter_and_output_for_window(&factory, glass_phys)
                 .context("No DXGI adapter/output found for the glass window")?;
-            let dedicated_vram_bytes = adapter
-                .GetDesc1()
+            let adapter_desc = adapter.GetDesc1().ok();
+            let dedicated_vram_bytes = adapter_desc
+                .as_ref()
                 .map(|desc| desc.DedicatedVideoMemory as u64)
                 .unwrap_or(0);
 
@@ -284,6 +283,34 @@ impl D3DGlassRenderer {
             };
 
             let output_timing = OutputTiming::for_output(&output);
+            let rate = output_timing.refresh_rate();
+            let hz = if rate.is_valid() {
+                rate.numerator as f64 / rate.denominator as f64
+            } else {
+                0.0
+            };
+            let (gpu_name, vendor_id, device_id) = match adapter_desc.as_ref() {
+                Some(desc) => {
+                    let end = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    (
+                        String::from_utf16_lossy(&desc.Description[..end]),
+                        desc.VendorId,
+                        desc.DeviceId,
+                    )
+                }
+                None => ("<unknown>".to_string(), 0, 0),
+            };
+            log::info!(
+                "[glass] adapter=\"{gpu_name}\" vendor=0x{vendor_id:04x} device=0x{device_id:04x} vram={} MiB refresh={hz:.1}Hz ({}/{}) high_res_timer={}",
+                dedicated_vram_bytes / (1024 * 1024),
+                rate.numerator,
+                rate.denominator,
+                output_timing.has_high_res_timer(),
+            );
 
             Ok(Self {
                 device,
@@ -303,7 +330,6 @@ impl D3DGlassRenderer {
                 blend_state,
                 sampler_clamp,
                 viewport,
-                dedicated_vram_bytes,
             })
         }
     }
