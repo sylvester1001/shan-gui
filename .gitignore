@@ -9,7 +9,7 @@ Thumbs.db
 /docs/
 /experiments/
 /handbook/
-.idea/workspace.xml
+.idea/
 
 # legacy root configs (runtime config now lives in %APPDATA%\ShanGui\)
 /bar_config.toml
